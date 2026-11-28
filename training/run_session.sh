@@ -109,7 +109,10 @@ else
     echo "fastest: $RATE games/s with $PLAY_GROUPS group(s)"
 fi
 
-SIZING="--min-games ${MIN_GAMES:-2000} --max-games ${MAX_GAMES:-4000} --max-gens ${MAX_GENS:-16}"
+# The floor on games per generation is the lever that trades generations for data:
+# a run that wants bigger generations says MIN_GAMES=4000 MIN_GENS=3, and the
+# planner then has to fit three of those into the window instead of five small ones.
+SIZING="--min-games ${MIN_GAMES:-2000} --max-games ${MAX_GAMES:-4000} --max-gens ${MAX_GENS:-16} --min-gens ${MIN_GENS:-4}"
 "$PYTHON" "$REPO/training/budget.py" --rate "$RATE" --hours "$HOURS" --params "$PARAMS" \
     --visits "$VISITS" --arena-games "$ARENA_GAMES" --train-rate "$TRAIN_RATE" \
     --replay-gens "$REPLAY_GENS" $SIZING \
