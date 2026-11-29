@@ -77,6 +77,12 @@ def main() -> int:
     })
     if status == 422:  # already there: reuse it
         status, release = call("GET", f"{API}/repos/{args.repo}/releases/tags/{args.tag}", auth)
+        if status == 200 and release.get("body") != body:
+            # The notes are the part people read, so a re-run with an edited file
+            # has to update the page itself, not only the assets next to it.
+            status, release = call("PATCH", f"{API}/repos/{args.repo}/releases/{release['id']}",
+                                   auth, payload={"name": args.name, "body": body})
+            print("notes updated")
     if status not in (200, 201):
         raise SystemExit(f"release failed ({status}): {release.get('message')}")
     print(f"release {release['html_url']}")
