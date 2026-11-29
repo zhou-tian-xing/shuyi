@@ -70,6 +70,10 @@ public:
     int depth(int id) const;
     // Root -> id, excluding the root itself.
     std::vector<int> line(int id) const;
+    // Root -> id, then the trunk (children[0]) on to the end of the game: the line
+    // the chart draws, one entry per column.  Each node appears once, so the tail of
+    // the game is not repeated when id is not the last move.
+    std::vector<int> mainLine(int id) const;
 
     // Plays `move` under `parent` and makes the result current.  An existing edge
     // is reused, which is what keeps a revisited variation's analysis.
@@ -106,13 +110,14 @@ private:
     int current_ = 0;
 };
 
-// What a move did to the number the previous position's analysis gave it, in the
-// mover's own win rate.  `delta` is positive when the move turned out better than
-// that number; when the engine had never scored this particular move, the number
-// it is compared with is the verdict on the position it was played from.
+// What a move did to the position it was played from, in the mover's own terms:
+// the win rate and the expected margin *after* the move minus the ones *before* it.
+// Positive means the mover's position got better, which is what makes a move a
+// good one; both numbers are changes, not levels.
 struct MoveVerdict {
-    double delta = 0.0;
-    bool scored = false;  // the engine had a value for this move, not just the position
+    double winrate = 0.0;
+    double score = 0.0;
+    bool hasScore = false;  // both positions were scored: `score` is not zero for lack of data
 };
 bool moveVerdict(const RecordNode& parent, const RecordNode& child, MoveVerdict* verdict);
 

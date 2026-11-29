@@ -1,5 +1,6 @@
 #include "shuyi/endgame.h"
 #include "shuyi/engine.h"
+#include "shuyi/format.h"
 #include "shuyi/nn.h"
 
 #include <algorithm>
@@ -25,6 +26,10 @@ struct Edge {
     // representative and is never visited, because the position after it is the
     // same game as the representative's, up to a rotation/reflection.
     std::int32_t representative = -1;
+    // For a duplicate, the rotation/reflection that maps the representative's
+    // position onto this one.  The representative's line is written in its own
+    // frame, so this is what puts it back on the board at this cell.
+    std::uint8_t transform = 0;
     std::uint32_t visits = 0;
     double valueSum = 0.0;
     double scoreSum = 0.0;
@@ -356,6 +361,7 @@ private:
                                            std::vector<float>& priors,
                                            std::vector<std::uint8_t>& searchable,
                                            std::vector<int>& representatives,
+                                           std::vector<std::uint8_t>& transforms,
                                            double* valueOut, bool* hasValue,
                                            double* scoreOut = nullptr,
                                            bool* hasScore = nullptr,
@@ -364,6 +370,7 @@ private:
         priors.assign(moves.size(), 1.0f / static_cast<float>(std::max<std::size_t>(1, moves.size())));
         searchable.assign(moves.size(), 1);
         representatives.clear();
+        transforms.assign(moves.size(), 0);
         if (complete) *complete = false;
         if (moves.empty()) return moves;
 
@@ -455,6 +462,20 @@ private:
             }
             for (std::size_t i = 0; i < moves.size(); ++i) {
                 if (orbit[i] != static_cast<int>(i)) searchable[i] = 0;
+            }
+            // A duplicate reports its representative's numbers, and its line is
+            // also the representative's -- written in the representative's frame.
+            // Remember the rotation that puts it back on the board here.
+            for (std::size_t i = 0; i < moves.size(); ++i) {
+                if (orbit[i] == static_cast<int>(i)) continue;
+                const std::size_t owner = static_cast<std::size_t>(orbit[i]);
+                for (int s = 0; s < Position::kSymmetryCount; ++s) {
+                    if (((symmetry >> s) & 1u) == 0) continue;
+                    if (Position::transformCell(moves[owner].cell, s) == moves[i].cell) {
+                        transforms[i] = static_cast<std::uint8_t>(s);
+                        break;
+                    }
+                }
             }
         }
 
@@ -580,6 +601,7 @@ private:
         std::vector<float> priors;
         std::vector<std::uint8_t> searchable;
         std::vector<int> representatives;
+        std::vector<std::uint8_t> transforms;
         double value = 0.0;
         bool hasValue = false;
         bool complete = false;
@@ -588,8 +610,8 @@ private:
         // trust; the direct check is 8 x 81 comparisons and cannot be wrong.
         symmetry_[node] = position.symmetryMask();
         std::vector<Move> moves = selectExpansionMoves(node, position, symmetry_[node], priors,
-                                                       searchable, representatives, &value, &hasValue,
-                                                       scoreOut, hasScore, &complete);
+                                                       searchable, representatives, transforms, &value,
+                                                       &hasValue, scoreOut, hasScore, &complete);
         if (moves.empty()) {
             terminal_[node] = 1;
             return false;
@@ -609,6 +631,12 @@ private:
             edge.representative =
                 firstEdge_[node] + (i < representatives.size() ? representatives[i]
                                                                : static_cast<int>(i));
+            // The line of a duplicate is its representative's, in the
+            // representative's frame; `transform` maps it here.  A subset expansion
+            // keeps representatives only, so there is nothing to map.
+            const bool duplicate = i < representatives.size() &&
+                                   representatives[i] != static_cast<int>(i);
+            edge.transform = duplicate && i < transforms.size() ? transforms[i] : 0;
             edges_.push_back(edge);
         }
         if (valueOut && hasValue) *valueOut = value;
@@ -881,41 +909,53 @@ private:
         scoreExact_[node] = exact ? 1 : 0;
     }
 
-    std::string pvFromRoot() const {
-        if (nodesEmpty() || edgeCount_[root_] == 0) return {};
+    // The moves the engine would play from `node`, in that node's own frame.
+    // `symmetry` maps that frame into the caller's (0 = the same frame), which is
+    // what a duplicate cell's line needs: its subtree was searched on the
+    // representative's position, mirrored.
+    //
+    // Each step takes the move a front end would put first: a solved one outranks
+    // every estimate, and among estimates the highest confidence bound -- the same
+    // rule the panel's 选点 list uses.  Following raw visits instead drew a line
+    // whose first move was sometimes not the move the panel called best, which is
+    // the one thing a preview must not do.
+    std::string pvFrom(int node, int symmetry) const {
+        if (nodesEmpty() || node < 0 || edgeCount_[node] == 0) return {};
         std::string pv;
-        int node = root_;
         for (int depth = 0; depth < 8; ++depth) {
             int best = -1;
+            double bestRank = -1.0;
             std::uint32_t bestVisits = 0;
-            double bestValue = -1.0;
             for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
                 const int e = firstEdge_[node] + i;
                 const Edge& edge = edges_[e];
                 if (edge.child < 0) continue;
                 // Inside a solved tree the ordered visits no longer mean anything:
                 // follow the proven best line instead.
-                if (provenValue_[node] >= 0.0) {
-                    const double value = edgeProven(edge) ? edgeValue(edge) : -1.0;
-                    if (best < 0 || value > bestValue + 1e-9) {
-                        best = e;
-                        bestValue = value;
-                    }
-                    continue;
-                }
-                if (edge.visits > bestVisits) {
-                    bestVisits = edge.visits;
+                const bool solved = provenValue_[node] >= 0.0;
+                const double rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
+                                           : (edgeProven(edge)
+                                                  ? 2.0 + edgeValue(edge)
+                                                  : winRateLowerBound(edgeValue(edge), edge.visits));
+                if (best < 0 || rank > bestRank + 1e-12 ||
+                    (rank > bestRank - 1e-12 && edge.visits > bestVisits)) {
                     best = e;
+                    bestRank = rank;
+                    bestVisits = edge.visits;
                 }
             }
             if (best < 0) break;
             if (!pv.empty()) pv += ",";
-            pv += squareName(edges_[best].move.cell) + ":" + std::to_string(edges_[best].move.number);
+            const Move move = edges_[best].move;
+            const int cell = symmetry == 0 ? move.cell : Position::transformCell(move.cell, symmetry);
+            pv += squareName(cell) + ":" + std::to_string(static_cast<int>(move.number));
             node = edges_[best].child;
             if (terminal_[node]) break;
         }
         return pv;
     }
+
+    std::string pvFromRoot() const { return pvFrom(root_, 0); }
 
     // Value of an edge for the side to move at its parent.  A solved subtree
     // returns the exact result; anything else returns the sampled average, so an
@@ -1144,12 +1184,22 @@ private:
                 }
             }
             if (chosen < 0) continue;
-            const Edge& edge = edges_[edges_[chosen].representative];
+            const Edge& own = edges_[chosen];
+            const Edge& edge = edges_[own.representative];
             CellAnalysis cellInfo;
             cellInfo.cell = cell;
             // By symmetry the equivalent move carries the same number at this
             // cell; the transforms preserve stone numbers.
             cellInfo.move = Move(cell, edge.move.number);
+            // The line the engine expects after this move, starting with the move
+            // itself.  A duplicate has no subtree of its own: the representative's
+            // was searched on the mirrored position, so `transform` maps it back.
+            cellInfo.pv = squareName(cell) + ":" +
+                          std::to_string(static_cast<int>(edge.move.number));
+            if (edge.child >= 0 && !terminal_[edge.child]) {
+                const std::string rest = pvFrom(edge.child, own.transform);
+                if (!rest.empty()) cellInfo.pv += "," + rest;
+            }
             cellInfo.visits = static_cast<int>(edge.visits);
             cellInfo.winrate = edgeValue(edge);
             cellInfo.averageScore = edgeScore(edge);

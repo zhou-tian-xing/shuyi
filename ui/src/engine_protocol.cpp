@@ -210,6 +210,14 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
             // position-level flag was the same decision for every cell, so it is
             // the honest fallback.
             info.hasScore = boolOf(item, "has_score", view.hasScore);
+            const JsonValue* line = item.find("pv");
+            if (line && line->isArray()) {
+                for (const JsonValue& step : line->items) {
+                    if (!step.isString()) continue;
+                    const Move move = parseMoveToken(step.asString());
+                    if (move.valid()) info.line.push_back(move);
+                }
+            }
             view.cells[index] = info;
             view.hasCell[index] = true;
         }

@@ -36,7 +36,8 @@ const char* kAnalysis =
     // Per-cell has_score: a solved cell (a1) has an exact margin, a sampled one
     // without a score head (c3) has none, and e5's average came from a score head.
     "\"cells\":[{\"cell\":\"e5\",\"number\":3,\"winrate\":0.5312,\"visits\":210,"
-    "\"score\":1.234,\"has_score\":true,\"proven\":false},"
+    "\"score\":1.234,\"has_score\":true,\"proven\":false,"
+    "\"pv\":[\"e5:3\",\"d4:1\"]},"
     "{\"cell\":\"a1\",\"number\":1,\"winrate\":0.0,\"visits\":7,\"score\":-12.0,"
     "\"has_score\":true,\"proven\":true},"
     "{\"cell\":\"c3\",\"number\":2,\"winrate\":0.48,\"visits\":3,\"score\":0.0,"
@@ -66,6 +67,9 @@ void testAnalysis() {
               view.cells[sq("a1")].averageScore == -12.0,
           "a solved cell carries its exact margin");
     check(!view.cells[sq("c3")].hasScore, "a cell without a score source has none");
+    check(view.cells[sq("e5")].line.size() == 2 && view.cells[sq("e5")].line[0].cell == sq("e5"),
+          "a cell carries the line after its move");
+    check(view.cells[sq("a1")].line.empty(), "a cell without a line has nothing to preview");
     check(!view.hasCell[sq("b2")], "a cell without data stays empty");
 }
 

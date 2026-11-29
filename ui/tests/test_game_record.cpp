@@ -124,6 +124,7 @@ void testSaveLoad() {
     cell.averageScore = 1.5;
     cell.hasData = true;
     cell.hasScore = true;
+    cell.line = {moveAt("b2-5"), moveAt("c3-4")};
     view.cells[cell.move.cell] = cell;
     view.hasCell[cell.move.cell] = true;
     CellAnalysisView solved;
@@ -181,6 +182,9 @@ void testSaveLoad() {
     check(back.backend == "cuda" && back.best == moveAt("b2-5"), "backend and best move survive");
     check(back.hasCell[cell.move.cell] && back.cells[cell.move.cell].visits == 1200,
           "a cell survives");
+    check(back.cells[cell.move.cell].line.size() == 2 &&
+              back.cells[cell.move.cell].line[1] == moveAt("c3-4"),
+          "the line after a move survives, so a saved game can still preview it");
     check(back.hasCell[solved.move.cell] && back.cells[solved.move.cell].proven &&
               std::fabs(back.cells[solved.move.cell].averageScore - 7.0) < 1e-9,
           "a solved cell keeps its exact margin");
@@ -242,41 +246,71 @@ void testMoveVerdict() {
     GameRecord record;
     const int a = record.play(0, moveAt("a4-2"));
     const int b = record.play(a, moveAt("b2-5"));
-    // The parent predicted 0.6 for that move (from the mover's point of view) and
-    // 0.7 for the position itself.
-    EngineAnalysisView parentView = evaluated(0.7);
-    AnalysisCandidateView candidate;
-    candidate.move = moveAt("b2-5");
-    candidate.winrate = 0.6;
-    parentView.candidates.push_back(candidate);
-    record.setAnalysis(a, parentView);
+    // The mover is Red: the position was worth 0.7 to Red, and after the move Black
+    // is to move with 0.25, i.e. Red has 0.75.  The margin went from +2 to +1.5.
+    record.setAnalysis(a, evaluated(0.7, 2.0));
+    record.setAnalysis(b, evaluated(0.25, -1.5));
 
     MoveVerdict verdict;
-    record.setAnalysis(b, evaluated(0.25));
     check(moveVerdict(record.node(a), record.node(b), &verdict), "both sides have numbers");
-    // The child is the opponent's view: 1 - 0.25 = 0.75 for the mover, i.e. 0.15
-    // better than the 0.6 the parent predicted.
-    check(std::fabs(verdict.delta - 0.15) < 1e-9, "a better-than-predicted move is positive");
-    check(verdict.scored, "the engine had a number for this move");
+    check(std::fabs(verdict.winrate - 0.05) < 1e-9, "the mover's win rate rose by five points");
+    check(verdict.hasScore && std::fabs(verdict.score + 0.5) < 1e-9,
+          "the mover's margin fell by half a point");
 
-    record.setAnalysis(b, evaluated(0.9));
+    record.setAnalysis(b, evaluated(0.9, -1.5));
     check(moveVerdict(record.node(a), record.node(b), &verdict), "still computable");
-    check(std::fabs(verdict.delta + 0.5) < 1e-9, "a worse-than-predicted move is negative");
+    check(std::fabs(verdict.winrate + 0.6) < 1e-9, "a losing move is negative");
 
-    // A move the engine never scored is compared with the position it was played
-    // from: 1 - 0.9 = 0.1 against the parent's own 0.7.
-    const int other = record.play(a, moveAt("c3-1"));
-    record.setAnalysis(other, evaluated(0.9));
-    check(moveVerdict(record.node(a), record.node(other), &verdict),
-          "an unscored move still has a baseline");
-    check(!verdict.scored, "the engine had no number for this move");
-    check(std::fabs(verdict.delta + 0.6) < 1e-9, "the position's own verdict is the baseline");
+    // What the parent's search predicted for that particular move is not the
+    // baseline: the question is what the move did to the position.
+    EngineAnalysisView predicted = evaluated(0.7, 2.0);
+    AnalysisCandidateView candidate;
+    candidate.move = moveAt("b2-5");
+    candidate.winrate = 0.4;
+    predicted.candidates.push_back(candidate);
+    record.setAnalysis(a, predicted);
+    record.setAnalysis(b, evaluated(0.25, -1.5));
+    check(moveVerdict(record.node(a), record.node(b), &verdict), "a candidate does not disturb it");
+    check(std::fabs(verdict.winrate - 0.05) < 1e-9, "the forecast is not the baseline");
 
-    record.setAnalysis(other, EngineAnalysisView{});
-    check(!moveVerdict(record.node(a), record.node(other), &verdict), "no child analysis, no verdict");
+    // A position without a score makes the score delta unknown, not zero.
     record.setAnalysis(b, evaluated(0.25));
+    EngineAnalysisView scoreless = evaluated(0.7, 2.0);
+    scoreless.hasScore = false;
+    record.setAnalysis(a, scoreless);
+    check(moveVerdict(record.node(a), record.node(b), &verdict), "a scoreless pair still has a rate");
+    check(!verdict.hasScore, "no score on both sides, no score delta");
+
+    record.setAnalysis(b, EngineAnalysisView{});
+    check(!moveVerdict(record.node(a), record.node(b), &verdict), "no child analysis, no verdict");
+    record.setAnalysis(b, evaluated(0.25, -1.5));
     record.setAnalysis(a, EngineAnalysisView{});
     check(!moveVerdict(record.node(a), record.node(b), &verdict), "no parent analysis, no verdict");
+}
+
+void testMainLine() {
+    GameRecord record;
+    const int a = record.play(0, moveAt("a4-2"));
+    const int b = record.play(a, moveAt("b2-5"));
+    const int last = record.play(b, moveAt("c3-1"));
+    const int variation = record.play(a, moveAt("e5-4"));
+    // The chart draws one column per entry of this list.  Standing at a move that
+    // is not the last one has to cover the rest of the game *once*: appending the
+    // tail to a list that already reaches the end drew it twice.
+    check(record.mainLine(a) == std::vector<int>({a, b, last}), "the line runs to the end of the game");
+    check(record.mainLine(b) == std::vector<int>({a, b, last}), "from a later node the tail is the same");
+    check(record.mainLine(last) == std::vector<int>({a, b, last}), "a leaf is the whole line");
+    check(record.mainLine(variation) == std::vector<int>({a, variation}),
+          "a variation ends its own line");
+    check(record.mainLine(0) == std::vector<int>({a, b, last}), "the root starts at the first move");
+    check(record.mainLine(99).empty(), "an unknown node has no line");
+
+    const std::vector<int> line = record.mainLine(a);
+    bool repeated = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        for (std::size_t j = i + 1; j < line.size(); ++j) repeated = repeated || line[i] == line[j];
+    }
+    check(!repeated, "no node appears twice in the line");
 }
 
 void testLabels() {
@@ -310,6 +344,8 @@ int main() {
     testPasses();
     step("move verdict");
     testMoveVerdict();
+    step("main line");
+    testMainLine();
     step("labels");
     testLabels();
     if (failures == 0) std::printf("game record tests passed\n");

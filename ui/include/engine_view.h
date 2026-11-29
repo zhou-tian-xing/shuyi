@@ -27,6 +27,10 @@ struct CellAnalysisView {
     int visits = 0;
     double averageScore = 0.0;
     bool hasData = false;
+    // The moves the engine expects after this one, this move first.  The board
+    // draws them, faded, while the mark is under the cursor; empty when the engine
+    // did not publish a line, and then there is nothing to preview.
+    std::vector<Move> line;
     // The engine solved this move's subtree: win rate and score are exact, so a
     // small visit count does not turn them into a guess.
     bool proven = false;

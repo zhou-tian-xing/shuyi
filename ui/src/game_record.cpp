@@ -119,6 +119,16 @@ std::vector<int> GameRecord::line(int id) const {
     return path;
 }
 
+std::vector<int> GameRecord::mainLine(int id) const {
+    if (!contains(id)) return std::vector<int>();
+    std::vector<int> path = line(id);
+    for (int walk = id; !childrenOf(walk).empty();) {
+        walk = childrenOf(walk).front();
+        path.push_back(walk);
+    }
+    return path;
+}
+
 int GameRecord::addChild(int parent, Move move) {
     if (!contains(parent)) parent = 0;
     for (int child : nodes_[static_cast<std::size_t>(parent)].children) {
@@ -224,8 +234,13 @@ void GameRecord::writeLineText(std::string& out, int node) const {
 //   ruleset blocking
 //   moves a4:2 b2:5 (c3:1 ) d4:7
 //   #node <path> wr <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|->
-//   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|->
+//   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|-> [<line>]
 //   #cand <path> <move> <wr> <visits> <score>
+//
+// `<line>` (optional, appended) is the line the engine expects after that move,
+// comma separated, the move itself first: it is what the board previews when the
+// mark is under the cursor.  A reader that predates it stops at the score, which
+// is the last field it knows.
 //
 // `<path>` is the move sequence that reaches the node, in the same spelling the
 // `moves` line uses, joined by '/' (`.` is the empty board).  A path rather than a
@@ -285,6 +300,13 @@ void GameRecord::writeAnalysis(std::string& out, int node, const std::string& pa
             out += info.hasScore ? "1" : "0";
             out += ' ';
             out += info.hasScore ? fixed(info.averageScore, 4) : std::string("-");
+            if (info.line.size() > 1) {
+                out += ' ';
+                for (std::size_t i = 0; i < info.line.size(); ++i) {
+                    if (i) out += ',';
+                    out += moveProtocolText(info.line[i]);
+                }
+            }
             out += '\n';
         }
         for (const AnalysisCandidateView& candidate : view.candidates) {
@@ -467,6 +489,21 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
         if (info.hasScore && !parseDouble(word[7], &info.averageScore)) {
             return fail("bad cell score: " + word[7]);
         }
+        // Optional: the line after that move, "e5:3,d4:1".  A file written before
+        // this field existed simply has nothing there.
+        if (word.size() > 8) {
+            std::size_t start = 0;
+            while (start <= word[8].size()) {
+                const std::size_t comma = word[8].find(',', start);
+                const std::string token =
+                    word[8].substr(start, comma == std::string::npos ? std::string::npos
+                                                                     : comma - start);
+                Move step;
+                if (parseMoveLabel(token, step)) info.line.push_back(step);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
         view.cells[move.cell] = info;
         view.hasCell[move.cell] = true;
         view.valid = true;
@@ -530,27 +567,20 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
 
 bool moveVerdict(const RecordNode& parent, const RecordNode& child, MoveVerdict* verdict) {
     if (!parent.analysis.valid || !child.analysis.valid) return false;
-    // The parent's verdict is from the mover's side and the child's from the
-    // opponent's, so the child has to be flipped before they can be subtracted.
-    const double actual = 1.0 - child.analysis.winrate;
-    bool scored = false;
-    double expected = parent.analysis.winrate;
-    for (const AnalysisCandidateView& candidate : parent.analysis.candidates) {
-        if (candidate.move != child.move) continue;
-        expected = candidate.winrate;
-        scored = true;
-        break;
-    }
-    if (!scored && !isPass(child.move)) {
-        const int cell = child.move.cell;
-        if (cell >= 0 && cell < kCells && parent.analysis.hasCell[cell]) {
-            expected = parent.analysis.cells[cell].winrate;
-            scored = true;
-        }
-    }
+    // The parent's numbers are the mover's own; the child's are the opponent's, so
+    // the child has to be flipped before the two can be subtracted.  Nothing here
+    // looks at what the parent's search predicted for this particular move: the
+    // question is what the move did to the position, not whether it matched a
+    // forecast -- a move that was never among the engine's candidates still has a
+    // colour, and one that was cannot come out neutral by construction.
+    const double before = parent.analysis.winrate;
+    const double after = 1.0 - child.analysis.winrate;
     if (verdict) {
-        verdict->delta = actual - expected;
-        verdict->scored = scored;
+        verdict->winrate = after - before;
+        verdict->hasScore = parent.analysis.hasScore && child.analysis.hasScore;
+        verdict->score = verdict->hasScore
+                             ? -child.analysis.averageScore - parent.analysis.averageScore
+                             : 0.0;
     }
     return true;
 }

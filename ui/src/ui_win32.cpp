@@ -2,14 +2,22 @@
 //
 // The window is one board and three pieces of chrome:
 //
-//   menu         文件 / 模式 / 规则 / 引擎 / 帮助 — everything that is not a move;
+//   menu         文件 / 对局 / 规则 / 引擎 / 帮助 — everything that is not a move;
 //   left         what the analysis produced: the verdict, the move list, the
 //                score, and the curves of the line on screen;
 //   right        the record tree: every move ever played from this game, with a
 //                branch per alternative, so going back is navigation, not undo;
 //   bottom       the A value and the pieces still in hand, small.
 //
-// Everything else lives in the menu bar (four items) or in the help window.
+// Outside a game the window never moves for you.  It is a review surface: both
+// sides are yours to place, and the engine only answers to Space.  A game is
+// started from the 对局 menu; while one runs the left panel is not drawn and the
+// per-move colours are off, because the engine's own numbers would be advice.
+// The numbers are still collected in memory -- the engine's move and the
+// position it leads to come out of one search -- so the analysis is all there
+// the moment the game ends.
+//
+// Everything else lives in the menu bar (five items) or in the help window.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -49,9 +57,17 @@ constexpr int ID_SAVE_RECORD = 1002;
 constexpr int ID_LOAD_RECORD = 1003;
 constexpr int ID_EXIT = 1004;
 
-constexpr int ID_MODE_PVP = 2001;
-constexpr int ID_MODE_HUMAN_RED = 2002;
-constexpr int ID_MODE_HUMAN_BLACK = 2003;
+// 对局: the only place where a computer ever moves.
+constexpr int ID_GAME_NEW = 2001;
+constexpr int ID_GAME_RESIGN = 2002;
+constexpr int ID_GAME_END = 2003;
+constexpr int ID_GAME_START = 2004;     // the new-game dialog: 开始
+constexpr int ID_GAME_CANCEL = 2005;    // the new-game dialog: 取消
+constexpr int ID_GAME_FROM_HERE = 2006; // "start from the position on screen"
+constexpr int ID_GAME_HUMAN_RED = 2007;
+constexpr int ID_GAME_HUMAN_BLACK = 2008;
+constexpr int ID_GAME_ENGINE = 2009; // the engine-kind combo box
+constexpr int ID_GAME_VISITS = 2010; // the per-move budget edit box
 
 constexpr int ID_A_PLUS = 3001;
 constexpr int ID_A_MINUS = 3002;
@@ -70,7 +86,6 @@ constexpr int ID_ENGINE_PICK = 5007;
 constexpr int ID_ENGINE_AUTO = 5008;
 constexpr int ID_ENGINE_INFO = 5009;
 constexpr int ID_SETTINGS = 5010;
-constexpr int ID_ENGINE_MOVE = 5011;
 constexpr int ID_MODEL_RESCAN = 6090;
 constexpr int ID_MODEL_BASE = 6100;  // + model index
 constexpr int ID_MODEL_LIMIT = 6400; // exclusive upper bound, below nothing else
@@ -84,18 +99,33 @@ constexpr const wchar_t* kProjectUrl = L"https://github.com/zhou-tian-xing/shuyi
 // laptop and on the GPU, so two runs of the same position are comparable.
 constexpr int kDefaultVisits = 512;
 constexpr const wchar_t* kSettingsClass = L"ShuyiSettingsWindow";
+constexpr const wchar_t* kGameClass = L"ShuyiGameWindow";
 
 constexpr UINT WM_APP_RESET = WM_APP + 1;
 
-enum class Mode { Pvp, HumanRed, HumanBlack };
+// A game against the engine.  Outside one the window is a review surface: both
+// sides are placed by the user, and the engine only answers when asked.
+enum class GamePhase { Review, Playing, Finished };
+enum class GameEnd { Stones, Resign, Abandon };
 enum class EngineChoice { Off, Mcts, MctsNn };
+
+struct GameSession {
+    GamePhase phase = GamePhase::Review;
+    Player human = Player::Red;        // the side the user plays
+    int visits = kDefaultVisits;       // the engine's budget for one move
+    std::wstring stamp;                // local start time, for the record's name
+    Outcome result = Outcome::Ongoing; // the verdict once finished
+    std::wstring note;                 // "认输" / "结束对局", empty when the stones ran out
+    int finalNode = -1;                // the node the game ended on
+};
+GameSession g_game;
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 HWND g_hwnd = nullptr;
 HMENU g_menu = nullptr;
-HMENU g_modeMenu = nullptr;
+HMENU g_gameMenu = nullptr;
 HMENU g_rulesetMenu = nullptr;
 HMENU g_engineMenu = nullptr;
 HMENU g_modelMenu = nullptr;
@@ -133,6 +163,22 @@ int g_analysisRun = 0;
 // A line from an earlier search must never be filed under the position on screen:
 // it is a number about another position, and it would show up as a wrong one.
 std::string g_analysisId;
+// Whether the command in `g_analysisId` is a snapshot request: an analysis whose
+// budget the tree has already spent, sent only to publish what the engine knows
+// about the position a move led to.  It does not search, and it must not turn a
+// pause into a finished run.
+bool g_snapshot = false;
+// How fast the running search is spending visits, measured between two snapshots
+// of the same command.  A paused search keeps its tree, so a resumed one reports
+// the visits it spent *before* the pause; dividing that by the time this search
+// has run is how the panel once showed a search doing 40k visits a second.
+std::string g_rateCommand;
+double g_rateVisits = 0.0;
+long long g_rateMs = 0;
+double g_rate = 0.0;
+// Whether the record in memory differs from the last file it was read from or
+// written to.  Everything that throws the record away asks first when it is set.
+bool g_recordDirty = false;
 
 constexpr double kDefaultAValue = 0.5;
 constexpr double kAValueStep = 0.5;
@@ -140,14 +186,22 @@ double g_aValue = kDefaultAValue;
 int g_selected = 1;
 int g_hoverCell = -1;
 bool g_thinking = false;
-Mode g_mode = Mode::Pvp;
 int g_dpi = 96;
 int g_treeScroll = 0;
+// Where the chart was drawn last.  A click on it is a jump to that move, and the
+// hit test has to use the same pixels the curves do -- the panel's content above
+// the chart decides where it starts, so the two cannot be computed twice.
+RECT g_chartOnScreen{};
 
 EngineClient g_engineClient;
 EngineChoice g_engineChoice = EngineChoice::Off;
 bool g_analysisOn = false;
 bool g_analysisFinished = false;
+// A search whose numbers are being stored but not shown: the position the user
+// is thinking about during a game.  It is the engine's own tree continued, so it
+// costs the game nothing but the idle time -- and it is why the finished game has
+// an analysis at all.
+bool g_silentAnalysis = false;
 int g_analysisVisits = kDefaultVisits;
 int g_playVisits = kDefaultVisits;
 bool g_enginePending = false;
@@ -185,6 +239,9 @@ const COLORREF kBlack = RGB(32, 35, 42);
 const COLORREF kBlackSoft = RGB(128, 133, 144);
 const COLORREF kGreen = RGB(105, 188, 133);
 const COLORREF kCyan = RGB(100, 198, 244);
+// The one bright colour in the window: it labels a preview, which is not part of
+// the position and must not be mistaken for one.
+const COLORREF kPreviewYellow = RGB(255, 214, 64);
 
 int queryDpi() {
     HDC screen = GetDC(nullptr);
@@ -215,6 +272,14 @@ int treeScrollFor(int id);
 void sendEngineStopIfRunning();
 bool sendEngine(const std::string& line);
 void startEngineAnalysis();
+void startSilentAnalysis();
+void requestAnalysisSnapshot(int visits);
+int inheritedVisits(int parent, Move move);
+
+void endGame(GameEnd reason, bool notify = true);
+void syncGameMenu();
+bool confirmDiscard();
+bool saveRecordToFile();
 bool loadRecordFromPath(const std::wstring& path);
 bool loadRecordFromText(const std::string& text);
 
@@ -280,6 +345,20 @@ void filledCircle(HDC dc, int cx, int cy, int radius, COLORREF fill, COLORREF bo
     DeleteObject(brush);
 }
 
+// A rounded-square outline only: the shape of a stone, none of its fill, so what is
+// underneath (an analysis mark, the board) stays readable.
+void outlineRound(HDC dc, int cx, int cy, int radius, int width, COLORREF colour) {
+    const RECT box{cx - radius, cy - radius, cx + radius, cy + radius};
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, width), colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    const int corner = std::max(4, radius / 2);
+    RoundRect(dc, box.left, box.top, box.right, box.bottom, corner, corner);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
 // The A value lives on a half-integer grid, so it prints without trailing zeros.
 std::string formatAValue(double value) {
     char buffer[32]{};
@@ -323,15 +402,21 @@ const wchar_t* outcomeText(Outcome outcome) {
     }
 }
 
+// The score's own colour: red favours Red, grey favours Black, green is level.
+COLORREF scoreColour(double value) {
+    return value > 0.0 ? kRedSoft : (value < 0.0 ? RGB(174, 181, 195) : kGreen);
+}
+
+// Both sides are the user's outside a game; during one, only their own is.
 bool humanToMove() {
     if (g_position.gameOver()) return false;
-    if (g_mode == Mode::Pvp) return true;
-    if (g_mode == Mode::HumanRed) return g_position.sideToMove() == Player::Red;
-    return g_position.sideToMove() == Player::Black;
+    if (g_game.phase != GamePhase::Playing) return true;
+    return g_position.sideToMove() == g_game.human;
 }
 
 bool aiToMove() {
-    return !g_position.gameOver() && !humanToMove();
+    return g_game.phase == GamePhase::Playing && !g_position.gameOver() &&
+           g_position.sideToMove() != g_game.human;
 }
 
 int firstAvailable(Player player) {
@@ -396,29 +481,26 @@ EngineAnalysisView terminalView() {
 void recordResultIfOver() {
     if (!g_position.gameOver()) return;
     g_record.setAnalysis(g_record.current(), terminalView(), g_analysisRun);
+    g_recordDirty = true;
 }
 
 void clearAnalysisState() {
     g_analysisOn = false;
     g_analysisFinished = false;
+    g_silentAnalysis = false;
+    g_snapshot = false;
     g_analysisNode = -1;
     g_analysisId.clear();
+    // The rate belongs to the command that measured it.
+    g_rateCommand.clear();
+    g_rate = 0.0;
 }
 
-// The window is a review surface: a position where the computer is to move does
-// not play itself.  Navigating back one move used to make the engine answer
-// immediately, which silently appended a branch to the record -- after a detour
-// through that branch every later move looked like a variation.  Say what the
-// state is instead, and leave the moving to the menu.
-constexpr const wchar_t* kComputerToMove = L"轮到电脑：引擎菜单 → 让电脑走一步";
-void noteComputerToMove() {
-    if (aiToMove()) {
-        g_engineMessage = kComputerToMove;
-    } else if (g_engineMessage == kComputerToMove) {
-        // Leaving that position must take the note with it: a stale "the computer
-        // is to move" on a position where it is not would be a lie in the panel.
-        g_engineMessage = g_engineChoice == EngineChoice::Off ? L"引擎未启用" : L"引擎已同步";
-    }
+// Whether the review analysis is a mode that should follow the moves.  True when
+// the user started it and has not stopped it; never during a game, where the
+// engine is the opponent and its numbers are not to be shown.
+bool studying() {
+    return g_game.phase != GamePhase::Playing && (g_analysisOn || g_analysisFinished);
 }
 
 // The move in the engine's own spelling ("a4 2"), the form `play` takes.
@@ -441,13 +523,17 @@ std::string playCommand(Player side, Move move) {
 // the panel honest -- the numbers on screen are the ones this search has, not the
 // ones some earlier search left behind, so nothing stale has to be cleared by hand.
 void goToNode(int id) {
+    // A game is not a review: stepping back through it would let the user replay
+    // a move, and the record would grow a branch mid-game.  The rows are still
+    // listed; they are just not a way to take the game back.
+    if (g_game.phase == GamePhase::Playing) return;
     if (!g_record.contains(id)) return;
     if (id == g_record.current()) {
         refresh();
         return;
     }
     const int from = g_record.current();
-    const bool wasAnalyzing = g_analysisOn || g_analysisFinished;
+    const bool wasAnalyzing = studying();
     sendEngineStopIfRunning();
     // The move is spelled before the record moves: the side to move at the child
     // is the opponent's, so depth is what says whose move it was.
@@ -470,9 +556,11 @@ void goToNode(int id) {
             syncEnginePosition();
         }
     }
-    noteComputerToMove();
     refresh(true);
     if (wasAnalyzing && !g_position.gameOver()) startEngineAnalysis();
+    // One step forward is a `play` too, so the engine's tree moved with it: a
+    // paused analysis shows the numbers it already has for the child.
+    else if (forward) requestAnalysisSnapshot(inheritedVisits(from, move));
 }
 
 void sendEngineStopIfRunning() {
@@ -486,9 +574,14 @@ void recordMove(Move move, Player mover) {
     // Analysis is a mode, not a one-off: it continues on the new position unless
     // the user had stopped it.  A run that reached the visit cap is not a stop --
     // the new position has its own budget, and has not spent a visit of it.
-    const bool wasAnalyzing = g_analysisOn || g_analysisFinished;
+    // During a game there is no analysis to continue: the engine is the opponent.
+    const bool wasAnalyzing = studying();
     const int from = g_record.current();
+    // Read before the record moves: the parent's analysis of this move is the
+    // subtree the engine will root at the child.
+    const int childVisits = inheritedVisits(from, move);
     int id = g_record.play(from, move);
+    g_recordDirty = true;
     // `play` may carry the subtree of this move over into the new position, in
     // which case the analysis continues where the parent's search left it.  It may
     // also rebuild the tree.  Either way the numbers from here on belong to a new
@@ -520,6 +613,18 @@ void recordMove(Move move, Player mover) {
     g_treeScroll = treeScrollFor(g_record.current());
     refresh(true);
     if (wasAnalyzing && !g_position.gameOver() && !g_enginePending) startEngineAnalysis();
+    // A paused analysis still shows what the engine knows about the position the
+    // move led to: `play` carried its subtree there.
+    else if (g_game.phase != GamePhase::Playing) requestAnalysisSnapshot(childVisits);
+    if (g_game.phase == GamePhase::Playing) {
+        if (g_position.gameOver()) {
+            endGame(GameEnd::Stones);
+        } else if (humanToMove()) {
+            // The engine just moved: its tree is rooted here, so this search costs
+            // what the move already spent on it and runs while the user thinks.
+            startSilentAnalysis();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -543,16 +648,18 @@ std::wstring fileNameOf(const std::string& path) {
 // The model is the user's own choice, so naming it in the panel told them nothing
 // they had not just selected; the effort is the number that changes while they
 // watch, and the one that explains why an estimate is what it is.
-std::wstring analysisEffortText(const EngineAnalysisView& view) {
+//
+// `rate` is only known while a search is running, and only for the position it is
+// running on: it is measured between snapshots (see noteSnapshotRate), so a
+// record read from a file has visits but no speed.
+std::wstring analysisEffortText(const EngineAnalysisView& view, double rate) {
     // A solved position was not sampled: it has an answer and a node count, and a
     // rate would be a number about the clock, not about the search.
     if (view.proven && view.visits == 0) {
         return L"精确解算 · " + formatVisits(view.nodes) + L" 节点";
     }
     std::wstring text = formatVisits(view.visits) + L" 次";
-    if (view.elapsedMs > 0) {
-        const double rate =
-            static_cast<double>(view.visits) * 1000.0 / static_cast<double>(view.elapsedMs);
+    if (rate > 0.0) {
         text += L" · " + formatVisits(static_cast<long long>(std::llround(rate))) + L"/秒";
     }
     if (view.proven) text += L" · 已解算";
@@ -560,29 +667,66 @@ std::wstring analysisEffortText(const EngineAnalysisView& view) {
     return text;
 }
 
+// Visits per second, from the change between two snapshots of the same command.
+// Both numbers are the engine's about that command, so whatever the tree held when
+// the search started is the baseline, not part of the rate.
+void noteSnapshotRate(const std::string& commandId, const EngineAnalysisView& view) {
+    if (commandId != g_rateCommand || view.visits < g_rateVisits ||
+        view.elapsedMs < g_rateMs) {
+        g_rateCommand = commandId;
+        g_rateVisits = view.visits;
+        g_rateMs = view.elapsedMs;
+        return;
+    }
+    // A window long enough not to jump on every snapshot, short enough to follow a
+    // change of speed.
+    const long long elapsed = view.elapsedMs - g_rateMs;
+    if (elapsed < 400) return;
+    g_rate = (view.visits - g_rateVisits) * 1000.0 / static_cast<double>(elapsed);
+    g_rateVisits = view.visits;
+    g_rateMs = view.elapsedMs;
+}
+
+// The speed to show next to a position: only the search that is running now has
+// one, and only for the position it is running on.
+double liveRate() {
+    if (!g_analysisOn || g_analysisNode != g_record.current()) return 0.0;
+    return g_rate;
+}
+
 bool sendEngine(const std::string& line) {
     if (!g_engineClient.running()) return false;
     return g_engineClient.send(line);
 }
 
-void applyEngineAnalysis(int node, const std::string& payload) {
+void applyEngineAnalysis(int node, const std::string& payload, const std::string& commandId) {
     EngineAnalysisView view;
     std::string error;
     if (!parseAnalysis(payload, view, &error)) {
         g_engineMessage = L"引擎分析数据无法解析：" + widen(error);
         return;
     }
-    g_engineMessage = g_enginePending ? L"引擎思考中…" : L"分析中…";
+    noteSnapshotRate(commandId, view);
+    // A snapshot is not a search: it must not claim to be analysing a position the
+    // user paused.
+    if (!g_snapshot) g_engineMessage = g_enginePending ? L"引擎思考中…" : L"分析中…";
     if (!g_record.contains(node)) return;
+    // An empty tree says nothing: a snapshot of a position the engine never searched
+    // must not wipe the numbers already cached for it.
+    if (view.visits <= 0 && !view.proven) return;
     RecordNode& target = g_record.node(node);
     if (!analysisReplaces(view, g_analysisRun, target.analysis, target.run)) return;
     g_record.setAnalysis(node, std::move(view), g_analysisRun);
+    g_recordDirty = true;
 }
 
 void startEngineAnalysis(int visits) {
     if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || g_position.gameOver()) return;
+    // Never during a game: the numbers would be advice.
+    if (g_game.phase == GamePhase::Playing) return;
     g_enginePending = false;
     sendEngine("stop");
+    g_silentAnalysis = false;
     g_analysisOn = true;
     g_analysisFinished = false;
     g_analysisNode = g_record.current();
@@ -599,6 +743,68 @@ void startEngineAnalysis(int visits) {
 
 void startEngineAnalysis() { startEngineAnalysis(g_analysisVisits); }
 
+// The visits the position after `move` already has, according to the search of the
+// position it was played from: the move's own entry in that analysis *is* the
+// child's subtree.  Zero when that search never touched the move.
+int inheritedVisits(int parent, Move move) {
+    if (!g_record.contains(parent)) return 0;
+    const EngineAnalysisView& view = g_record.node(parent).analysis;
+    if (!view.valid) return 0;
+    if (!isPass(move) && move.cell < kCells && view.hasCell[move.cell] &&
+        view.cells[move.cell].move == move) {
+        return view.cells[move.cell].visits;
+    }
+    for (const AnalysisCandidateView& candidate : view.candidates) {
+        if (candidate.move == move) return candidate.visits;
+    }
+    return 0;
+}
+
+// Publishes what the engine's tree already says about the position on screen.
+// `play` carries the searched subtree into the child, so after a move the engine
+// holds numbers for the new position even while the analysis is paused.  A budget
+// the tree has already spent costs no search: the engine reports the tree as it
+// stands, and the position shows its analysis at once instead of waiting for the
+// next Space.
+void requestAnalysisSnapshot(int visits) {
+    if (visits <= 0) return;
+    if (g_game.phase == GamePhase::Playing) return;
+    if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
+    if (g_position.gameOver()) return;
+    if (g_analysisOn || g_enginePending || g_silentAnalysis) return;
+    // Nothing to fetch when this position already carries a deeper analysis: a
+    // variation that was studied before, or a record read from a file.  A solved
+    // one is exact, and no sample is going to improve on it.
+    const EngineAnalysisView& cached = currentAnalysis();
+    if (cached.valid && (cached.proven || cached.visits >= visits)) return;
+    g_analysisNode = g_record.current();
+    g_analysisId = std::to_string(++g_commandId);
+    g_snapshot = true;
+    sendEngine(g_analysisId + " analyze " +
+               std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
+               std::to_string(visits));
+}
+
+// A game's own search, run while the user is to move.  Nothing is drawn from it:
+// it exists so that every position of the game has an analysis once the game is
+// over.  `play` left the engine's tree rooted here, so the visits the opponent's
+// move already received are not paid for twice.
+void startSilentAnalysis() {
+    if (g_game.phase != GamePhase::Playing) return;
+    if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
+    if (g_position.gameOver() || !humanToMove()) return;
+    g_enginePending = false;
+    sendEngine("stop");
+    g_analysisOn = false;
+    g_analysisFinished = false;
+    g_silentAnalysis = true;
+    g_analysisNode = g_record.current();
+    g_analysisId = std::to_string(++g_commandId);
+    sendEngine(g_analysisId + " analyze " +
+               std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
+               std::to_string(std::max(1, g_game.visits)));
+}
+
 void stopEngineAnalysis() {
     g_analysisOn = false;
     sendEngineStopIfRunning();
@@ -610,6 +816,8 @@ void stopEngineAnalysis() {
 // screen -- they are still the best information about this position.
 void toggleAnalysis() {
     if (g_position.gameOver() || g_engineChoice == EngineChoice::Off) return;
+    // The engine is the opponent during a game; there is nothing to study.
+    if (g_game.phase == GamePhase::Playing) return;
     // Space must not cancel a move the computer is in the middle of choosing.
     if (g_enginePending) return;
     if (g_analysisOn) {
@@ -645,12 +853,14 @@ void syncEnginePosition() {
     }
     g_engineMessage = L"引擎已同步";
     if (g_analysisOn && !g_position.gameOver()) startEngineAnalysis();
+    if (g_game.phase == GamePhase::Playing && humanToMove()) startSilentAnalysis();
 }
 
 void stopEngineProcess() {
     g_engineClient.stop();
     g_engineReady = false;
     g_analysisOn = false;
+    g_silentAnalysis = false;
     g_enginePending = false;
     g_analysisNode = -1;
     g_engineMessage = L"引擎未启用";
@@ -1332,7 +1542,7 @@ void openSettings() {
     label(L"分析访问上限（0 = 不限）", top);
     g_settingsAnalysisEdit = edit(top, g_analysisVisits);
     top += rowHeight;
-    label(L"落子访问上限", top);
+    label(L"对局每步预算（默认）", top);
     g_settingsPlayEdit = edit(top, g_playVisits);
     top += rowHeight;
     label(L"A值（步长 0.5）", top);
@@ -1440,7 +1650,6 @@ void setEngineChoice(EngineChoice choice) {
         }
     }
     syncEngineChecks();
-    noteComputerToMove();
     refresh();
 }
 
@@ -1463,21 +1672,37 @@ void handleEngineLine(const std::string& raw) {
     }
     if (line.rfind("info ", 0) == 0) {
         // Only the search that is running now may write to the node on screen: a
-        // line from the previous one is a number about another position.
+        // line from the previous one is a number about another position.  A game's
+        // silent analysis writes too -- its numbers are kept, just not drawn.
         const std::string& running = g_enginePending ? g_pendingReplyId : g_analysisId;
-        if ((g_analysisOn || g_enginePending) && g_analysisNode >= 0 && commandId == running) {
-            applyEngineAnalysis(g_analysisNode, line.substr(5));
+        if ((g_analysisOn || g_enginePending || g_silentAnalysis || g_snapshot) &&
+            g_analysisNode >= 0 && commandId == running) {
+            applyEngineAnalysis(g_analysisNode, line.substr(5), commandId);
         }
         return;
     }
     if (line.rfind("= done", 0) == 0) {
         // The analysis ran out of budget on its own.  The numbers stay on screen
         // and the tree stays in the engine, so Space can extend it.  A budget that
-        // ends late belongs to a search that is no longer on screen: ignore it,
-        // or it would pause the search that replaced it.
-        if (!g_analysisId.empty() && commandId != g_analysisId) return;
+        // ends late belongs to a search that is no longer the one on screen
+        // (g_analysisId is cleared when the position moves): ignore it, or it would
+        // pause -- or "finish" -- the search that replaced it.
+        if (g_analysisId.empty() || commandId != g_analysisId) return;
+        if (g_snapshot) {
+            // A snapshot request has said what it had to say; the pause it was made
+            // from stays a pause.
+            g_snapshot = false;
+            refresh();
+            return;
+        }
         g_analysisOn = false;
         g_analysisFinished = true;
+        if (g_silentAnalysis) {
+            // A game's background search says nothing and leaves no state behind:
+            // the user is playing, not studying.
+            g_silentAnalysis = false;
+            return;
+        }
         g_engineMessage = L"已达访问上限";
         refresh();
         return;
@@ -1506,6 +1731,7 @@ void handleEngineLine(const std::string& raw) {
         g_thinking = false;
         recordMove(Move(kPassCell, kPassNumber), g_position.sideToMove());
         refresh();
+        if (aiToMove()) maybeAiMove();
         return;
     }
     std::istringstream input(payload);
@@ -1534,6 +1760,7 @@ void handleEngineLine(const std::string& raw) {
     recordMove(move, g_position.sideToMove());
     g_engineMessage = L"引擎已落子";
     refresh();
+    // A forced pass can hand the turn straight back: the engine moves again.
     if (aiToMove()) maybeAiMove();
 }
 
@@ -1553,6 +1780,12 @@ void syncRulesetChecks() {
 // incompatible move generators and incompatible value heads.
 bool setRuleset(Ruleset ruleset) {
     if (ruleset == g_ruleset) return true;
+    if (g_game.phase == GamePhase::Playing) {
+        MessageBoxW(g_hwnd, L"对局进行中：先 对局 → 结束对局，再换规则。",
+                    L"切换规则", MB_OK | MB_ICONINFORMATION);
+        syncRulesetChecks();
+        return false;
+    }
     if (g_position.stones() > 0) {
         MessageBoxW(g_hwnd, L"换规则需要先开新局（规则不能在一盘棋中途切换）。",
                     L"切换规则", MB_OK | MB_ICONINFORMATION);
@@ -1591,11 +1824,12 @@ void syncEngineChecks() {
 // ---------------------------------------------------------------------------
 struct Layout {
     RECT client{};
-    RECT left{};     // the analysis panel
+    RECT left{};     // the analysis panel; empty during a game
     RECT board{};
     RECT right{};  // the record tree
     RECT bottom{}; // A value and the pieces in hand
     int cell = 60;
+    bool analysisPanel = true;
 };
 
 Layout computeLayout(HWND hwnd) {
@@ -1603,25 +1837,60 @@ Layout computeLayout(HWND hwnd) {
     GetClientRect(hwnd, &result.client);
     const int margin = scale(16);
     const int gap = scale(14);
-    const int leftWidth = scale(292);
-    const int rightWidth = scale(246);
     const int barHeight = scale(64);
     const int coord = scale(24);
+    const int top = margin;
+    const int bottom = result.client.bottom - barHeight - scale(8);
+    const int slotHeight = bottom - top;
 
-    result.left = {margin, margin, margin + leftWidth,
-                   result.client.bottom - barHeight - scale(8)};
+    // During a game the analysis panel is not drawn at all: the board and the
+    // record get the room back, and there is no panel to read the engine's
+    // numbers off while it is the opponent.
+    result.analysisPanel = g_game.phase != GamePhase::Playing;
+    const int leftMin = result.analysisPanel ? scale(292) : 0;
+    const int rightMin = scale(246);
+    // A panel has no use beyond a certain width -- these hold at full screen and
+    // are where the extra room goes after that.
+    const int leftMax = scale(560);
+    const int rightMax = scale(460);
+
+    // The board takes what the height allows first; the panels then take the width
+    // the board does not need.  Both used to be fixed, so a maximised window kept
+    // a band of empty background on either side of the board.
     result.bottom = {0, result.client.bottom - barHeight, result.client.right, result.client.bottom};
-    result.right = {result.client.right - margin - rightWidth, result.left.top,
-                    result.client.right - margin, result.left.bottom};
 
-    const int slotLeft = result.left.right + gap;
-    const int slotWidth = result.right.left - gap - slotLeft;
-    const int slotHeight = result.left.bottom - result.left.top;
-    int cell = std::min((slotWidth - 2 * coord) / 9, (slotHeight - 2 * coord) / 9);
-    cell = std::max(scale(26), std::min(cell, scale(72)));
+    const int widthForMinPanels =
+        result.client.right - 2 * margin - 2 * gap - leftMin - rightMin;
+    const int cellByWidth = (widthForMinPanels - 2 * coord) / 9;
+    const int cellByHeight = (slotHeight - 2 * coord) / 9;
+    int cell = std::clamp(std::min(cellByWidth, cellByHeight), scale(26), scale(72));
+
+    const int boardWidth = cell * 9 + 2 * coord;
+    const int spare = result.client.right - 2 * margin - 2 * gap - boardWidth;
+    int leftWidth = result.analysisPanel
+                        ? std::clamp(spare * 55 / 100, leftMin, leftMax)
+                        : 0;
+    int rightWidth = std::clamp(spare - leftWidth, rightMin, rightMax);
+    // A clamp can leave the two panels wider than the spare room; the minimum cell
+    // size is the floor, so this cannot recurse -- it can only give back pixels.
+    const int slotWidth = result.client.right - 2 * margin - 2 * gap - leftWidth - rightWidth;
+    if (slotWidth < boardWidth) {
+        const int shortfall = boardWidth - slotWidth;
+        const int giveLeft = std::min(shortfall / 2, std::max(0, leftWidth - leftMin));
+        leftWidth -= giveLeft;
+        rightWidth -= shortfall - giveLeft;
+    }
+
+    result.left = {margin, top, margin + leftWidth, bottom};
+    result.right = {result.client.right - margin - rightWidth, top,
+                    result.client.right - margin, bottom};
+
+    const int slotLeft = result.analysisPanel ? result.left.right + gap : margin;
+    const int slot = result.right.left - gap - slotLeft;
+    cell = std::clamp(std::min(cell, (slot - 2 * coord) / 9), scale(26), scale(72));
     const int size = cell * 9;
-    const int boardLeft = slotLeft + (slotWidth - size) / 2;
-    const int boardTop = result.left.top + (slotHeight - size) / 2;
+    const int boardLeft = slotLeft + (slot - size) / 2;
+    const int boardTop = top + (slotHeight - size) / 2;
     result.board = {boardLeft, boardTop, boardLeft + size, boardTop + size};
     result.cell = cell;
     return result;
@@ -1665,12 +1934,10 @@ bool contains(const RECT& rect, POINT point) {
 // The record tree's geometry, shared by the drawing and the hit test.
 //
 // It is laid out like a score sheet, not like a wide diagram: one row per move,
-// the trunk continuing straight down and an alternative starting an indented
-// block right after the move it replaces.  A 54-move game has 54 columns if you
+// the trunk continuing straight down and the other moves at a fork listed indented
+// right under the position they fork from.  A 54-move game has 54 columns if you
 // put the plies on the x axis, and this panel is 246 px wide -- a column tree
-// showed five moves and hid the rest.  Vertically there is room to scroll, and
-// the row order (move, its alternatives, then the next move of the trunk) is the
-// order a player reads a record in.
+// showed five moves and hid the rest.  Vertically there is room to scroll.
 struct TreeCell {
     int node = 0;
     RECT box{};
@@ -1702,17 +1969,23 @@ TreeLayout computeTreeLayout(const Layout& layout, int scroll) {
         tree.cells.push_back(cell);
         ++row;
     };
-    // PGN order: the move, then its alternatives indented right after it, then
-    // the move's own continuation.  That is exactly where a reader looks for
-    // "what else could he have played here", and the trunk stays contiguous.
+    // The alternatives come first, indented, and the move that was actually played
+    // follows them:
+    //
+    //   23
+    //    ⌞24    another move after 23
+    //   24      the move that was played
+    //
+    // The trunk used to be written first, which put the elbow under the trunk row:
+    // the alternative then read as if it hung off 24 instead of off 23.
     std::function<void(int, int)> walkRest = [&](int id, int level) {
         const auto& children = g_record.childrenOf(id);
         if (children.empty()) return;
-        emit(children.front(), level, false);
         for (std::size_t i = 1; i < children.size(); ++i) {
             emit(children[i], level + 1, true);
             walkRest(children[i], level + 1);
         }
+        emit(children.front(), level, false);
         walkRest(children.front(), level);
     };
     emit(g_record.root(), 0, false);
@@ -1776,10 +2049,10 @@ constexpr double kMarkWinRateWindow = 0.10;
 constexpr double kMarkVisitFloor = 0.20;
 constexpr int kMarkAlwaysShow = 6;
 
-// A move that beat the number the previous position gave it by this much is
-// marked as a find (blue) rather than as a good move (green): half the width of
-// the board's red-to-green ramp, which is where a rise stops being noise.
-constexpr double kRowGainWindow = 0.05;
+// A move that gained this much is marked as a find (blue) rather than as a good
+// move (green): half the width of the red-to-green ramp, which is where a rise
+// stops being noise, in win-rate points or in points of margin.
+constexpr double kRowGainWindow = 0.5;
 
 COLORREF markColor(double relative, bool best) {
     if (best) return RGB(126, 196, 255);  // light blue
@@ -1787,30 +2060,56 @@ COLORREF markColor(double relative, bool best) {
     return mixColor(RGB(214, 92, 82), RGB(96, 186, 118), t);
 }
 
-void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
-    const auto& analysis = currentAnalysis();
-    if (rankedCells.empty()) return;
-    const double bestRate = displayWinRate(analysis.cells[rankedCells.front()]);
-    const int cell = layout.cell;
-    const RECT& board = layout.board;
+// How good a move was, in [-1, 1]: its win-rate gain, or -- when the win rate
+// barely moved -- the points it gained or gave up.  Both scales are 10 points wide,
+// so "red at -1" means "gave up a tenth of the win rate or ten points of margin".
+double verdictGrade(const MoveVerdict& verdict) {
+    const double win = verdict.winrate / kMarkWinRateWindow;
+    if (std::fabs(verdict.winrate) >= 0.01 || !verdict.hasScore) return win;
+    return verdict.score / 10.0;
+}
 
+// Which moves the board actually marks: six always, then only the ones close to
+// the best and really searched.  It is also the set a hover can answer for -- a
+// point that is not on the board cannot be pointed at.
+std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
+                              const std::vector<int>& rankedCells) {
+    std::vector<int> visible;
+    if (rankedCells.empty()) return visible;
+    const double bestRate = displayWinRate(analysis.cells[rankedCells.front()]);
     int mostVisits = 0;
     for (int index : rankedCells) mostVisits = std::max(mostVisits, analysis.cells[index].visits);
+    for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
+        const int cellIndex = rankedCells[rank];
+        const auto& info = analysis.cells[cellIndex];
+        const bool topMark = rank < kMarkAlwaysShow;
+        const double relative = displayWinRate(info) - bestRate;
+        if (!topMark && !info.proven && relative < -kMarkWinRateWindow) continue;
+        if (!topMark && !info.proven && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
+            continue;
+        }
+        visible.push_back(cellIndex);
+    }
+    return visible;
+}
+
+void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
+    const auto& analysis = currentAnalysis();
+    const std::vector<int> visible = visibleMarks(analysis, rankedCells);
+    if (visible.empty()) return;
+    const double bestRate = displayWinRate(analysis.cells[visible.front()]);
+    const int cell = layout.cell;
+    const RECT& board = layout.board;
 
     const int radius = static_cast<int>(cell * 0.40);
     const int corner = std::max(2, radius / 4);
     const int rowHeight = std::max(8, (radius * 2) / 3);
     const int textTop = -radius;
-    for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
-        const int cellIndex = rankedCells[rank];
+    for (std::size_t rank = 0; rank < visible.size(); ++rank) {
+        const int cellIndex = visible[rank];
         const auto& info = analysis.cells[cellIndex];
-        const bool topMark = rank < kMarkAlwaysShow;
         const double rate = displayWinRate(info);
         const double relative = rate - bestRate;
-        if (!topMark && !info.proven && relative < -kMarkWinRateWindow) continue;
-        if (!topMark && !info.proven && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
-            continue;
-        }
         const COLORREF colour = markColor(relative, rank == 0);
         const int cx = board.left + xOf(cellIndex) * cell + cell / 2;
         const int cy = board.top + (8 - yOf(cellIndex)) * cell + cell / 2;
@@ -1819,11 +2118,14 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
         // Which piece to play is half of the move: the same cell takes nine
         // numbers, and a mark that says "42%" says nothing about which of them.
         // The number sits on the top-right corner, raised, the way the count sits
-        // on the chips: a superscript, not a fourth line.
+        // on the chips: a superscript, not a fourth line.  Its colour is the side
+        // that plays it -- the next move -- which is also what tells this badge
+        // apart from the preview's step counter, the one bright yellow thing.
         const int dot = std::max(scale(6), radius / 3);
         const int dotX = cx + radius - dot / 2;
         const int dotY = cy - radius + dot / 2;
-        filledCircle(dc, dotX, dotY, dot, RGB(28, 32, 38));
+        filledCircle(dc, dotX, dotY, dot, g_position.sideToMove() == Player::Red ? kRed : kBlack,
+                     RGB(248, 242, 228), std::max(1, scale(1)));
         drawTextAt(dc, std::to_wstring(info.move.number), dotX - dot, dotY - dot, dot * 2, dot * 2,
                    g_fontTiny, RGB(255, 245, 232));
         int y = cy + textTop;
@@ -1845,9 +2147,98 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     }
 }
 
+// Where the record goes next from the node on screen.  Analysis answers "what if";
+// the move that was actually played is the one fact it cannot tell you, and after
+// stepping back it is the move you are looking for.  It is an outline in the mover's
+// own colour and shape, drawn outside the analysis mark so the numbers stay
+// readable.  The other moves of the record at this position are outlines too, but
+// thinner: they are how the game could have gone, not how it did.
+void drawNextMoves(HDC dc, const Layout& layout) {
+    // A game in progress has no "next" to show: the opponent's answer is not known,
+    // and the rows that do exist belong to the position the game was started from.
+    if (g_game.phase == GamePhase::Playing) return;
+    const auto& children = g_record.childrenOf(g_record.current());
+    if (children.empty()) return;
+    const int cell = layout.cell;
+    const RECT& board = layout.board;
+    const Player mover = g_position.sideToMove();
+    const COLORREF ink = mover == Player::Red ? kRed : kBlack;
+    const auto& analysis = currentAnalysis();
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        const RecordNode& child = g_record.node(children[i]);
+        if (isPass(child.move)) continue;
+        const bool trunk = i == 0;
+        const int radius = static_cast<int>(cell * 0.475);
+        const int cx = board.left + xOf(child.move.cell) * cell + cell / 2;
+        const int cy = board.top + (8 - yOf(child.move.cell)) * cell + cell / 2;
+        const COLORREF colour = trunk ? ink : mixColor(ink, kBoard, 0.45);
+        outlineRound(dc, cx, cy, radius, trunk ? std::max(2, scale(2)) : 1, colour);
+        // A mark on the same cell already carries the piece's number as its
+        // superscript; without one, the outline has to say it.
+        if (!analysis.hasCell[child.move.cell]) {
+            drawTextAt(dc, std::to_wstring(child.move.number), cx - radius + scale(2),
+                       cy - radius + scale(2), (radius - scale(2)) * 2, (radius - scale(2)) * 2,
+                       g_fontPiece, colour);
+        }
+    }
+}
+
+// The line the engine expects after the move under the cursor -- the main line, the
+// one the panel would put first at every step.  It replaces the marks while it is
+// shown: once the question is "and then what", the numbers are the clutter.
+const std::vector<Move>* hoveredLine(const std::vector<int>& rankedCells) {
+    if (g_game.phase == GamePhase::Playing) return nullptr;
+    if (g_hoverCell < 0 || !humanToMove() || g_thinking) return nullptr;
+    const auto& analysis = currentAnalysis();
+    if (!analysis.valid || !analysis.hasCell[g_hoverCell]) return nullptr;
+    // Only a mark that is on the board can be hovered.
+    const std::vector<int> visible = visibleMarks(analysis, rankedCells);
+    if (std::find(visible.begin(), visible.end(), static_cast<int>(g_hoverCell)) == visible.end()) {
+        return nullptr;
+    }
+    const CellAnalysisView& cell = analysis.cells[g_hoverCell];
+    return cell.line.empty() ? nullptr : &cell.line;
+}
+
+// The forecast, drawn over the board rather than played into the position: the move
+// under the cursor first, then its replies, each one fainter than the last.  Every
+// stone says which move of the line it is, in the top-right corner, so "how far does
+// this go" is answered by the line itself and nothing else has to be drawn.
+void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line) {
+    const int cell = layout.cell;
+    const RECT& board = layout.board;
+    Player side = g_position.sideToMove();
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const Move move = line[i];
+        if (!isPass(move)) {
+            const int cx = board.left + xOf(move.cell) * cell + cell / 2;
+            const int cy = board.top + (8 - yOf(move.cell)) * cell + cell / 2;
+            const int radius = static_cast<int>(cell * 0.355);
+            const double fade = std::min(0.60, 0.16 + 0.11 * static_cast<double>(i));
+            const COLORREF ink = side == Player::Red ? kRed : kBlack;
+            const RECT body{cx - radius, cy - radius, cx + radius, cy + radius};
+            roundRect(dc, body, std::max(2, radius / 4), mixColor(ink, kBoard, fade),
+                      mixColor(kBoardLine, kBoard, 0.45), std::max(1, scale(1)));
+            drawTextAt(dc, std::to_wstring(move.number), cx - radius, cy - radius, radius * 2,
+                       radius * 2, g_fontPiece, mixColor(kBoard, kText, 0.30));
+            const int dot = std::max(scale(7), radius / 3);
+            const int dotX = cx + radius - dot / 2;
+            const int dotY = cy - radius + dot / 2;
+            // Step number: bright yellow with dark text, the one badge that is not
+            // about a piece, so it cannot be read as one.
+            filledCircle(dc, dotX, dotY, dot, kPreviewYellow, RGB(28, 32, 38),
+                         std::max(1, scale(1)));
+            drawTextAt(dc, std::to_wstring(i + 1), dotX - dot, dotY - dot, dot * 2, dot * 2,
+                       g_fontTiny, RGB(28, 32, 38));
+        }
+        side = side == Player::Red ? Player::Black : Player::Red;
+    }
+}
+
 void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
     const int cell = layout.cell;
     const RECT& board = layout.board;
+    const std::vector<Move>* preview = hoveredLine(rankedCells);
 
     fillRectColor(dc, board, kBoard);
     for (int i = 0; i < scale(5); ++i) {
@@ -1863,7 +2254,7 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
         line(dc, board.left, y, board.right, y, kBoardLine, i == 0 || i == 9 ? 2 : 1);
     }
 
-    drawAnalysisMarks(dc, layout, rankedCells);
+    if (!preview) drawAnalysisMarks(dc, layout, rankedCells);
 
     const int stars[5][2] = {{2, 2}, {6, 2}, {4, 4}, {2, 6}, {6, 6}};
     for (const auto& star : stars) {
@@ -1887,7 +2278,8 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
                    kMuted);
     }
 
-    if (g_hoverCell >= 0 && humanToMove() && !g_thinking && g_position.stoneAt(g_hoverCell) == 0 &&
+    if (!preview && g_hoverCell >= 0 && humanToMove() && !g_thinking &&
+        g_position.stoneAt(g_hoverCell) == 0 &&
         g_position.remaining(g_position.sideToMove(), g_selected) > 0) {
         const int x = xOf(g_hoverCell);
         const int y = yOf(g_hoverCell);
@@ -1897,8 +2289,10 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
                   g_selected, true);
     }
 
-    // The move that reached this node: a wide, heavy ring, because the thin one
-    // read as part of the piece.
+    // The move that reached this node.  It used to be a gold ring, which sat on a
+    // tan board at almost the same colour and disappeared; now it is a dark ring
+    // with a light one outside it, so it reads on the board, on a red stone and on
+    // a black one.
     const Move last = g_record.current() > 0 ? g_position.lastMove() : Move{};
     for (int y = 0; y < 9; ++y) {
         for (int x = 0; x < 9; ++x) {
@@ -1910,19 +2304,18 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
             const int radius = static_cast<int>(cell * 0.37);
             drawStone(dc, cx, cy, radius, stone > 0, stone > 0 ? stone : -stone);
             if (!isPass(last) && last.valid() && last.cell == cellIndex) {
-                const int grow = scale(6);
-                const RECT ring{cx - radius - grow, cy - radius - grow, cx + radius + grow,
-                                cy + radius + grow};
-                HPEN pen = CreatePen(PS_SOLID, std::max(scale(3), scale(4)), kGold);
-                HGDIOBJ old = SelectObject(dc, pen);
-                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                RoundRect(dc, ring.left, ring.top, ring.right, ring.bottom, std::max(4, radius / 2),
-                          std::max(4, radius / 2));
-                SelectObject(dc, oldBrush);
-                SelectObject(dc, old);
-                DeleteObject(pen);
+                const int grow = scale(5);
+                outlineRound(dc, cx, cy, radius + grow, std::max(2, scale(3)), RGB(38, 32, 24));
+                outlineRound(dc, cx, cy, radius + grow + std::max(2, scale(3)), scale(1),
+                             RGB(252, 247, 236));
             }
         }
+    }
+
+    if (preview) {
+        drawPreviewLine(dc, layout, *preview);
+    } else {
+        drawNextMoves(dc, layout);
     }
 }
 
@@ -1951,6 +2344,37 @@ double scoreStep(double maxScore) {
     return 100.0;
 }
 
+// The trunk of the record, one entry per column of the chart: from the first move
+// through the node on screen and on to the end of the game.  The root has no
+// column -- it is the position before any curve starts.
+std::vector<int> chartTrunk() {
+    return g_record.mainLine(g_record.current());
+}
+
+// The plot inside the chart's box: a small margin at the top and bottom, and a
+// gutter on the right for the score labels so they never sit on the curves.
+RECT chartPlot(const RECT& box) {
+    return {box.left + scale(8), box.top + scale(12), box.right - scale(26),
+            box.bottom - scale(12)};
+}
+
+// The move under a click on the chart.  The columns are the moves, so the answer is
+// the nearest one: pointing at a point on the curve is how you ask for that move.
+bool chartNodeAt(POINT point, int* node) {
+    if (!contains(g_chartOnScreen, point)) return false;
+    const std::vector<int> trunk = chartTrunk();
+    if (trunk.empty()) return false;
+    const RECT plot = chartPlot(g_chartOnScreen);
+    if (plot.right - plot.left < scale(40)) return false;
+    const int columns = std::max(2, static_cast<int>(trunk.size()));
+    const double stepX = static_cast<double>(plot.right - plot.left) / (columns - 1);
+    const int column = std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(point.x - plot.left) / stepX)), 0,
+        static_cast<int>(trunk.size()) - 1);
+    *node = trunk[static_cast<std::size_t>(column)];
+    return true;
+}
+
 // The whole game, not just the line to the node on screen.  A record is a tree, and
 // a chart of a tree needs one line: the trunk is drawn solid -- children[0]
 // everywhere, the rows the record panel shows without an indent -- from the start,
@@ -1963,12 +2387,12 @@ void drawChart(HDC dc, const RECT& box) {
     const std::vector<int> path = g_record.line(node);
     const int width = box.right - box.left;
     roundRect(dc, box, scale(8), kPanelDeep);
+    g_chartOnScreen = box;
 
-    std::vector<int> main = path;
-    for (int walk = node; !g_record.childrenOf(walk).empty();) {
-        walk = g_record.childrenOf(walk).front();
-        main.push_back(walk);
-    }
+    // The trunk already runs from the start through this node and on to the end of
+    // the game; anything appended after it would draw the tail of the game a second
+    // time, one column further right.
+    std::vector<int> main = chartTrunk();
     std::vector<int> alternative;
     // `path` is empty at the root, and a fork needs the column of the position it
     // forks from: there is none before the first move, so the opening shows the
@@ -1996,11 +2420,11 @@ void drawChart(HDC dc, const RECT& box) {
         return;
     }
 
-    const int plotTop = box.top + scale(12);
-    const int plotBottom = box.bottom - scale(12);
-    const int plotLeft = box.left + scale(8);
-    // A gutter on the right for the score labels, so they never sit on the curves.
-    const int plotRight = box.right - scale(26);
+    const RECT plot = chartPlot(box);
+    const int plotTop = plot.top;
+    const int plotBottom = plot.bottom;
+    const int plotLeft = plot.left;
+    const int plotRight = plot.right;
     if (plotBottom - plotTop < scale(20) || plotRight - plotLeft < scale(40)) return;
     const int columns = std::max(2, static_cast<int>(main.size()));
     const double stepX = static_cast<double>(plotRight - plotLeft) / (columns - 1);
@@ -2057,9 +2481,12 @@ void drawChart(HDC dc, const RECT& box) {
         }
     }
 
-    // Where the node on screen sits in the whole game.
+    // Where the node on screen sits in the whole game.  It is a locator, not a
+    // curve, so it has to be readable at a glance: a dark grey line on a dark panel
+    // was invisible at the size this chart is drawn.
     if (!path.empty()) {
-        line(dc, xAt(forkColumn), plotTop, xAt(forkColumn), plotBottom, RGB(52, 58, 70), 2);
+        const COLORREF here = mixColor(kPanelDeep, kText, 0.55);
+        line(dc, xAt(forkColumn), plotTop, xAt(forkColumn), plotBottom, here, 2);
     }
 
     // A segment is drawn only between two *analysed* points: a gap is the honest
@@ -2116,6 +2543,20 @@ void drawChart(HDC dc, const RECT& box) {
     drawDots(alternative, forkColumn, true);
 }
 
+// A game can end three ways: the stones ran out (the rules decide the result), a
+// resignation (one side wins by giving up), or 结束对局 (the position is judged as
+// it stands).  Only the first is a terminal position, so "the game is over" is not
+// the same question as "position.gameOver()" -- the session carries the other two.
+bool reviewOver() {
+    return g_position.gameOver() ||
+           (g_game.phase == GamePhase::Finished && g_record.current() == g_game.finalNode);
+}
+
+Outcome reviewOutcome() {
+    if (g_position.gameOver()) return g_position.outcome(g_aValue);
+    return g_game.phase == GamePhase::Finished ? g_game.result : Outcome::Ongoing;
+}
+
 void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
     const RECT& box = layout.left;
     roundRect(dc, box, scale(12), kPanel);
@@ -2126,7 +2567,7 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
 
     // 行棋方, or the end of the game.  A finished game is not a headline: the
     // header says so in grey and the row below carries the result.
-    const bool over = g_position.gameOver();
+    const bool over = reviewOver();
     const Player side = g_position.sideToMove();
     if (over) {
         filledCircle(dc, x + scale(8), y + scale(11), scale(6), RGB(92, 98, 110));
@@ -2147,11 +2588,16 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
     // the result, and repeating that as a win rate would only say it twice.
     double redRate = 0.5;
     if (over) {
-        const Outcome outcome = g_position.outcome(g_aValue);
+        const Outcome outcome = reviewOutcome();
         const COLORREF colour = outcome == Outcome::RedWin ? kRedSoft
                                 : outcome == Outcome::BlackWin ? RGB(198, 204, 216)
                                                                : kGreen;
-        drawTextAt(dc, outcomeText(outcome), x, y, width / 2, scale(20), g_fontUi, colour,
+        // "红胜 · 认输": the verdict and how it came about.  A game that ended in
+        // the middle of the board has no other place to say the score, so the row
+        // carries the position's own number.
+        std::wstring verdict = outcomeText(outcome);
+        if (!g_game.note.empty()) verdict += L" · " + g_game.note;
+        drawTextAt(dc, verdict, x, y, width / 2, scale(20), g_fontUi, colour,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         drawTextAt(dc, signedDecimal(g_position.finalScore(g_aValue)), x + width / 2, y,
                    width / 2, scale(20), g_fontSmall, kMuted,
@@ -2187,7 +2633,7 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
     if (over) {
         // A finished game has a winner, not a split: an all-black bar on a black
         // win would look like "no data", so the whole bar takes the winner's colour.
-        const Outcome outcome = g_position.outcome(g_aValue);
+        const Outcome outcome = reviewOutcome();
         const COLORREF won = outcome == Outcome::RedWin ? kRed
                              : outcome == Outcome::BlackWin ? RGB(74, 79, 90) : kGreen;
         roundRect(dc, bar, scale(7), won);
@@ -2199,15 +2645,16 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
     }
     y += scale(14) + scale(10);
 
-    // Nothing to analyse and no move to pick once the game is over: the rest of the
-    // panel is the result and the chart.
-    if (!over) {
+    // Nothing to analyse and no move to pick once the board is full: the rest of
+    // the panel is the result and the chart.  A game that ended early (resignation,
+    // 结束对局) still has moves to look at, so those sections stay.
+    if (!g_position.gameOver()) {
         // AI 评估: how much the search has spent, and how fast.
         drawTextAt(dc, L"AI评估", x, y, scale(56), scale(18), g_fontSmall, kMuted,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         std::wstring engineLine = L"--";
         if (analysis.valid) {
-            engineLine = analysisEffortText(analysis);
+            engineLine = analysisEffortText(analysis, liveRate());
         } else if (g_engineChoice != EngineChoice::Off) {
             engineLine = g_analysisOn ? L"搜索中…" : L"空格开始分析";
         }
@@ -2276,20 +2723,28 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
     line(dc, x, y, x + width, y, RGB(58, 66, 80));
     y += scale(6);
 
-    // 当前分值: what the board is worth if the game ended now.  Over a finished
-    // game that is the number already on the result row, so it is not said twice.
-    if (!over) {
+    // 当前分值: what the board is worth if the game ended now.  When the board is
+    // full that is the number already on the result row, so it is not said twice.
+    if (!g_position.gameOver()) {
         drawTextAt(dc, L"当前分值", x, y, scale(76), scale(22), g_fontSmall, kMuted,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         const double total = g_position.finalScore(g_aValue);
         drawTextAt(dc, signedDecimal(total), x + scale(76), y, width - scale(76), scale(22),
-                   g_fontBig, total > 0.0 ? kRedSoft : (total < 0.0 ? RGB(174, 181, 195) : kGreen),
-                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                   g_fontBig, scoreColour(total), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         y += scale(26);
     }
 
-    const RECT chart{x, y, x + width, box.bottom - scale(12)};
-    drawChart(dc, chart);
+    // The chart is pinned to the bottom of the panel and is at most square: a
+    // panel-shaped box made it tall and thin, so 54 moves were crushed into 264 px
+    // of width and the curves lived in a column.  Nothing above it decides where it
+    // starts -- whether a position has an analysis changes the rows above, not the
+    // chart, which used to grow or shrink with them.
+    const int chartBottom = box.bottom - scale(12);
+    const int chartHeight = std::min(chartBottom - y, width);
+    if (chartHeight >= scale(48)) {
+        const RECT chart{x, chartBottom - chartHeight, x + width, chartBottom};
+        drawChart(dc, chart);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2319,45 +2774,60 @@ void drawRecordTree(HDC dc, const Layout& layout) {
         const bool selected = cell.node == g_record.current();
         const bool trunk = onPath(cell.node);
         const int height = cell.box.bottom - cell.box.top;
-        if (cell.variation) {
-            // A variation is a note in the margin: a tick and a dimmer row.
-            line(dc, cell.box.left - scale(7), cell.box.top, cell.box.left - scale(7),
-                 cell.box.top + height / 2, RGB(96, 106, 124));
-            line(dc, cell.box.left - scale(7), cell.box.top + height / 2, cell.box.left - scale(2),
-                 cell.box.top + height / 2, RGB(96, 106, 124));
-        }
         if (selected) {
             roundRect(dc, cell.box, scale(3), kPanelSoft, kGold);
         } else if (trunk) {
             roundRect(dc, cell.box, scale(3), kPanelDeep);
         }
-        // What the move did to the number the position before it gave: a small
-        // block on the left of the row, never the row's own colour.  A fill reads
-        // as "this row is tagged", a block reads as "this move scored x", and it
-        // stays visible under the selection, which is exactly when you are looking
-        // at the move in question.
+        // What the move did to the mover's own numbers: a small block on the left
+        // of the row, never the row's own colour.  A fill reads as "this row is
+        // tagged", a block reads as "this move scored x", and it stays visible
+        // under the selection, which is exactly when you are looking at the move in
+        // question.  During a game it is off: a colour that says which moves were
+        // good is an evaluation, and the opponent is the machine.
         MoveVerdict verdict;
-        const bool hasVerdict =
-            node.parent >= 0 && moveVerdict(g_record.node(node.parent), node, &verdict);
+        const bool hasVerdict = g_game.phase != GamePhase::Playing && node.parent >= 0 &&
+                                moveVerdict(g_record.node(node.parent), node, &verdict);
         if (hasVerdict) {
-            // A significant rise on a move the engine never scored is the one case
-            // worth a different colour: it evaluated the position, not the move,
-            // and the move beat that verdict.  Everything else uses the board's own
-            // scale -- green at 0, red at -10 points.
-            const bool found = !verdict.scored && verdict.delta > kRowGainWindow;
-            const COLORREF tint = found ? kCyan : markColor(verdict.delta, false);
+            const double grade = verdictGrade(verdict);
+            // A clear gain is a find (blue): the position turned out better than the
+            // search before it believed.  Everything else uses the board's own scale
+            // -- green at 0, red at -10 points.
+            const COLORREF tint = grade >= kRowGainWindow
+                                      ? kCyan
+                                      : markColor(grade * kMarkWinRateWindow, false);
             const int inset = scale(1);
             RECT dash{cell.box.left + scale(1), cell.box.top + inset,
                       cell.box.left + scale(5), cell.box.bottom - inset};
             roundRect(dc, dash, scale(1), tint);
         }
         const int textLeft = cell.box.left + scale(6);
+        int numberLeft = textLeft;   // where this row's ply number starts, for the elbow
         if (cell.node != g_record.root()) {
             // The ply number, so a row tells you where in the game it is.
             const std::wstring ply = std::to_wstring(g_record.depth(cell.node));
             drawTextAt(dc, ply, textLeft, cell.box.top, scale(24), height, g_fontSmall,
                        cell.variation ? RGB(120, 126, 138) : kMuted,
                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            // The numbers are right-aligned in their column, so its width is what
+            // says where the elbow belongs: the two are one token ("⌞24").
+            SIZE extent{};
+            HGDIOBJ oldFont = SelectObject(dc, g_fontSmall);
+            GetTextExtentPoint32W(dc, ply.c_str(), static_cast<int>(ply.size()), &extent);
+            SelectObject(dc, oldFont);
+            numberLeft = textLeft + scale(24) - extent.cx;
+        }
+        if (cell.variation) {
+            // A small elbow at the left of the number, nothing more: "⌞24".  Its top
+            // end stops at the row's own top edge, i.e. right under the number of the
+            // row it hangs from, so the branch and the move above are read together.
+            // A vertical running up through the rows in between made which row the
+            // branch belonged to anyone's guess, which is why there is none.
+            const int tickX = numberLeft - scale(5);
+            const int bottom = cell.box.top + height / 2;
+            const COLORREF tick = RGB(112, 122, 140);
+            line(dc, tickX, cell.box.top, tickX, bottom, tick);
+            line(dc, tickX, bottom, numberLeft - scale(2), bottom, tick);
         }
         const std::wstring label =
             cell.node == g_record.root() ? std::wstring(L"起") : moveLabel(node.move);
@@ -2434,6 +2904,31 @@ void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
     const std::wstring ply = L"第 " + std::to_wstring(g_position.ply()) + L" 手";
     drawTextAt(dc, ply, layout.bottom.right - scale(120), barTop + scale(11), scale(100), scale(20),
                g_fontSmall, kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    // During a game the left panel is gone, so this is the only place that says
+    // whose turn it is and what the game was set to.
+    if (g_game.phase == GamePhase::Playing) {
+        // 当前分值: what the board is worth as it stands -- board score plus the A
+        // value, which the rules decide.  The panel that carries it is not drawn
+        // during a game, but this number is not advice: it is the position, and a
+        // player has to know what the position is worth.
+        const double total = g_position.finalScore(g_aValue);
+        drawTextAt(dc, L"当前分值", layout.bottom.right - scale(392), barTop + scale(11),
+                   scale(196), scale(20), g_fontSmall, kMuted,
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        drawTextAt(dc, signedDecimal(total), layout.bottom.right - scale(190), barTop + scale(9),
+                   scale(64), scale(24), g_fontBig, scoreColour(total),
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        std::wstring line;
+        if (g_thinking) {
+            line = L"电脑思考中…";
+        } else {
+            line = g_game.human == Player::Red ? L"人机 · 你执红" : L"人机 · 你执黑";
+            line += L" · 每步 " + formatVisits(g_game.visits) + L" 次";
+        }
+        drawTextAt(dc, line, layout.bottom.right - scale(296), barTop + scale(31), scale(276),
+                   scale(18), g_fontSmall, g_thinking ? kCyan : RGB(206, 176, 112),
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
 }
 
 void paintAll(HDC dc, const RECT& client) {
@@ -2442,11 +2937,13 @@ void paintAll(HDC dc, const RECT& client) {
     const Chrome chrome = computeChrome(layout);
     const auto& analysis = currentAnalysis();
     // A position that carries an analysis shows it, engine running or not: a
-    // record saved with numbers is the case this rule is for.
-    const auto rankedCells = analysis.valid ? rankAnalysisCells(analysis, g_position)
-                                            : std::vector<int>{};
+    // record saved with numbers is the case this rule is for.  During a game the
+    // analysis is in the record all the same -- only not on screen.
+    const auto rankedCells = (analysis.valid && g_game.phase != GamePhase::Playing)
+                                 ? rankAnalysisCells(analysis, g_position)
+                                 : std::vector<int>{};
     drawBoard(dc, layout, rankedCells);
-    drawLeftPanel(dc, layout, rankedCells);
+    if (layout.analysisPanel) drawLeftPanel(dc, layout, rankedCells);
     drawRecordTree(dc, layout);
     drawBottomBar(dc, layout, chrome);
 }
@@ -2459,16 +2956,17 @@ void refresh(bool immediate) {
 // ---------------------------------------------------------------------------
 // Game actions
 // ---------------------------------------------------------------------------
-void syncModeChecks() {
-    if (!g_menu) return;
-    int id = ID_MODE_HUMAN_RED;
-    if (g_mode == Mode::Pvp) id = ID_MODE_PVP;
-    else if (g_mode == Mode::HumanBlack) id = ID_MODE_HUMAN_BLACK;
-    CheckMenuRadioItem(g_modeMenu, ID_MODE_PVP, ID_MODE_HUMAN_BLACK, id, MF_BYCOMMAND);
+void syncGameMenu() {
+    if (!g_gameMenu) return;
+    const bool playing = g_game.phase == GamePhase::Playing;
+    EnableMenuItem(g_gameMenu, ID_GAME_RESIGN, MF_BYCOMMAND | (playing ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(g_gameMenu, ID_GAME_END, MF_BYCOMMAND | (playing ? MF_ENABLED : MF_GRAYED));
 }
 
 void resetGame() {
     g_record = GameRecord();
+    g_game = GameSession();
+    g_recordDirty = false;
     clearAnalysisState();
     g_treeScroll = 0;
     g_selected = 1;
@@ -2476,14 +2974,16 @@ void resetGame() {
     g_thinking = false;
     g_enginePending = false;
     rebuildPosition();
-    syncModeChecks();
+    syncGameMenu();
     if (g_engineChoice != EngineChoice::Off && g_engineReady) syncEnginePosition();
-    if (aiToMove()) maybeAiMove();
-    else refresh(true);
+    refresh(true);
 }
 
-void setMode(Mode mode) {
-    g_mode = mode;
+// 文件 → 新棋谱: the record is replaced, so a game in progress is finished first --
+// a game that was abandoned is still a game, and its record is still worth keeping.
+void newGame() {
+    endGame(GameEnd::Abandon);
+    if (!confirmDiscard()) return;
     resetGame();
 }
 
@@ -2509,40 +3009,423 @@ void selectNumber(int number) {
 
 void needEngine(const wchar_t* detail) {
     g_thinking = false;
-    g_engineMessage = detail ? detail : L"没有可用的引擎：引擎菜单 → 选择引擎程序…";
+    g_engineMessage = detail ? detail : L"引擎没有在运行：在 引擎 菜单里换一个，或 对局 → 结束对局";
     refresh();
 }
 
-// One move, because the user asked for it.  Opening a record or stepping through
-// the tree deliberately does not do this: a move the user did not ask for lands in
-// the record as a new branch, and from then on the game looks like a variation.
-void computerMove() {
-    if (!aiToMove()) {
-        MessageBeep(MB_OK);
-        return;
-    }
-    maybeAiMove();
-}
-
+// The engine's move.  It only ever happens inside a game: outside one the window
+// is a review surface and moves come from the mouse.
 void maybeAiMove() {
     if (!aiToMove() || g_thinking || g_enginePending) return;
     if (g_engineChoice != EngineChoice::Off && g_engineReady && g_engineClient.running()) {
         g_enginePending = true;
         g_thinking = true;
         // The genmove reply streams its own `info` lines, and they are the analysis
-        // of this very position: keep them on this node.  `g_analysisOn` is left
-        // alone so an analysis that was running resumes after the move.
+        // of this very position: keep them on this node.  They are not shown while
+        // the game runs, but the record keeps them for the review afterwards.
         g_analysisNode = g_record.current();
         g_engineMessage = L"引擎思考中…";
         sendEngine("stop");
         g_pendingReplyId = std::to_string(++g_commandId);
         sendEngine(g_pendingReplyId + " genmove " +
                    std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
-                   std::to_string(std::max(1, g_playVisits)));
+                   std::to_string(std::max(1, g_game.visits)));
         refresh(true);
         return;
     }
-    needEngine(L"没有可用的引擎：引擎菜单 → 选择引擎程序…");
+    needEngine(nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// The game's record, and the end of the game
+// ---------------------------------------------------------------------------
+std::wstring localStamp() {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t text[32]{};
+    std::swprintf(text, 32, L"%04u-%02u-%02u %02u-%02u-%02u", now.wYear, now.wMonth, now.wDay,
+                  now.wHour, now.wMinute, now.wSecond);
+    return text;
+}
+
+// Finished games go into one folder next to the program, one file per game.  The
+// name is the start time, the side the user played and the result, so the folder
+// reads as a list of games and sorting by name sorts by date.
+std::wstring gamesFolder() {
+    const std::string dir = exeDirectory();
+    return dir.empty() ? std::wstring(L"对局") : widenAnsi(dir) + L"/对局";
+}
+
+std::wstring gameRecordName() {
+    const wchar_t* side = g_game.human == Player::Red ? L"执红" : L"执黑";
+    return g_game.stamp + L" " + side + L" " + outcomeText(g_game.result);
+}
+
+// A record is either the whole thing or not there at all, and the window has to
+// know which.  Both calls can fail: a full disk often reports only from the flush
+// inside `fclose`, after `fwrite` has already returned the full count, so the old
+// "fwrite; fclose; return true" told the user the game was saved when the file was
+// empty or cut in half.  The text goes to `<path>.part` first and is renamed into
+// place, which also keeps a failed save from leaving a truncated .syp under the
+// real name for the next 载入棋谱 to trip over.
+bool writeTextFile(const std::wstring& path, const std::string& text, std::wstring* errorOut) {
+    const std::wstring part = path + L".part";
+    std::FILE* handle = shuyi::fopenUtf8(narrowUtf8(part), "wb");
+    if (!handle) {
+        if (errorOut) *errorOut = L"无法写入 " + path;
+        return false;
+    }
+    const bool wrote = std::fwrite(text.data(), 1, text.size(), handle) == text.size();
+    const bool closed = std::fclose(handle) == 0;
+    if (wrote && closed && MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        return true;
+    }
+    if (errorOut) {
+        *errorOut = wrote && closed ? L"无法保存到 " + path
+                                    : L"写入失败（磁盘已满或设备错误）： " + path;
+    }
+    DeleteFileW(part.c_str());
+    return false;
+}
+
+bool saveGameRecord(std::wstring* pathOut, std::wstring* errorOut) {
+    const std::wstring path = gamesFolder() + L"/" + gameRecordName() + L".syp";
+    if (pathOut) *pathOut = path;
+    CreateDirectoryW(gamesFolder().c_str(), nullptr);
+    const std::string text = g_record.save(g_ruleset);
+    return writeTextFile(path, text, errorOut);
+}
+
+// Ends the game -- however it ended -- and puts the record away.  The result lives
+// in the session, not only in the position: a resignation leaves the board
+// perfectly playable, and 结束对局 leaves it unfinished, so `position.gameOver()`
+// cannot answer "who won".
+void endGame(GameEnd reason, bool notify) {
+    if (g_game.phase != GamePhase::Playing) return;
+    g_game.phase = GamePhase::Finished;
+    g_game.finalNode = g_record.current();
+    if (reason == GameEnd::Resign) {
+        g_game.result = g_game.human == Player::Red ? Outcome::BlackWin : Outcome::RedWin;
+        g_game.note = L"认输";
+    } else if (g_position.gameOver()) {
+        g_game.result = g_position.outcome(g_aValue);
+        g_game.note.clear();
+    } else {
+        const double value = g_position.finalScore(g_aValue);
+        g_game.result =
+            value > 0.0 ? Outcome::RedWin : (value < 0.0 ? Outcome::BlackWin : Outcome::Draw);
+        g_game.note = L"结束对局";
+    }
+    g_silentAnalysis = false;
+    g_analysisOn = false;
+    g_analysisFinished = false;
+    g_analysisNode = -1;
+    g_enginePending = false;
+    g_pendingReplyId.clear();
+    g_thinking = false;
+    sendEngineStopIfRunning();
+    syncGameMenu();
+    g_engineMessage = L"对局结束";
+    if (notify) {
+        std::wstring path;
+        std::wstring error;
+        // A game has at least one move: the empty record is not worth a file.
+        const bool saved = g_record.count() > 1 && saveGameRecord(&path, &error);
+        if (saved) g_recordDirty = false;
+        std::wstring text = outcomeText(g_game.result);
+        if (!g_game.note.empty()) text += L"（" + g_game.note + L"）";
+        text += L"。";
+        if (g_record.count() > 1) {
+            text += L"\n\n";
+            text += saved ? L"棋谱和分析已保存到：\n" + path : error;
+        }
+        MessageBoxW(g_hwnd, text.c_str(), L"对局结束", MB_OK | MB_ICONINFORMATION);
+    }
+    refresh(true);
+}
+
+// ---------------------------------------------------------------------------
+// 新建人机对局
+//
+// The one dialog in the window that asks more than one question, because the
+// answers only make sense together: which engine, how much time it may spend on
+// a move, which side the user takes, and whether this is a new game or a
+// continuation of the position on screen.
+// ---------------------------------------------------------------------------
+HWND g_gameWnd = nullptr;
+HWND g_gameEngineBox = nullptr;
+HWND g_gameVisitsBox = nullptr;
+HWND g_gameRedRadio = nullptr;
+HWND g_gameBlackRadio = nullptr;
+HWND g_gameFromHereCheck = nullptr;
+// Parallel to the combo box's entries: entry 0 is plain MCTS, then one per model.
+std::vector<std::pair<EngineChoice, std::string>> g_gameEngineItems;
+
+void closeGameDialog() {
+    if (!g_gameWnd) return;
+    EnableWindow(g_hwnd, TRUE);
+    DestroyWindow(g_gameWnd);
+    g_gameWnd = nullptr;
+    g_gameEngineBox = nullptr;
+    g_gameVisitsBox = nullptr;
+    g_gameRedRadio = nullptr;
+    g_gameBlackRadio = nullptr;
+    g_gameFromHereCheck = nullptr;
+    g_gameEngineItems.clear();
+    SetForegroundWindow(g_hwnd);
+    refresh();
+}
+
+void startGame(EngineChoice choice, const std::string& model, Player human, int visits,
+               bool fromHere) {
+    if (!fromHere) resetGame();
+    // The rules decide what a game is: no ruleset switch once it is running.
+    g_game = GameSession();
+    g_game.phase = GamePhase::Playing;
+    g_game.human = human;
+    g_game.visits = std::max(1, visits);
+    g_game.stamp = localStamp();
+    if (choice == EngineChoice::MctsNn) g_nnModelPath = model;
+    const bool running = g_engineChoice == choice && g_engineReady && g_engineClient.running() &&
+                         (choice != EngineChoice::MctsNn || g_nnModelPath == model);
+    if (!running) {
+        setEngineChoice(choice);
+        if (!g_engineReady) {
+            // The game never started; the dialog already said why.
+            g_game = GameSession();
+            syncGameMenu();
+            refresh(true);
+            return;
+        }
+    }
+    clearAnalysisState();
+    g_engineMessage = L"对局开始";
+    syncGameMenu();
+    if (g_engineClient.running()) syncEnginePosition();
+    refresh(true);
+    if (aiToMove()) maybeAiMove();
+    else startSilentAnalysis();
+}
+
+void acceptGameDialog() {
+    if (!g_gameWnd) return;
+    int index = static_cast<int>(SendMessageW(g_gameEngineBox, CB_GETCURSEL, 0, 0));
+    if (index < 0 || index >= static_cast<int>(g_gameEngineItems.size())) index = 0;
+    // Copy: closing the dialog drops the list.
+    const std::pair<EngineChoice, std::string> engine =
+        g_gameEngineItems[static_cast<std::size_t>(index)];
+
+    wchar_t buffer[32]{};
+    GetWindowTextW(g_gameVisitsBox, buffer, 32);
+    wchar_t* end = nullptr;
+    long visits = std::wcstol(buffer, &end, 10);
+    if (end == buffer) visits = g_playVisits;
+    visits = std::clamp<long>(visits, 1, 50000000);
+
+    const bool red = SendMessageW(g_gameRedRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool fromHere = SendMessageW(g_gameFromHereCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (fromHere && g_position.gameOver()) return;
+    // 开始 without "from the position on screen" replaces the record.  Asking here
+    // keeps the dialog open, so the answer can be "no, keep it" and the game is
+    // simply not started -- rather than the dialog closing and a box appearing.
+    if (!fromHere && !confirmDiscard()) return;
+
+    // A model is trained for one rule set; playing it under another would fail on
+    // the first search, so it is refused here, where the choice was made.
+    if (engine.first == EngineChoice::MctsNn) {
+        const int modelIndex = modelIndexFor(engine.second);
+        if (modelIndex >= 0) {
+            const ModelEntry& entry = g_modelList[static_cast<std::size_t>(modelIndex)];
+            if (entry.ruleset < 0 ||
+                !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset)) {
+                std::wstring text = L"这个模型是用“";
+                text += modelRulesetHint(entry);
+                text += L"规则”训练的，当前是“";
+                text += rulesetLabel(g_ruleset);
+                text += L"规则”。";
+                MessageBoxW(g_hwnd, text.c_str(), L"模型与规则不匹配", MB_OK | MB_ICONINFORMATION);
+                return;
+            }
+        }
+    }
+    const Player human = red ? Player::Red : Player::Black;
+    closeGameDialog();
+    startGame(engine.first, engine.second, human, static_cast<int>(visits), fromHere);
+}
+
+LRESULT CALLBACK gameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_ERASEBKGND: {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        fillRectColor(reinterpret_cast<HDC>(wParam), client, kPanel);
+        return 1;
+    }
+    // Labels would otherwise paint themselves in the system's button face: the
+    // dialog's background is the window's own dark panel.
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kText);
+        return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_GAME_START: acceptGameDialog(); return 0;
+        case ID_GAME_CANCEL: closeGameDialog(); return 0;
+        // Two plain radio buttons are not a dialog's radio group: whichever one
+        // was clicked, the pair is set here so exactly one is ever checked.
+        case ID_GAME_HUMAN_RED:
+        case ID_GAME_HUMAN_BLACK: {
+            const bool red = LOWORD(wParam) == ID_GAME_HUMAN_RED;
+            SendMessageW(g_gameRedRadio, BM_SETCHECK, red ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(g_gameBlackRadio, BM_SETCHECK, red ? BST_UNCHECKED : BST_CHECKED, 0);
+            return 0;
+        }
+        default: return 0;
+        }
+    case WM_CLOSE:
+        closeGameDialog();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            closeGameDialog();
+            return 0;
+        }
+        if (wParam == VK_RETURN) {
+            acceptGameDialog();
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void openGameDialog() {
+    if (g_gameWnd) {
+        SetForegroundWindow(g_gameWnd);
+        return;
+    }
+    if (g_game.phase == GamePhase::Playing) {
+        // A new game replaces the one being played: that one is finished first.
+        endGame(GameEnd::Abandon);
+    }
+    RECT main{};
+    GetWindowRect(g_hwnd, &main);
+    const int width = scale(470);
+    const int height = scale(286);
+    const int x = main.left + ((main.right - main.left) - width) / 2;
+    const int y = main.top + ((main.bottom - main.top) - height) / 2;
+    g_gameWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kGameClass, L"新建人机对局",
+                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height, g_hwnd,
+                                nullptr, g_instance, nullptr);
+    if (!g_gameWnd) return;
+
+    const auto label = [&](const wchar_t* text, int left, int top, int boxWidth) {
+        HWND item = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, left, top,
+                                    boxWidth, scale(20), g_gameWnd, nullptr, g_instance, nullptr);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        return item;
+    };
+
+    label(L"引擎", scale(16), scale(22), scale(70));
+    g_gameEngineBox = CreateWindowExW(0, L"COMBOBOX",
+                                      L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                              CBS_DROPDOWNLIST,
+                                      scale(96), scale(18), scale(346), scale(240), g_gameWnd,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_ENGINE)),
+                                      g_instance, nullptr);
+    SendMessageW(g_gameEngineBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+
+    g_gameEngineItems.clear();
+    SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
+    g_gameEngineItems.emplace_back(EngineChoice::Mcts, std::string());
+    int picked = 0;
+    if (g_modelList.empty()) scanModels();
+    for (const ModelEntry& entry : g_modelList) {
+        const std::wstring text = L"网络 · " + entry.label + L"（" + modelRulesetHint(entry) + L"）";
+        SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        g_gameEngineItems.emplace_back(EngineChoice::MctsNn, entry.enginePath);
+        if (g_engineChoice == EngineChoice::MctsNn && g_nnModelPath == entry.enginePath) {
+            picked = static_cast<int>(g_gameEngineItems.size()) - 1;
+        }
+    }
+    SendMessageW(g_gameEngineBox, CB_SETCURSEL, picked, 0);
+
+    label(L"AI 每步预算", scale(16), scale(62), scale(100));
+    g_gameVisitsBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER |
+                                          ES_AUTOHSCROLL,
+                                      scale(124), scale(58), scale(96), scale(24), g_gameWnd,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_VISITS)),
+                                      g_instance, nullptr);
+    SendMessageW(g_gameVisitsBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    {
+        wchar_t text[24]{};
+        std::swprintf(text, 24, L"%d", std::max(1, g_playVisits));
+        SetWindowTextW(g_gameVisitsBox, text);
+        SendMessageW(g_gameVisitsBox, EM_SETSEL, 0, -1);
+    }
+    label(L"次访问（越多越强，也越慢）", scale(228), scale(62), scale(220));
+
+    label(L"我执", scale(16), scale(102), scale(70));
+    const auto radio = [&](const wchar_t* text, int left, UINT id, bool checked) {
+        HWND item = CreateWindowExW(0, L"BUTTON", text,
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON |
+                                        WS_GROUP,
+                                    left, scale(100), scale(110), scale(22), g_gameWnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance,
+                                    nullptr);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        SendMessageW(item, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        return item;
+    };
+    g_gameRedRadio = radio(L"红（先手）", scale(96), ID_GAME_HUMAN_RED, true);
+    g_gameBlackRadio = radio(L"黑（后手）", scale(214), ID_GAME_HUMAN_BLACK, false);
+
+    g_gameFromHereCheck =
+        CreateWindowExW(0, L"BUTTON", L"从当前局面开始（保留现在的棋谱到对局里）",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(136),
+                        scale(420), scale(22), g_gameWnd,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_FROM_HERE)), g_instance,
+                        nullptr);
+    SendMessageW(g_gameFromHereCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    if (g_position.gameOver()) {
+        EnableWindow(g_gameFromHereCheck, FALSE);
+        label(L"当前局面已经终局，只能开新局。", scale(16), scale(160), scale(420));
+    } else if (g_record.current() != g_record.root()) {
+        // Built by concatenation: MinGW's swprintf reads a wide "%s" as a narrow
+        // one and the sentence would come out as mojibake.
+        std::wstring text = L"当前：第 ";
+        text += std::to_wstring(g_position.ply());
+        text += L" 手，";
+        text += g_position.sideToMove() == Player::Red ? L"红方" : L"黑方";
+        text += L"行棋。";
+        label(text.c_str(), scale(16), scale(160), scale(420));
+    } else {
+        label(L"当前是空棋盘：勾不勾都一样。", scale(16), scale(160), scale(420));
+    }
+
+    const int buttonTop = height - scale(50);
+    HWND start = CreateWindowExW(0, L"BUTTON", L"开始",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 scale(276), buttonTop, scale(80), scale(28), g_gameWnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_START)),
+                                 g_instance, nullptr);
+    HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  scale(366), buttonTop, scale(80), scale(28), g_gameWnd,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_CANCEL)),
+                                  g_instance, nullptr);
+    for (HWND child : {start, cancel}) {
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    }
+
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(g_gameWnd, SW_SHOW);
+    SetForegroundWindow(g_gameWnd);
+    SetFocus(g_gameEngineBox);
 }
 
 void handleBoardClick(int cell) {
@@ -2587,6 +3470,13 @@ void handleClick(POINT point) {
             }
         }
     }
+    // The chart: a click on a point jumps to that move.  It is the only place the
+    // whole game can be reached in one click.
+    if (layout.analysisPanel && contains(layout.left, point)) {
+        int target = -1;
+        if (chartNodeAt(point, &target)) goToNode(target);
+        return;
+    }
     // The tree: click a node to go back (or forward) to it.
     if (contains(layout.right, point)) {
         const TreeLayout tree = computeTreeLayout(layout, g_treeScroll);
@@ -2619,9 +3509,44 @@ void updateHover(POINT point) {
     }
 }
 
+// One ply back (-1) or one ply along the trunk (+1): what ↑/↓ and the wheel do.
+void stepRecord(int direction) {
+    const int current = g_record.current();
+    int target = -1;
+    if (direction < 0) {
+        target = g_record.parentOf(current);
+    } else {
+        const auto& children = g_record.childrenOf(current);
+        if (!children.empty()) target = children.front();
+    }
+    if (target < 0) return;
+    goToNode(target);
+    g_treeScroll = treeScrollFor(g_record.current());
+}
+
 // ---------------------------------------------------------------------------
 // Record files
 // ---------------------------------------------------------------------------
+// The record is the work: a menu item sits next to 保存棋谱 only pixels away, so
+// anything that throws the record away asks first.  An empty record and one that
+// matches its file ask nothing -- there is nothing to lose.
+bool confirmDiscard() {
+    if (!g_recordDirty || g_record.count() <= 1) return true;
+    return MessageBoxW(g_hwnd, L"这会清空当前棋谱和它的分析，是否继续？", L"清空棋谱",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+
+// Closing the window: the record on screen is not on disk, so it gets one chance.
+// 是 = 保存（保存对话框被取消就当作不退出）, 否 = 直接退出, 取消 = 不退出.
+bool confirmClose() {
+    if (!g_recordDirty || g_record.count() <= 1) return true;
+    const int answer = MessageBoxW(g_hwnd, L"棋谱还没有保存。要先保存吗？", L"退出数弈",
+                                   MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
+    if (answer == IDCANCEL) return false;
+    if (answer == IDNO) return true;
+    return saveRecordToFile();
+}
+
 bool saveRecordToFile() {
     wchar_t file[MAX_PATH] = L"shuyi-record.syp";
     std::wstring filter;
@@ -2646,13 +3571,13 @@ bool saveRecordToFile() {
     if (!GetSaveFileNameW(&dialog)) return false;
 
     const std::string text = g_record.save(g_ruleset);
-    std::FILE* handle = shuyi::fopenUtf8(narrowUtf8(file), "wb");
-    if (!handle) {
-        MessageBoxW(g_hwnd, L"无法写入这个文件。", L"保存棋谱", MB_OK | MB_ICONERROR);
+    std::wstring error;
+    if (!writeTextFile(file, text, &error)) {
+        MessageBoxW(g_hwnd, (L"棋谱没有保存。\n" + error).c_str(), L"保存棋谱",
+                    MB_OK | MB_ICONERROR);
         return false;
     }
-    std::fwrite(text.data(), 1, text.size(), handle);
-    std::fclose(handle);
+    g_recordDirty = false;
     g_engineMessage = L"棋谱已保存";
     refresh();
     return true;
@@ -2678,6 +3603,10 @@ bool loadRecordFromPath(const std::wstring& path) {
 }
 
 bool loadRecordFromFile() {
+    // A game in progress is put away first: its own save dialog would be the thing
+    // that asked, and the record below is what the user is about to replace.
+    endGame(GameEnd::Abandon);
+    if (!confirmDiscard()) return false;
     wchar_t file[MAX_PATH] = L"";
     std::wstring filter;
     filter += L"数弈棋谱 (*.syp)";
@@ -2704,6 +3633,9 @@ bool loadRecordFromFile() {
 }
 
 bool loadRecordFromText(const std::string& text) {
+    // A record on disk is not the game in progress: that one is finished (and
+    // saved) first, whatever the user was doing with it.
+    endGame(GameEnd::Abandon);
     const Ruleset previousRuleset = g_ruleset;
     GameRecord loaded;
     Ruleset ruleset = g_ruleset;
@@ -2715,11 +3647,16 @@ bool loadRecordFromText(const std::string& text) {
     }
     g_record = std::move(loaded);
     g_ruleset = ruleset;
+    g_game = GameSession();
     clearAnalysisState();
     g_engineMessage = L"棋谱已载入";
     rebuildPosition();
+    // recordResultIfOver() writes the exact value of a finished position, which is
+    // part of what the file says; both happen here, so the record stays clean.
     recordResultIfOver();
+    g_recordDirty = false;
     syncRulesetChecks();
+    syncGameMenu();
     saveSettings();
     if (g_engineChoice != EngineChoice::Off && g_engineReady) {
         // The engine takes the rule set at start-up, so only a record with another
@@ -2730,7 +3667,6 @@ bool loadRecordFromText(const std::string& text) {
         else syncEnginePosition();
     }
     g_treeScroll = std::max(0, treeScrollFor(g_record.current()));
-    noteComputerToMove();
     refresh(true);
     return true;
 }
@@ -2754,27 +3690,50 @@ void showGuide() {
     text += L"局面分 = 81 个格子分之和 + A值。局面分 >0 红胜，<0 黑胜，=0 平局。\n\n";
     text += L"操作\n\n";
     text += L"· 数字键 1–9：选择落子的数字（也可以点下方棋子）。\n";
-    text += L"· 点击棋盘：落子。\n";
+    text += L"· 点击棋盘：落子。没有对局时两边都由你落，电脑不会自己走。\n";
+    text += L"· 对局 → 新建人机对局：选引擎、AI 每步预算、你执红还是执黑、是否从当前局面开始。"
+            L"对局中只有轮到你时才能落子；左侧面板不画，但当前分值（局面分 + A值）画在底部栏。\n";
+    text += L"· 对局 → 认输 / 结束对局：认输判你负，结束对局按当前局面判胜负。"
+            L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
+            L"（文件名是开始时间 + 你执哪方 + 结果）。\n";
     text += L"· 空格：开始 / 暂停分析；分析到上限后再按一次会继续，不再限量。开着分析落子，"
-            L"会在新局面自动接着算（到过上限也一样）。\n";
-    text += L"· ↑ / ↓：在棋谱里上一步 / 下一步（↓ 走主干）。开着分析时，翻到哪个局面就在哪个局面"
-            L"接着算，不用再按空格。翻棋谱不会让电脑落子，要它走一步用 引擎 → 让电脑走一步。\n";
+            L"会在新局面自动接着算（到过上限也一样）。对局中空格不做事。\n";
+    text += L"· ↑ / ↓ 或鼠标滚轮：在棋谱里上一步 / 下一步（↓ 走主干；滚轮在棋谱面板上是滚动那一列，"
+            L"在别处都是前后翻一手）。开着分析时，翻到哪个局面就在哪个局面接着算，不用再按空格；"
+            L"分析停着时落子或后翻一手，新局面的数字立刻显示（引擎的树跟着落子走了过去），"
+            L"再按空格就从这份数字继续。对局中不能翻棋谱。\n";
     text += L"· Delete：删除当前着法及其后续，连同它们的分析。\n";
-    text += L"· Ctrl+S：保存棋谱（等同 文件 → 保存棋谱…）。\n";
-    text += L"· 左侧面板是分析的产物，右侧是棋谱：每一着一行，换个走法会在那一手后面缩进出一段"
-            L"变着，回到旧行时原来的分析还在。\n";
+    text += L"· Ctrl+S：保存棋谱（等同 文件 → 保存棋谱…）；Ctrl+N：新建人机对局。\n";
+    text += L"· 会清空棋谱的操作都会先问一句（默认停在“否”）：新棋谱、载入棋谱、以及不勾“从当前局面"
+            L"开始”的新对局。关窗口时棋谱没存会问要不要保存（是 = 存完再退，取消 = 不退）。\n";
+    text += L"· 左侧面板是分析的产物，右侧是棋谱：每一着一行，换个走法会在那一手下面缩进出一段变着"
+            L"（行首的 ⌞ 紧贴这一行的手数，上端停在分叉那一行的下面），实际走的下一手排在变着之后；"
+            L"回到旧行时原来的分析还在。对局中左侧不显示，局面上的分析标记也不画——"
+            L"那些数字就是建议。\n";
+    text += L"· 对局中棋谱每行的评估色块也不显示；对局一结束，面板、标记和色块一起回来，"
+            L"整盘的分析都在：AI 每一步的搜索就是那个局面的分析，落子后又顺着同一棵搜索树"
+            L"接着算你在想的这个局面，所以两边都不白算。\n";
     text += L"· 左侧走势折线画整盘棋：实线走主干（每处分叉优先左侧），只在当前点的分叉处另画一支"
-            L"虚线变着；青色是胜率、金色是目差，目差在右边有刻度。\n";
+            L"虚线变着；青色是胜率、金色是目差，目差在右边有刻度。当前这一步用一条浅灰竖线标出，"
+            L"点图上任何一个点就跳到那一步。\n";
     text += L"· 终局时棋盘上不盖任何东西：左侧第一行是灰色的“终局”，下面写“谁胜”和最终分值，"
             L"胜率横条整条是赢家的颜色。\n";
-    text += L"· 棋盘上每个分析标记：胜率 / 访问数 / 预期终局分，右上角的上标是要落的那颗子的数字"
-            L"（同一个格子能下九个数字）。\n";
-    text += L"· 棋谱每行左边的小色块是这一步相对上一步的评估：蓝 = 比之前明显更好，"
-            L"绿 = 不差，红 = 变差。\n";
+    text += L"· 棋盘上每个分析标记：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
+            L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。\n";
+    text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
+            L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
+            L"只有棋盘上画出来的标记能这样预览。\n";
+    text += L"· 最后一步是深色圆角圈、外面一圈浅色，红子黑子都看得清；分析模式下棋盘还会用同色同形的"
+            L"轮廓线标出棋谱接下来走的那一手（粗线），这一局面其他的变着用细线。\n";
+    text += L"· 走势图钉在面板底部，最宽和面板一样、最高不超过宽，是一块方的或扁的图；上面有几行内容"
+            L"都不会让它变形。窗口放大时两侧面板跟着变宽。\n";
+    text += L"· 棋谱每行左边的小色块是这一手的变化：落这一手之后的胜率减去落之前的胜率（都从走这一手"
+            L"的一方看），涨得多是蓝、差不多是绿、掉 10 个百分点是红；胜率只动了不到 1 个百分点时"
+            L"改看目差，胜率没动而己方分值掉了几分，同样是坏棋。\n";
     text += L"· 分析会一起存进棋谱；载入棋谱时，每个局面的分析跟着回来。\n";
     text += L"· 下方每一步棋子右上角的小数字是这种数字还剩几颗（9³ = 还有三颗 9）。\n";
     text += L"· 左下角 A值 可以按 ± 调整（也可在 引擎 → 设置 里改）。\n";
-    text += L"· 新局、保存棋谱、载入棋谱在 文件 菜单里。\n\n";
+    text += L"· 文件 菜单里是新棋谱（清空）、保存棋谱、载入棋谱。\n\n";
     text += L"项目主页（规则、引擎、模型的发布都在这里）：\n";
     text += kProjectUrl;
     MessageBoxW(g_hwnd, text.c_str(), L"使用指南", MB_OK | MB_ICONINFORMATION);
@@ -2827,13 +3786,13 @@ void destroyFonts() {
 void createMenuBar(HWND hwnd) {
     HMENU menu = CreateMenu();
     HMENU file = CreatePopupMenu();
-    HMENU mode = CreatePopupMenu();
+    HMENU game = CreatePopupMenu();
     HMENU engine = CreatePopupMenu();
     HMENU rulesetMenu = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
     HMENU model = CreatePopupMenu();
 
-    AppendMenuW(file, MF_STRING, ID_NEW_GAME, L"新局");
+    AppendMenuW(file, MF_STRING, ID_NEW_GAME, L"新棋谱（清空）");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, ID_SAVE_RECORD, L"保存棋谱…\tCtrl+S");
     AppendMenuW(file, MF_STRING, ID_LOAD_RECORD, L"载入棋谱…");
@@ -2846,9 +3805,10 @@ void createMenuBar(HWND hwnd) {
                 L"阻挡规则（异色大子禁止相邻；无子可落时强制过手）");
     AppendMenuW(rulesetMenu, MF_STRING, ID_RULESET_CLASSIC, L"现行规则（无阻挡）");
 
-    AppendMenuW(mode, MF_STRING, ID_MODE_PVP, L"双人对弈");
-    AppendMenuW(mode, MF_STRING, ID_MODE_HUMAN_RED, L"人机 · 你执红");
-    AppendMenuW(mode, MF_STRING, ID_MODE_HUMAN_BLACK, L"人机 · 你执黑");
+    AppendMenuW(game, MF_STRING, ID_GAME_NEW, L"新建人机对局…\tCtrl+N");
+    AppendMenuW(game, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_RESIGN, L"认输");
+    AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_END, L"结束对局");
 
     AppendMenuW(engine, MF_STRING, ID_ENGINE_OFF, L"不使用外部引擎");
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
@@ -2856,8 +3816,6 @@ void createMenuBar(HWND hwnd) {
     // One entry per discovered model, filled in by populateModelMenu().
     AppendMenuW(engine, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(model), L"MCTS + 网络(&N)");
     g_modelMenuPosition = GetMenuItemCount(engine) - 1;
-    AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(engine, MF_STRING, ID_ENGINE_MOVE, L"让电脑走一步");
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(engine, MF_STRING, ID_ENGINE_PICK, L"选择引擎程序…");
     AppendMenuW(engine, MF_STRING, ID_ENGINE_AUTO, L"自动探测引擎");
@@ -2871,19 +3829,19 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(help, MF_STRING, ID_ABOUT, L"关于数弈");
 
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件(&F)");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(mode), L"模式(&M)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(game), L"对局(&G)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rulesetMenu), L"规则(&R)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(engine), L"引擎(&E)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"帮助(&H)");
     SetMenu(hwnd, menu);
     g_menu = menu;
-    g_modeMenu = mode;
+    g_gameMenu = game;
     g_rulesetMenu = rulesetMenu;
     g_engineMenu = engine;
     g_modelMenu = model;
     scanModels();
     populateModelMenu();
-    syncModeChecks();
+    syncGameMenu();
     syncEngineChecks();
     syncRulesetChecks();
 }
@@ -2968,13 +3926,18 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ScreenToClient(hwnd, &point);
         Layout layout = computeLayout(hwnd);
+        const int notches = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+        // Over the record the wheel is a scrollbar, which is what a list under the
+        // pointer is expected to do; everywhere else it steps through the game like
+        // ↑/↓, because that is what the rest of the window is about.
         if (contains(layout.right, point)) {
             const TreeLayout tree = computeTreeLayout(layout, 0);
             const int visible = layout.right.bottom - (layout.right.top + scale(34));
             const int maximum = std::max(0, tree.contentHeight - visible + scale(20));
-            const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA * scale(38);
-            g_treeScroll = std::clamp(g_treeScroll - delta, 0, maximum);
+            g_treeScroll = std::clamp(g_treeScroll - notches * scale(38), 0, maximum);
             refresh();
+        } else if (notches != 0) {
+            stepRecord(notches > 0 ? -1 : 1);
         }
         return 0;
     }
@@ -2984,34 +3947,27 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case VK_SPACE:
             toggleAnalysis();
             return 0;
-        case VK_UP: {
-            const int id = g_record.parentOf(g_record.current());
-            if (id >= 0) {
-                goToNode(id);
-                g_treeScroll = treeScrollFor(g_record.current());
-            }
+        case VK_UP:
+            stepRecord(-1);
             return 0;
-        }
-        case VK_DOWN: {
-            const auto& children = g_record.childrenOf(g_record.current());
-            if (!children.empty()) {
-                goToNode(children.front());
-                g_treeScroll = treeScrollFor(g_record.current());
-            }
+        case VK_DOWN:
+            stepRecord(1);
             return 0;
-        }
         case VK_DELETE:
-            if (g_record.current() != g_record.root()) {
+            if (g_game.phase != GamePhase::Playing && g_record.current() != g_record.root()) {
                 // Erasing remaps every node id, so nothing may hold one across it:
                 // stop the analysis and forget which node it belonged to first.
                 sendEngineStopIfRunning();
                 clearAnalysisState();
                 g_record.erase(g_record.current());
+                // The tree is no longer that game's: ids moved, and the node the
+                // game ended on may be gone.
+                g_game = GameSession();
+                g_recordDirty = true;
                 rebuildPosition();
                 g_treeScroll = treeScrollFor(g_record.current());
                 if (g_engineChoice != EngineChoice::Off && g_engineReady) syncEnginePosition();
                 refresh(true);
-                if (aiToMove()) maybeAiMove();
             }
             return 0;
         default:
@@ -3035,13 +3991,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         switch (LOWORD(wParam)) {
-        case ID_NEW_GAME: resetGame(); return 0;
-        case ID_EXIT: DestroyWindow(hwnd); return 0;
+        case ID_NEW_GAME: newGame(); return 0;
+        case ID_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
         case ID_SAVE_RECORD: saveRecordToFile(); return 0;
         case ID_LOAD_RECORD: loadRecordFromFile(); return 0;
-        case ID_MODE_PVP: setMode(Mode::Pvp); return 0;
-        case ID_MODE_HUMAN_RED: setMode(Mode::HumanRed); return 0;
-        case ID_MODE_HUMAN_BLACK: setMode(Mode::HumanBlack); return 0;
+        case ID_GAME_NEW: openGameDialog(); return 0;
+        case ID_GAME_RESIGN: endGame(GameEnd::Resign); return 0;
+        case ID_GAME_END: endGame(GameEnd::Abandon); return 0;
         case ID_RULESET_CLASSIC: setRuleset(Ruleset::Classic); return 0;
         case ID_RULESET_BLOCKING: setRuleset(Ruleset::Blocking); return 0;
         case ID_RULESET_NOPASS: setRuleset(Ruleset::NoPass); return 0;
@@ -3050,7 +4006,6 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_ENGINE_MCTS_NN: setEngineChoice(EngineChoice::MctsNn); return 0;
         case ID_ENGINE_PICK: pickEngineProgram(); return 0;
         case ID_ENGINE_AUTO: useAutoEngine(); return 0;
-        case ID_ENGINE_MOVE: computerMove(); return 0;
         case ID_ENGINE_INFO: showEngineInfo(); return 0;
         case ID_MODEL_RESCAN: {
             scanModels();
@@ -3070,6 +4025,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         default: break;
         }
         break;
+
+    // Closing is the one way out: 退出 and the window's X both land here, and an
+    // unsaved record gets one chance to survive before the window goes.
+    case WM_CLOSE:
+        if (g_game.phase == GamePhase::Playing) endGame(GameEnd::Abandon);  // saved to 对局/
+        if (!confirmClose()) return 0;
+        DestroyWindow(hwnd);
+        return 0;
 
     case WM_DESTROY:
         KillTimer(hwnd, 1);
@@ -3251,6 +4214,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     settingsClass.lpszClassName = kSettingsClass;
     if (!RegisterClassExW(&settingsClass)) return 1;
 
+    // The same for the new-game dialog.
+    WNDCLASSEXW gameClass = windowClass;
+    gameClass.lpfnWndProc = gameProc;
+    gameClass.lpszClassName = kGameClass;
+    if (!RegisterClassExW(&gameClass)) return 1;
+
     RECT windowRect{0, 0, scale(1120), scale(800)};
     AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, TRUE, 0);
     const int width = windowRect.right - windowRect.left;
@@ -3270,10 +4239,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     PostMessageW(g_hwnd, WM_APP_RESET, 0, 0);
     g_pendingOpen = openPath;
 
-    // Ctrl+S saves the record.  It is the only key chord in the window: the menu
-    // says so next to the command, which is where a user looks for it.
-    ACCEL saveKeys[] = {{static_cast<BYTE>(FVIRTKEY | FCONTROL), 'S', ID_SAVE_RECORD}};
-    HACCEL accelerators = CreateAcceleratorTableW(saveKeys, 1);
+    // Ctrl+S saves the record, Ctrl+N starts a game.  The menu says so next to
+    // each command, which is where a user looks for a chord.
+    ACCEL keys[] = {{static_cast<BYTE>(FVIRTKEY | FCONTROL), 'S', ID_SAVE_RECORD},
+                    {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'N', ID_GAME_NEW}};
+    HACCEL accelerators = CreateAcceleratorTableW(keys, 2);
 
     // If an engine is discoverable next to the window, load it now so analysis is
     // one keypress away.  A package ships no weights, so "an engine but no model"

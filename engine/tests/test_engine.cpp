@@ -121,6 +121,56 @@ void testNoHardValueWithoutProof() {
     }
 }
 
+// Every analysed cell carries the line the search expects after it, and that line
+// is legal *at that cell*.  A cell whose move is a symmetry duplicate of a searched
+// one reports the representative's line, which was searched on the mirrored
+// position: playing the line out is the only way to check that it was mapped back,
+// and a preview drawn from there would otherwise put stones on the wrong squares.
+void testCellLine() {
+    EngineOptions options = optionsFor(13579);
+    auto engine = makeEngine(EngineKind::Mcts, options);
+    Position position = classicStart();
+    SearchRequest request;
+    request.timeLimitMs = 0;
+    request.visits = 400;
+    const Analysis analysis = engine->search(position, request);
+    CHECK(analysis.valid);
+    CHECK(!analysis.cells.empty());
+    int checked = 0;
+    for (const CellAnalysis& info : analysis.cells) {
+        if (!info.hasData) continue;
+        CHECK(!info.pv.empty());
+        Position walk = position;
+        std::size_t start = 0;
+        bool first = true;
+        while (start < info.pv.size()) {
+            const std::size_t comma = info.pv.find(',', start);
+            const std::string token =
+                info.pv.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            const std::size_t colon = token.find(':');
+            int cell = 0;
+            const bool square = colon != std::string::npos &&
+                                parseSquare(token.substr(0, colon), cell);
+            CHECK(square);
+            if (!square) break;
+            const int number = std::atoi(token.c_str() + colon + 1);
+            const Move move(cell, number);
+            if (first) {
+                // The hovered move is the first stone of its own preview.
+                CHECK(move == info.move);
+                first = false;
+            }
+            CHECK(walk.isLegal(move));
+            walk.play(move);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        CHECK(!first);
+        ++checked;
+    }
+    CHECK(checked > 0);
+}
+
 // A solved position must return the exact result with the right sign, and it
 // must stop spending visits once it is solved.  This is the regression test for
 // the sign of the terminal value as it travels back up the tree: a loss that
@@ -779,6 +829,7 @@ int runEngineTests() {
     testAdaptiveProof();
     testNoPassUsesTheModel();
     testNoHardValueWithoutProof();
+    testCellLine();
     testTerminalProof();
     testExactEndgameSolver();
     testExactEndgamePublished();

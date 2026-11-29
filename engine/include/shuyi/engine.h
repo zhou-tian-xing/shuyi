@@ -118,6 +118,10 @@ struct CellAnalysis {
     int visits = 0;
     double averageScore = 0.0;
     bool hasData = false;
+    // The line the search expects after this move, in this cell's own frame and
+    // starting with the move itself: "e5:3,d4:1".  A front end hovers a mark to
+    // preview it.  Empty when the move was never searched.
+    std::string pv;
     // averageScore is a real number: the exact margin of a solved line, or an
     // average over visits that carried a terminal/net score.  A false here means
     // "this cell has no score", which the front end shows as "--".  It is not the

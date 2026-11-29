@@ -50,6 +50,28 @@ std::string moveText(Move move) {
     return squareName(move.cell) + ":" + std::to_string(static_cast<int>(move.number));
 }
 
+// A line of moves ("e5:3,d4:1") as a JSON array, so a front end never has to
+// split a string to draw it.
+std::string pvArray(const std::string& pv) {
+    std::string out = "[";
+    std::size_t start = 0;
+    bool first = true;
+    while (start <= pv.size()) {
+        const std::size_t comma = pv.find(',', start);
+        const std::string step =
+            pv.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!step.empty()) {
+            if (!first) out += ',';
+            out += quoted(step);
+            first = false;
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    out += ']';
+    return out;
+}
+
 } // namespace
 
 std::string analysisJson(const Analysis& analysis, const std::string& backend,
@@ -73,22 +95,7 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
     out << ",\"a_input\":" << (aInput ? 1 : 0);
 
     if (!analysis.pv.empty()) {
-        out << ",\"pv\":[";
-        std::size_t start = 0;
-        bool first = true;
-        while (start <= analysis.pv.size()) {
-            const std::size_t comma = analysis.pv.find(',', start);
-            const std::string step = analysis.pv.substr(
-                start, comma == std::string::npos ? std::string::npos : comma - start);
-            if (!step.empty()) {
-                if (!first) out << ',';
-                out << quoted(step);
-                first = false;
-            }
-            if (comma == std::string::npos) break;
-            start = comma + 1;
-        }
-        out << ']';
+        out << ",\"pv\":" << pvArray(analysis.pv);
     }
 
     out << ",\"moves\":[";
@@ -114,7 +121,9 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
             << ",\"visits\":" << cell.visits
             << ",\"score\":" << number(cell.averageScore, 3)
             << ",\"has_score\":" << (cell.hasScore ? "true" : "false")
-            << ",\"proven\":" << (cell.proven ? "true" : "false") << '}';
+            << ",\"proven\":" << (cell.proven ? "true" : "false");
+        if (!cell.pv.empty()) out << ",\"pv\":" << pvArray(cell.pv);
+        out << '}';
     }
     out << ']';
     out << '}';

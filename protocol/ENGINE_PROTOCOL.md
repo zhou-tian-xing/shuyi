@@ -133,7 +133,7 @@ rebuild it because the search itself changed.
   ],
   "cells": [
     {"cell": "e5", "number": 3, "winrate": 0.5312, "visits": 210, "score": 1.234,
-     "has_score": true, "proven": false},
+     "has_score": true, "proven": false, "pv": ["e5:3", "d4:1"]},
     {"cell": "a1", "number": 1, "winrate": 0.0, "visits": 7, "score": -12.0,
      "has_score": true, "proven": true}
   ]
@@ -158,6 +158,19 @@ rebuild it because the search itself changed.
 | `cells` | one entry per board cell with data; the UI draws these |
 | `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
+| `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move has no subtree |
+
+`cells[].pv` is what a front end shows when the user points at a mark: each step
+takes the move the *front end's* own ranking would put first -- a solved move
+outranks any estimate, and among estimates the highest confidence bound
+(`winRateLowerBound`), then the most visits. The top-level `pv` follows the same
+rule, so its first move is the one the move list puts first. (`best` remains the
+engine's own choice, ranked the way the search selects a move; the two can differ
+when several moves are solved.)
+
+The field is additive: a v2 engine built before it existed omits `pv`, and a front
+end must read that as "no line to draw" rather than as an error. A UI that shows
+the line therefore has to ship with an engine new enough to send it.
 
 A solved cell's `score` is the exact margin even when the network has no score
 head: the line ends in a terminal value, so a move that loses by 12 reports
