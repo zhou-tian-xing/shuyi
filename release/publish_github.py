@@ -2,7 +2,11 @@
 """Create the GitHub release for a tag and upload its assets.
 
     python release/publish_github.py --tag v1.1 --name "数弈 1.1" \\
-        --notes release/NOTES-1.1.md --asset dist/1.1/*.zip dist/1.1/screenshot-*.png
+        --notes release/NOTES-1.1.md --asset dist/1.1/*.zip
+
+Only archives are assets.  Screenshots stay in `docs/` and the notes point at
+them there, so an image is never pinned to one release (and never counted against
+its asset list).
 
 The token comes from the credential helper git already uses (`git credential
 fill`), so nothing is read from a file or an environment variable and nothing is

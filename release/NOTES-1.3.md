@@ -76,8 +76,8 @@
 
 1.3（复盘到第 5 手：左侧整盘走势，右侧每手的评价色块，棋盘上是这一局面的选点）：
 
-![数弈 1.3](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.3/screenshot-ui-1.3.png)
+![数弈 1.3](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/v1.3/docs/screenshot_1_3.png)
 
 1.2（上一版）：
 
-![数弈 1.2](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.3/screenshot-ui-1.2.png)
+![数弈 1.2](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/v1.3/docs/screenshot_1_2.png)
