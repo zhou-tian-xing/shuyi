@@ -594,8 +594,14 @@ void reportTargets(const std::vector<Sample>& samples, Ruleset ruleset) {
         for (int cell = 0; cell < kCells; ++cell) {
             if (s.board[cell] != 0) continue;
             int reach = 0;
-            if (ruleset == Ruleset::Blocking) {
-                // Same four-neighbour reach the move generator uses.
+            if (ruleset != Ruleset::Classic) {
+                // Same four-neighbour reach the move generator uses.  Only Classic
+                // has no placement restriction: NoPass keeps Blocking's rule and only
+                // changes what happens when a side cannot place.  Testing for
+                // Blocking alone counted every NoPass position with the unrestricted
+                // move generator, i.e. ~23% more legal moves than the game allows,
+                // which inflated the `legal` in TARGET_STATS and loosened every
+                // quality gate that divides by it.
                 const int x = cell % 9;
                 const int y = cell / 9;
                 const int mySign = (s.side == 0) ? 1 : -1;

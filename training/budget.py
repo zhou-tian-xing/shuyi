@@ -126,8 +126,17 @@ def plan(rate_games_per_s, hours, params_millions=1.03, visits=1024,
             f"{best['games_per_generation']} games each; the window is too short "
             f"for {params_millions:.2f}M parameters at this rate")
     # More than the box can use in one generation: split it into more generations.
+    # The split must not push a generation under the floor.  The floor is what makes
+    # a generation worth training at all; the ceiling is a preference ("above this,
+    # spend the extra time on another model").  When both cannot hold, the floor
+    # wins: with MIN_GAMES=4000 / MAX_GAMES=4600 / 0.821 games/s at 10 h the split
+    # used to return 6 x 3,789 -- under the floor, and 5% less data per update than
+    # the experiment it was sizing.
     while best["games_per_generation"] > max_games and best["generations"] < max_gens:
-        best = size_for(best["generations"] + 1)
+        split = size_for(best["generations"] + 1)
+        if split["games_per_generation"] < min_games:
+            break
+        best = split
     if best["total_hours"] > hours:
         raise ValueError(f"plan needs {best['total_hours']:.2f} h, window is {hours:.2f} h")
 

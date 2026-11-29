@@ -79,7 +79,12 @@ def play_pair(binary: Path, a: Path | str, b: Path | str, args, out: Path,
     games = args.games if games is None else games
     a_path, a_name = (a, Path(str(a)).stem)
     b_path, b_name = (b, "random") if str(b) == "random" else (b, Path(str(b)).stem)
-    target = out / f"{a_name}__{b_name}.json"
+    # The budget belongs in the file name.  One directory routinely holds the same
+    # pair at 64, 256 and 512 visits, and a name made of the two models alone let
+    # the second run overwrite the first run's per-game CSV and JSON: on the
+    # b10c128 window the 64-visit arm's raw files were gone once the 256-visit arm
+    # had run, so the number quoted in the report had no file behind it.
+    target = out / f"{a_name}__{b_name}__v{args.visits}.json"
     cmd = [
         str(binary), "--mode", "match",
         "--model", str(a_path), "--name-a", a_name,
@@ -154,6 +159,42 @@ def tasks_for(index: dict[str, Path], args) -> list[tuple[Path | str, Path | str
     return [(a, b, args.games) for a, b in itertools.combinations(models, 2)]
 
 
+RESULT_FIELDS = ["a", "b", "visits", "wins", "draws", "losses", "games", "seconds"]
+
+
+def _visits_of(row) -> int:
+    try:
+        return int(row["visits"])
+    except (KeyError, TypeError, ValueError):
+        return -1
+
+
+def write_results(path: Path, rows: list[dict]) -> None:
+    """Merge this run's rows into `results.csv` instead of replacing the file.
+
+    The summary describes a directory, and a directory outlives a single run: the
+    same `--out` was used for a 64-visit and a 256-visit sweep of one pair, and the
+    second run's table silently became the only record of the first.  Rows are
+    keyed by (pair, visits), so re-running one budget replaces its own rows and
+    leaves the other budgets alone.
+    """
+    previous = []
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as handle:
+            previous = list(csv.DictReader(handle))
+    merged = {}
+    for row in previous:
+        merged[(row.get("a"), row.get("b"), str(row.get("visits")))] = row
+    for row in rows:
+        merged[(row["a"], row["b"], str(row["visits"]))] = row
+    ordered = sorted(merged.values(),
+                     key=lambda row: (str(row.get("a")), str(row.get("b")), _visits_of(row)))
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=RESULT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(ordered)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
                                  description=__doc__)
@@ -221,10 +262,7 @@ def main() -> int:
                   flush=True)
 
     table = args.out / "results.csv"
-    with table.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["a", "b", "visits", "wins", "draws", "losses", "games", "seconds"])
-        writer.writeheader()
-        writer.writerows(rows)
+    write_results(table, rows)
 
     total = sum(r["games"] for r in rows)
     print(f"\n{len(rows)} pairs, {total} games, {time.time() - started:.0f}s -> {table}")

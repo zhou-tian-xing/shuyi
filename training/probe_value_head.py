@@ -39,22 +39,9 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import train_resnet as T  # noqa: E402
+from rankstats import auc  # noqa: E402  (ties count half; see the module docstring)
 
 ANCHOR = 0.5          # nopass: A = +0.5, the value the run trains at
-
-
-def auc(scores, labels):
-    """Rank-based AUC without scipy: P(score of a win > score of a loss)."""
-    order = np.argsort(scores)
-    ranks = np.empty_like(order, dtype=np.float64)
-    ranks[order] = np.arange(1, len(scores) + 1)
-    wins = labels > 0.5
-    losses = labels < 0.5
-    nw, nl = int(wins.sum()), int(losses.sum())
-    if not nw or not nl:
-        return float("nan")
-    # ties get the average rank, which is what the Mann-Whitney statistic wants
-    return float((ranks[wins].sum() - nw * (nw + 1) / 2) / (nw * nl))
 
 
 def main():

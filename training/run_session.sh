@@ -139,6 +139,10 @@ fi
 EXTRA=""
 [ "$DRY" = "1" ] && EXTRA="--dry-run"
 
+# The probe above measured *this* binary's throughput and the plan was sized from
+# that number, so the run it sized has to use the same binary.  Without the explicit
+# flag the pipeline falls back to its own default path (REPO/build/...), which on the
+# rented boxes -- source in src/, build tree beside it -- is a different file.
 exec "$PYTHON" "$REPO/training/pipeline.py" \
     --run-name "$RUN_NAME" \
     --blocks "$BLOCKS" --channels "$CHANNELS" \
@@ -159,4 +163,5 @@ exec "$PYTHON" "$REPO/training/pipeline.py" \
     --elo-every 0 \
     --max-hours "$RACE_HOURS" \
     --init-model "$MODEL" \
+    --selfplay-gpu "$BIN" \
     $EXTRA $RESUME

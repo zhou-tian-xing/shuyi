@@ -62,6 +62,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME shuyi_training_roundrobin
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/training/tests/test_roundrobin.py)
+    add_test(NAME shuyi_training_rankstats
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/training/tests/test_rankstats.py)
 endif()
 
 # -------------------------------------------------------------------- install --

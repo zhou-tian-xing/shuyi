@@ -4,11 +4,18 @@ Adding new models to an existing table means naming the pairs explicitly, and a
 mistyped name would otherwise cost an hour of GPU on the wrong pair -- or, worse,
 put a result in a row nobody reads.  The selection is pure arithmetic over names,
 so it is tested here instead of by watching a match run.
+
+The second half is about where a result lands: one directory holds several
+budgets, and a name or a summary that ignores the budget lets a later run delete
+an earlier run's evidence.
 """
 import argparse
+import csv
+import json
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -106,11 +113,83 @@ def test_ladder_plays_adjacent_rungs_only():
               "the random anchor hangs off the weakest rung only")
 
 
+class FakeBinary:
+    """Stands in for the GPU binary: writes the report the real one would.
+
+    `play_pair` only cares that a JSON file appears at --json and a CSV at --csv,
+    so the naming can be tested without a card.
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.wins = [7, 4]
+
+    def __call__(self, cmd, capture_output, text):  # signature of subprocess.run
+        self.calls.append(list(cmd))
+        wins = self.wins[len(self.calls) - 1]
+        report = {"a": "a", "b": "b", "games": 10, "a_wins": wins, "b_wins": 10 - wins,
+                  "draws": 0, "score_a": wins / 10.0, "seconds": 1.0, "visits": 0}
+        json_path = cmd[cmd.index("--json") + 1]
+        csv_path = cmd[cmd.index("--csv") + 1]
+        with open(json_path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle)
+        with open(csv_path, "w", encoding="utf-8") as handle:
+            handle.write("game,a_is_red,score_a\n")
+        return SimpleNamespace(returncode=0, stderr="")
+
+
+def play_args(visits):
+    return SimpleNamespace(games=10, ruleset="nopass", komi=0.5, visits=visits,
+                           batch_games=32, chunk=1024, seed=1)
+
+
+def test_pair_files_carry_the_budget():
+    """The same pair at two budgets must produce two sets of files.
+
+    The b10c128 window played one pair at 64 and then at 256 visits into a single
+    --out directory.  The name was `a__b.json`, so the second run replaced the
+    first one's per-game CSV and JSON and the 64-visit arm's raw data was gone.
+    """
+    real_run = roundrobin.subprocess.run
+    with tempfile.TemporaryDirectory() as one:
+        make_files(one, ["a", "b"])
+        index = roundrobin.model_list([roundrobin.Path(one)], "", "")
+        a, b = index["a"], index["b"]
+        out = roundrobin.Path(one) / "out"
+        out.mkdir()
+        fake = FakeBinary()
+        roundrobin.subprocess.run = fake
+        try:
+            first = roundrobin.play_pair(roundrobin.Path("bin"), a, b, play_args(64), out)
+            second = roundrobin.play_pair(roundrobin.Path("bin"), a, b, play_args(256), out)
+        finally:
+            roundrobin.subprocess.run = real_run
+
+        names = sorted(p.name for p in out.iterdir())
+        check(names == ["a__b__v256.csv", "a__b__v256.json",
+                        "a__b__v64.csv", "a__b__v64.json"],
+              f"one file set per budget, got {names}")
+        check(first["wins"] == 7 and second["wins"] == 4,
+              f"each run reads back its own report, got {first['wins']}, {second['wins']}")
+
+        # And the summary keeps both budgets instead of the last one.
+        roundrobin.write_results(out / "results.csv", [first, second])
+        roundrobin.write_results(out / "results.csv", [dict(second, wins=6, losses=4)])
+        with (out / "results.csv").open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        check(len(rows) == 2, f"two budgets stay two rows, got {len(rows)}")
+        by_visits = {row["visits"]: row for row in rows}
+        check(by_visits["64"]["wins"] == "7", "the 64-visit row survives the 256-visit run")
+        check(by_visits["256"]["wins"] == "6",
+              f"re-running one budget replaces only its own row, got {by_visits['256']['wins']}")
+
+
 def main():
     test_duplicate_names_stop_the_run()
     test_pair_specs_are_resolved_and_ordered()
     test_bad_pair_specs_are_rejected()
     test_ladder_plays_adjacent_rungs_only()
+    test_pair_files_carry_the_budget()
     if failures:
         print(f"{failures} failure(s)")
         return 1

@@ -66,6 +66,48 @@ def test_sizing():
         check(False, "a one-hour window must be refused")
 
 
+def test_split_keeps_the_floor():
+    """The ceiling may not eat the floor.
+
+    b10c128, 2026-11-29: MIN_GAMES=4000 / MAX_GAMES=4600 at the measured 0.821
+    games/s came back as 6 x 3,789 -- under the floor the caller asked for, and 5%
+    less data per update than the experiment was meant to test.  The split loop
+    stopped checking the floor once it had handed out the extra generation.
+    """
+    p = budget.plan(0.821, 10.0, 1.03, 1024, arena_games=400,
+                    min_games=4000, max_games=4600, min_gens=4)
+    check(p["games_per_generation"] >= 4000,
+          f"the 4,000-game floor must beat the 4,600 ceiling, got "
+          f"{p['games_per_generation']} games")
+    check(p["total_hours"] <= 10.0, "keeping the floor must not overrun the window")
+    check(p["generations"] >= 4, "and the window still holds several generations")
+
+    # Sweep the boundary where the split fires: every plan either fits the window
+    # and respects the floor, or refuses.  A plan may go over the ceiling when the
+    # next generation would fall under the floor -- that is the trade, and it is
+    # bounded: the alternative is one generation fewer, not half a generation more.
+    for rate in (0.30, 0.45, 0.55, 0.60, 0.70, 0.82, 0.90):
+        for hours in (8.0, 9.0, 10.0, 11.0, 12.0):
+            try:
+                q = budget.plan(rate, hours, 1.03, 1024, arena_games=400,
+                                min_games=4000, max_games=4600, min_gens=4)
+            except ValueError:
+                continue
+            check(q["games_per_generation"] >= 4000,
+                  f"rate={rate} hours={hours}: {q['games_per_generation']} games is under the floor")
+            check(q["total_hours"] <= hours,
+                  f"rate={rate} hours={hours}: needs {q['total_hours']:.2f} h")
+            check(q["generations"] <= 16,
+                  f"rate={rate} hours={hours}: {q['generations']} generations")
+
+    # The ceiling still splits when it can do so without breaking the floor.
+    loose = budget.plan(0.58, 10.0, 1.03, 1024, min_games=2000, max_games=4000)
+    check(loose["games_per_generation"] <= 4000,
+          f"above the ceiling a generation is still split, got {loose['games_per_generation']}")
+    check(loose["games_per_generation"] >= 2000,
+          f"and the split still respects its own floor, got {loose['games_per_generation']}")
+
+
 def test_deadline():
     check(not budget.deadline_exceeded(7200, []),
           "before the first generation there is nothing to estimate from")
@@ -81,6 +123,7 @@ def test_deadline():
 
 if __name__ == "__main__":
     test_sizing()
+    test_split_keeps_the_floor()
     test_deadline()
     if failures == 0:
         print("budget tests passed")
