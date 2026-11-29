@@ -121,4 +121,11 @@ struct MoveVerdict {
 };
 bool moveVerdict(const RecordNode& parent, const RecordNode& child, MoveVerdict* verdict);
 
+// How much a move cost, in units of "one red": 0 is level, 1 is red -- twenty
+// points of win rate, or five points of margin -- and 2 is purple.  The win rate and
+// the margin are read separately and the worse one wins, so a move that held the
+// rate while giving up five points of margin still costs 1.  Gains are 0 here; the
+// "find" colour is the window's own business.
+double verdictCost(const MoveVerdict& verdict);
+
 } // namespace shuyi

@@ -585,4 +585,21 @@ bool moveVerdict(const RecordNode& parent, const RecordNode& child, MoveVerdict*
     return true;
 }
 
+double verdictCost(const MoveVerdict& verdict) {
+    // One red is twenty points of win rate or five points of margin, so the scale
+    // runs from "level" through "a move worth marking" to "a blunder": ten points of
+    // win rate is half a red, not a red, and a real blunder has somewhere left to go
+    // instead of sitting at the end of a ten-point ramp.
+    constexpr double kRedWinRate = 0.20;
+    constexpr double kRedScore = 5.0;
+    double cost = 0.0;
+    if (verdict.winrate < 0.0) cost = std::max(cost, -verdict.winrate / kRedWinRate);
+    // The two measurements are separate ramps, and the worse one decides: a move
+    // that barely moved the win rate can still have given up five points of margin.
+    if (verdict.hasScore && verdict.score < 0.0) {
+        cost = std::max(cost, -verdict.score / kRedScore);
+    }
+    return std::min(cost, 2.0);  // purple is the end of the ramp
+}
+
 } // namespace shuyi

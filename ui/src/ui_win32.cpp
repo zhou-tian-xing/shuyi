@@ -2050,23 +2050,37 @@ constexpr double kMarkVisitFloor = 0.20;
 constexpr int kMarkAlwaysShow = 6;
 
 // A move that gained this much is marked as a find (blue) rather than as a good
-// move (green): half the width of the red-to-green ramp, which is where a rise
-// stops being noise, in win-rate points or in points of margin.
-constexpr double kRowGainWindow = 0.5;
+// move (green): five points of win rate, or five points of margin when the rate
+// barely moved.
+constexpr double kFindWinRate = 0.05;
+constexpr double kFindScore = 5.0;
+
+// The two ends of the verdict ramp, plus the colour between them.  The same red and
+// green are what the board marks mix, so a row and a mark that say "this much"
+// twice say it in the same colours.
+constexpr COLORREF kMarkRed = RGB(214, 92, 82);
+constexpr COLORREF kMarkGreen = RGB(96, 186, 118);
+constexpr COLORREF kMarkPurple = RGB(150, 96, 200);
 
 COLORREF markColor(double relative, bool best) {
     if (best) return RGB(126, 196, 255);  // light blue
     const double t = std::clamp(1.0 + relative / kMarkWinRateWindow, 0.0, 1.0);
-    return mixColor(RGB(214, 92, 82), RGB(96, 186, 118), t);
+    return mixColor(kMarkRed, kMarkGreen, t);
 }
 
-// How good a move was, in [-1, 1]: its win-rate gain, or -- when the win rate
-// barely moved -- the points it gained or gave up.  Both scales are 10 points wide,
-// so "red at -1" means "gave up a tenth of the win rate or ten points of margin".
-double verdictGrade(const MoveVerdict& verdict) {
-    const double win = verdict.winrate / kMarkWinRateWindow;
-    if (std::fabs(verdict.winrate) >= 0.01 || !verdict.hasScore) return win;
-    return verdict.score / 10.0;
+// The colour of one row's verdict block: green at level, blue for a find -- the
+// position turned out better than the search believed -- then a ramp that goes red
+// at one "cost" and bends into purple at two.  Split in two ramps rather than one,
+// because after red there is nothing left to say with a redder red; purple is the
+// one colour the window does not otherwise use for a position.
+COLORREF verdictColour(const MoveVerdict& verdict) {
+    const bool quiet = std::fabs(verdict.winrate) < 0.01;
+    const double find = quiet ? (verdict.hasScore ? verdict.score / kFindScore : 0.0)
+                              : verdict.winrate / kFindWinRate;
+    if (find >= 1.0) return kCyan;
+    const double cost = verdictCost(verdict);
+    if (cost <= 1.0) return mixColor(kMarkGreen, kMarkRed, cost);
+    return mixColor(kMarkRed, kMarkPurple, cost - 1.0);
 }
 
 // Which moves the board actually marks: six always, then only the ones close to
@@ -2790,13 +2804,10 @@ void drawRecordTree(HDC dc, const Layout& layout) {
         const bool hasVerdict = g_game.phase != GamePhase::Playing && node.parent >= 0 &&
                                 moveVerdict(g_record.node(node.parent), node, &verdict);
         if (hasVerdict) {
-            const double grade = verdictGrade(verdict);
             // A clear gain is a find (blue): the position turned out better than the
-            // search before it believed.  Everything else uses the board's own scale
-            // -- green at 0, red at -10 points.
-            const COLORREF tint = grade >= kRowGainWindow
-                                      ? kCyan
-                                      : markColor(grade * kMarkWinRateWindow, false);
+            // search before it believed.  Everything else is a cost, read from the
+            // win rate and the margin at once and coloured by the worse of them.
+            const COLORREF tint = verdictColour(verdict);
             const int inset = scale(1);
             RECT dash{cell.box.left + scale(1), cell.box.top + inset,
                       cell.box.left + scale(5), cell.box.bottom - inset};
@@ -3729,8 +3740,9 @@ void showGuide() {
     text += L"· 走势图钉在面板底部，最宽和面板一样、最高不超过宽，是一块方的或扁的图；上面有几行内容"
             L"都不会让它变形。窗口放大时两侧面板跟着变宽。\n";
     text += L"· 棋谱每行左边的小色块是这一手的变化：落这一手之后的胜率减去落之前的胜率（都从走这一手"
-            L"的一方看），涨得多是蓝、差不多是绿、掉 10 个百分点是红；胜率只动了不到 1 个百分点时"
-            L"改看目差，胜率没动而己方分值掉了几分，同样是坏棋。\n";
+            L"的一方看）。涨 5 个百分点以上是蓝、差不多是绿；掉 20 个百分点是红、掉 40 个是紫，中间"
+            L"过渡。目差是另一把尺子：掉 5 分是红、10 分是紫；两把尺子取更差的那个，胜率没动而分值"
+            L"掉了 5 分照样是红。\n";
     text += L"· 分析会一起存进棋谱；载入棋谱时，每个局面的分析跟着回来。\n";
     text += L"· 下方每一步棋子右上角的小数字是这种数字还剩几颗（9³ = 还有三颗 9）。\n";
     text += L"· 左下角 A值 可以按 ± 调整（也可在 引擎 → 设置 里改）。\n";

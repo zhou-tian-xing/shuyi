@@ -313,6 +313,33 @@ void testMainLine() {
     check(!repeated, "no node appears twice in the line");
 }
 
+void testVerdictCost() {
+    MoveVerdict verdict;
+    verdict.winrate = -0.20;
+    check(std::fabs(verdictCost(verdict) - 1.0) < 1e-9, "twenty points of win rate is one red");
+    verdict.winrate = -0.40;
+    check(std::fabs(verdictCost(verdict) - 2.0) < 1e-9, "forty points is purple");
+    verdict.winrate = -0.10;
+    check(std::fabs(verdictCost(verdict) - 0.5) < 1e-9, "ten points is half a red, not a red");
+    verdict.winrate = 0.10;
+    check(verdictCost(verdict) == 0.0, "a gain costs nothing");
+
+    // The margin is its own ramp, and the worse of the two decides: a move can hold
+    // the win rate and still be red.
+    verdict.winrate = -0.02;
+    verdict.hasScore = true;
+    verdict.score = -5.0;
+    check(std::fabs(verdictCost(verdict) - 1.0) < 1e-9, "five points of margin is red on its own");
+    verdict.score = -10.0;
+    check(std::fabs(verdictCost(verdict) - 2.0) < 1e-9, "ten points of margin is purple");
+    verdict.score = -1.0;
+    check(std::fabs(verdictCost(verdict) - 0.2) < 1e-9, "the worse measurement wins");
+    verdict.hasScore = false;
+    check(std::fabs(verdictCost(verdict) - 0.1) < 1e-9, "no score, no margin ramp");
+    verdict.winrate = -0.55;
+    check(std::fabs(verdictCost(verdict) - 2.0) < 1e-9, "the ramp stops at purple");
+}
+
 void testLabels() {
     check(moveLabel(moveAt("a4-2")) == L"a4-2", "the record spells a move a4-2");
     check(moveProtocolText(moveAt("a4-2")) == "a4:2", "the protocol spells it a4:2");
@@ -346,6 +373,8 @@ int main() {
     testMoveVerdict();
     step("main line");
     testMainLine();
+    step("verdict cost");
+    testVerdictCost();
     step("labels");
     testLabels();
     if (failures == 0) std::printf("game record tests passed\n");
