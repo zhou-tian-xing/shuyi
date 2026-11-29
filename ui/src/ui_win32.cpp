@@ -2344,11 +2344,14 @@ double scoreStep(double maxScore) {
     return 100.0;
 }
 
-// The trunk of the record, one entry per column of the chart: from the first move
-// through the node on screen and on to the end of the game.  The root has no
-// column -- it is the position before any curve starts.
+// The trunk of the record, one entry per column of the chart: the start position,
+// then one column per move through the node on screen and on to the end of the
+// game.  The empty board is a position like any other -- it has an evaluation, so
+// it gets the first column.
 std::vector<int> chartTrunk() {
-    return g_record.mainLine(g_record.current());
+    std::vector<int> line = g_record.mainLine(g_record.current());
+    line.insert(line.begin(), 0);  // the root: id 0 is always the start position
+    return line;
 }
 
 // The plot inside the chart's box: a small margin at the top and bottom, and a
@@ -2384,7 +2387,6 @@ bool chartNodeAt(POINT point, int* node) {
 void drawChart(HDC dc, const RECT& box) {
     if (box.bottom - box.top < scale(60)) return;
     const int node = g_record.current();
-    const std::vector<int> path = g_record.line(node);
     const int width = box.right - box.left;
     roundRect(dc, box, scale(8), kPanelDeep);
     g_chartOnScreen = box;
@@ -2394,10 +2396,10 @@ void drawChart(HDC dc, const RECT& box) {
     // time, one column further right.
     std::vector<int> main = chartTrunk();
     std::vector<int> alternative;
-    // `path` is empty at the root, and a fork needs the column of the position it
-    // forks from: there is none before the first move, so the opening shows the
-    // trunk alone.
-    if (!path.empty() && g_record.childrenOf(node).size() >= 2) {
+    // The fork sits at the column of the position it forks from -- which now
+    // includes the empty board, so an opening with two first moves is drawn dashed
+    // from the start column like any other fork.
+    if (g_record.childrenOf(node).size() >= 2) {
         // The fork itself first, so the dashed line leaves the solid one at the
         // point where they actually part.
         alternative.push_back(node);
@@ -2407,14 +2409,14 @@ void drawChart(HDC dc, const RECT& box) {
             walk = g_record.childrenOf(walk).front();
         }
     }
-    const int forkColumn = static_cast<int>(path.size()) - 1;
+    const int forkColumn = g_record.depth(node);
 
     int analysed = 0;
     for (int id : main) {
         if (g_record.node(id).analysis.valid) ++analysed;
     }
     if (analysed == 0) {
-        const wchar_t* message = main.empty() ? L"走势：还没有着法" : L"走势：这条线还没有分析";
+        const wchar_t* message = L"走势：这条线还没有分析";
         drawTextAt(dc, message, box.left + scale(8), box.top, width - scale(16),
                    box.bottom - box.top, g_fontSmall, kMuted);
         return;
@@ -2483,11 +2485,10 @@ void drawChart(HDC dc, const RECT& box) {
 
     // Where the node on screen sits in the whole game.  It is a locator, not a
     // curve, so it has to be readable at a glance: a dark grey line on a dark panel
-    // was invisible at the size this chart is drawn.
-    if (!path.empty()) {
-        const COLORREF here = mixColor(kPanelDeep, kText, 0.55);
-        line(dc, xAt(forkColumn), plotTop, xAt(forkColumn), plotBottom, here, 2);
-    }
+    // was invisible at the size this chart is drawn.  The start is a column too, so
+    // it gets the line at the left edge.
+    const COLORREF here = mixColor(kPanelDeep, kText, 0.55);
+    line(dc, xAt(forkColumn), plotTop, xAt(forkColumn), plotBottom, here, 2);
 
     // A segment is drawn only between two *analysed* points: a gap is the honest
     // rendering of "the engine never looked at this position".
