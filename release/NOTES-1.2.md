@@ -45,8 +45,8 @@
 
 1.2（左分析、右棋谱树；棋盘标记带棋子数字）：
 
-![数弈 1.2](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.2/screenshot-ui-1.2.png)
+![数弈 1.2](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_2.png)
 
 1.1（上一版，留作对照）：
 
-![数弈 1.1](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.2/screenshot-ui-1.1.png)
+![数弈 1.1](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_1.png)

@@ -31,8 +31,8 @@
 
 1.1（左分析、右棋谱树）：
 
-![数弈 1.1](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.1/screenshot-ui-1.1.png)
+![数弈 1.1](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_1.png)
 
 1.0（上一版的界面，留作对照）：
 
-![数弈 1.0](https://github.com/zhou-tian-xing/shuyi/releases/download/v1.1/screenshot-ui-1.0.png)
+![数弈 1.0](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_0.png)
