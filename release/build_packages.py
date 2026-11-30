@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Stage the four release packages (plus a source archive) and smoke-test each one.
+"""Stage the release package (the UI, plus a source archive) and smoke-test it.
 
-    python release/build_packages.py --version 1.1 --tag v1.1
-    python release/build_packages.py --version 1.1 --tag v1.1 --model models/b6c96.bin
+    python release/build_packages.py --version 1.3 --tag v1.3
+    python release/build_packages.py --version 1.3 --tag v1.3 --model models/b6c96.bin
 
-Products, because the UI and the engine are separate programs:
+The release is the UI, and only the UI:
 
-    shuyi-<version>-engine-cpu.zip   headless CPU engine
-    shuyi-<version>-engine-cuda.zip  headless CUDA engine
-    shuyi-<version>-ui-cpu.zip       UI + CPU engine
-    shuyi-<version>-ui-cuda.zip      UI + CUDA engine
+    shuyi-<version>-ui.zip    the Win32 front end, its documentation and settings
+    shuyi-<version>-source.zip  the source it was built from
 
-Weights are *not* shipped by default: they are published separately, and a package
-that carries one goes stale the moment a stronger one exists.  `--model` is still
-there for a build that should carry one.
+The engine is not shipped as a binary -- neither as a package of its own nor
+inside this one.  It is built from source (`cmake ... --target shuyi_engine`), so
+the front end that is handed out cannot be used to drive the search from a script,
+which is the author's anti-cheat rule.  The README inside the archive says how to
+build it; the staged directory is checked for the absence of the binary.
 
-Every package names its engine `shuyi_engine.exe`, so unzipping the CUDA engine
-package over a UI package swaps the backend without editing a config file.  The
-smoke test launches the packaged binaries from the staged directory: an archive
-that cannot answer `capabilities` is not a release.
+Weights are *not* shipped by default either: they are published separately, and a
+package that carries one goes stale the moment a stronger one exists.  `--model`
+is still there for a build that should carry one.
 """
 from __future__ import annotations
 
@@ -53,17 +52,33 @@ COMMON_TAIL = """
 一分钟上手
 ----------
 1. 解压到任意目录。
-2. 双击 shuyi.exe。左侧「AI评估」那一行显示这次搜索的量与速度，下面一行是状态；
+2. 构建引擎，把 `shuyi_engine.exe` 放到 shuyi.exe 旁边（见下「引擎要自己构建」）。
+3. 双击 shuyi.exe。左侧「AI评估」那一行显示这次搜索的量与速度，下面一行是状态；
    没有权重时它会写「没有模型：把 .bin 放进 models/」。
-3. 点棋盘落子；空格开始 / 暂停分析。开着分析时，落子或翻棋谱都会在新局面接着算；
+4. 点棋盘落子；空格开始 / 暂停分析。开着分析时，落子或翻棋谱都会在新局面接着算；
    暂停时落子，新局面的数字也立刻显示（引擎的树跟着落子走了过去），再按空格从那继续。
-4. 左侧是分析的结果（胜率、目差、选点、整盘棋的走势），右侧是棋谱树：
+5. 左侧是分析的结果（胜率、目差、选点、整盘棋的走势），右侧是棋谱树：
    ↑/↓ 或滚轮回溯（↓ 走主干），点节点跳过去，Delete 删掉一手和它后面的走法。
-5. 文件菜单：新棋谱（清空）/ 保存棋谱（Ctrl+S）/ 载入棋谱 / 退出。棋谱是文本，分析一起存。
+6. 文件菜单：新棋谱（清空）/ 保存棋谱（Ctrl+S）/ 载入棋谱 / 退出。棋谱是文本，分析一起存。
    会清空棋谱的操作都会先问一句（默认停在「否」）；关窗口时没保存的棋谱会问要不要存。
-6. 对局菜单：新建人机对局（Ctrl+N，选引擎、每步预算、执红还是执黑、是否从当前局面开始）、
+7. 对局菜单：新建人机对局（Ctrl+N，选引擎、每步预算、执红还是执黑、是否从当前局面开始）、
    认输、结束对局。对局中不画左侧面板，当前分值（局面分 + A值）画在底部栏；对局结束会弹窗，
    并把带分析的棋谱存进 对局 文件夹。
+
+引擎要自己构建
+--------------
+发布页只提供界面：引擎不在包里，也不单独发布。源码见同页的源码包（或仓库），构建：
+
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --target shuyi_engine
+
+把 build/shuyi_engine.exe 放到 shuyi.exe 旁边即可；想放别处，就在 shuyi-ui.ini 里写
+engine=<路径>。界面只通过文本协议和它通信，任何说这个协议的引擎都能配上（协议见
+ENGINE_PROTOCOL.md）。
+
+CUDA 版引擎加 -DSHUYI_CUDA=ON，需要 CUDA 12 运行时（cudart64_12.dll、cublas64_12.dll、
+cublasLt64_12.dll）；Windows 上 nvcc 不接受中文路径，按仓库 README 里 tools\\build_cuda.bat
+那一段走。
 
 数字怎么看
 ----------
@@ -71,8 +86,8 @@ COMMON_TAIL = """
   圆的底色是行棋方的颜色。
 * 鼠标停在某个标记上，数字收起来，棋盘改画引擎预期的主变：悬停那一手最深，往后逐手变淡，
   每一手右上角的明黄色小圆写着它是这条变化里的第几步。只有画出来的标记能这样预览。
-  这条主变是引擎随分析报回来的（`cells[].pv`），所以界面和引擎要用同一个包里的两个文件：
-  只换 shuyi.exe、留着旧引擎时，标记和数字照常显示，悬停不会出线。
+  这条主变是引擎随分析报回来的（`cells[].pv`），所以要配对版本的引擎：太旧的引擎不报这个字段，
+  标记和数字照常显示，悬停不会出线。
 * 标记的颜色是胜率，已解算则精确值、否则 Wilson 95% 置信下界；
 * 已解算的显示目差（+3 / -12），因为胜率只有 0% 和 100%，分不出输 2 目和输 18 目；
 * 没解算的显示胜率、访问数和均分；均分没有来源时显示 --，不会用胜率反推。
@@ -93,13 +108,12 @@ COMMON_TAIL = """
 UI_README = """数弈 {version}
 =========
 
-双击 shuyi.exe 即可。界面不含任何搜索代码：引擎是旁边的 shuyi_engine.exe，
-由 shuyi-ui.ini 里的 engine= 指定，两个程序只通过文本协议通信。
+双击 shuyi.exe 即可。界面不含任何搜索代码：搜索在引擎里，而引擎要自己构建（见下）。
+两个程序只通过文本协议通信。
 """ + COMMON_TAIL + """
 包里有什么
 ----------
 * shuyi.exe             Win32 界面（管规则、状态、显示）
-* shuyi_engine.exe      {engine_note}
 * models/               {model_note}
 * shuyi-ui.ini          界面设置
 * RULES.zh-CN.md       规则全文
@@ -107,42 +121,13 @@ UI_README = """数弈 {version}
 * LICENSE              MIT
 * BUILD.txt            这次构建的 commit、时间与每个文件的 sha256
 
+包里**没有**引擎：它不在这个压缩包里，也不单独发布，按上面「引擎要自己构建」编一个。
+
 换模型
 ------
 把任意 `b<blocks>c<channels>-s<steps>-d<data>.bin` 放进 models/，
 菜单「引擎 → MCTS + 网络」里就会出现，不用重启，也不用改配置。
 规则集必须匹配（nopass 的权重不能用在 classic 上），不匹配的模型会被拒绝加载。
-"""
-
-ENGINE_README = """数弈 {version} — 无头引擎
-=====================
-
-这是引擎，没有界面。它说行协议（见 ENGINE_PROTOCOL.md），由调用方驱动：
-
-    shuyi_engine.exe                 # 从 stdin 读命令，向 stdout 写回复
-    1 protocol_version
-    2 capabilities
-    3 quit
-
-一行一条命令，回复形如 `<序号> = <结果>`。分析结果也可以开成 JSON 流（stream=1）。
-
-它适合
-------
-* 自己写前端（任意语言）的人：协议是纯文本，不链接任何库；
-* 批量跑对局/评测的脚本；
-* 想直接拿引擎做研究的人。
-
-{engine_note}
-
-模型
-----
-引擎启动时没有模型，需要显式加载：
-
-    set_model models/<name>.bin
-    set_engine mcts_nn
-
-权重是数据，不随这个包发布。发布页里有单独的最强模型：
-https://github.com/zhou-tian-xing/shuyi/releases
 """
 
 
@@ -158,75 +143,41 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def find_cuda_engine() -> Path | None:
-    """Where the CUDA engine is, or None.
-
-    The CUDA build tree has to live outside the repository: nvcc cannot read the
-    project's non-ASCII directory name, so it is built through an ASCII mirror.
-    `build-cuda` in the repository is a junction to that tree, which is what the
-    first candidate follows; the second is the tree itself, for a checkout whose
-    junction was never made.
-    """
-    for candidate in (REPO / "build-cuda" / "shuyi_engine.exe",
-                      REPO.parent / "shuyi_cuda" / "build" / "shuyi_engine.exe"):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def variant_spec() -> dict:
-    cpu = REPO / "build" / "shuyi_engine.exe"
-    cuda = find_cuda_engine()
-    ui = REPO / "build" / "shuyi.exe"
-    return {
-        "engine-cpu": {"engine": cpu, "ui": None},
-        "engine-cuda": {"engine": cuda, "ui": None},
-        "ui-cpu": {"engine": cpu, "ui": ui},
-        "ui-cuda": {"engine": cuda, "ui": ui},
-    }
+    """The one package this release has: the UI.
+
+    The engine is deliberately absent.  Not as an archive of its own (a headless
+    binary is what a script would drive) and not inside this one, because a copy
+    inside the UI archive is the same binary.  Whoever wants the search builds it
+    from the source archive; the README says how.
+    """
+    return {"ui": {"ui": REPO / "build" / "shuyi.exe"}}
 
 
-def stage(stage_dir: Path, engine: Path, ui: Path | None, model: Path | None,
-          cuda: bool, runtime: list[Path], version: str) -> None:
+def stage(stage_dir: Path, ui: Path, model: Path | None, version: str) -> None:
     stage_dir.mkdir(parents=True)
-    shutil.copy2(engine, stage_dir / "shuyi_engine.exe")
-    for dll in runtime:
-        shutil.copy2(dll, stage_dir / dll.name)
-    if ui is not None:
-        shutil.copy2(ui, stage_dir / "shuyi.exe")
-        (stage_dir / "shuyi-ui.ini").write_text(INI, encoding="utf-8")
-        shutil.copy2(REPO / "docs" / "RULES.zh-CN.md", stage_dir / "RULES.zh-CN.md")
-        # The folder exists even when it is empty: the UI scans it, and a README in
-        # it says where weights come from -- an absent folder looks like a mistake.
-        (stage_dir / "models").mkdir()
-        if model is not None:
-            shutil.copy2(model, stage_dir / "models" / model.name)
-        else:
-            (stage_dir / "models" / "README.txt").write_text(
-                "把权重放进这个目录：b<blocks>c<channels>-s<steps>-d<data>.bin\n\n"
-                "模型不随这个包发布，在发布页单独下载：\n"
-                "https://github.com/zhou-tian-xing/shuyi/releases\n\n"
-                "规则集必须和棋局匹配（nopass 的权重不能用 classic 局面），页面上标了每个\n"
-                "权重对应的规则集；不匹配的模型会被拒绝加载。\n",
-                encoding="utf-8")
-    shutil.copy2(REPO / "protocol" / "ENGINE_PROTOCOL.md", stage_dir / "ENGINE_PROTOCOL.md")
-    shutil.copy2(REPO / "LICENSE", stage_dir / "LICENSE")
-
-    engine_note = ("CUDA 引擎。**前置条件：CUDA 12 运行时**（cudart64_12.dll、"
-                   "cublas64_12.dll、cublasLt64_12.dll 必须在 PATH 或本目录），另有 NVIDIA 驱动；"
-                   "VC++ 运行库已随包附带" if cuda
-                   else "CPU 引擎（任何 x64 Windows 都能跑，无需额外组件）")
-    if model is not None and ui is not None:
+    shutil.copy2(ui, stage_dir / "shuyi.exe")
+    (stage_dir / "shuyi-ui.ini").write_text(INI, encoding="utf-8")
+    shutil.copy2(REPO / "docs" / "RULES.zh-CN.md", stage_dir / "RULES.zh-CN.md")
+    # The folder exists even when it is empty: the UI scans it, and a README in
+    # it says where weights come from -- an absent folder looks like a mistake.
+    (stage_dir / "models").mkdir()
+    if model is not None:
+        shutil.copy2(model, stage_dir / "models" / model.name)
         model_note = f"{model.name}（随包）"
     else:
         model_note = "不含权重，见项目发布页"
-    if ui is not None:
-        (stage_dir / "README.txt").write_text(
-            UI_README.format(version=version, engine_note=engine_note, model_note=model_note),
+        (stage_dir / "models" / "README.txt").write_text(
+            "把权重放进这个目录：b<blocks>c<channels>-s<steps>-d<data>.bin\n\n"
+            "模型不随这个包发布，在发布页单独下载：\n"
+            "https://github.com/zhou-tian-xing/shuyi/releases\n\n"
+            "规则集必须和棋局匹配（nopass 的权重不能用 classic 局面），页面上标了每个\n"
+            "权重对应的规则集；不匹配的模型会被拒绝加载。\n",
             encoding="utf-8")
-    else:
-        (stage_dir / "README.txt").write_text(
-            ENGINE_README.format(version=version, engine_note=engine_note), encoding="utf-8")
+    shutil.copy2(REPO / "protocol" / "ENGINE_PROTOCOL.md", stage_dir / "ENGINE_PROTOCOL.md")
+    shutil.copy2(REPO / "LICENSE", stage_dir / "LICENSE")
+    (stage_dir / "README.txt").write_text(
+        UI_README.format(version=version, model_note=model_note), encoding="utf-8")
 
     lines = [f"数弈 {version} build",
              f"version  {version}",
@@ -240,38 +191,20 @@ def stage(stage_dir: Path, engine: Path, ui: Path | None, model: Path | None,
     (stage_dir / "BUILD.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def env_for(cuda_bin: Path | None) -> dict:
-    """A stranger's machine: system directory, plus the documented CUDA prerequisite."""
-    env = dict(CLEAN_ENV)
-    if cuda_bin is not None:
-        env["PATH"] = env["PATH"] + os.pathsep + str(cuda_bin)
-    return env
-
-
-def smoke(stage_dir: Path, ui: bool, cuda: bool, model: Path | None,
-          cuda_bin: Path | None = None) -> None:
-    """Run the packaged binaries exactly as a user would."""
-    env = env_for(cuda_bin)
-    commands = ["protocol_version", "capabilities"]
-    if model is not None and ui:
-        commands += [f"set_model models/{model.name}", "set_engine mcts_nn"]
-    commands.append("quit")
-    stream = "".join(f"{i} {c}\n" for i, c in enumerate(commands, 1))
-    proc = subprocess.run([str(stage_dir / "shuyi_engine.exe")], cwd=stage_dir, input=stream,
-                          capture_output=True, text=True, timeout=120, env=env,
-                          encoding="utf-8", errors="replace")
-    if proc.returncode:
-        raise SystemExit(f"{stage_dir.name}: engine exit {proc.returncode}: {proc.stderr[:400]}")
-    out = proc.stdout
-    if "1 = 2" not in out:
-        raise SystemExit(f"{stage_dir.name}: engine did not answer protocol v2: {out[:300]}")
-    if f"cuda={int(cuda)}" not in out:
-        raise SystemExit(f"{stage_dir.name}: expected cuda={int(cuda)}: {out[:300]}")
-    if model is not None and ui:
-        last = proc.stdout.strip().splitlines()[-2:]
-        if any("error" in line.lower() for line in last):
-            raise SystemExit(f"{stage_dir.name}: model did not load: {last}")
-    if ui:
+def smoke(stage_dir: Path, model: Path | None) -> None:
+    """Start the packaged UI the way a user would, and check what the package is."""
+    if (stage_dir / "shuyi_engine.exe").exists():
+        raise SystemExit(f"{stage_dir.name}: the engine must not be in the package")
+    menu = stage_dir / "_menu.txt"
+    run = subprocess.run([str(stage_dir / "shuyi.exe"), "--dump-models", str(menu)],
+                         cwd=stage_dir, capture_output=True, text=True, timeout=120,
+                         env=dict(CLEAN_ENV))
+    if run.returncode:
+        raise SystemExit(f"{stage_dir.name}: UI exit {run.returncode}")
+    text = menu.read_text(encoding="utf-8", errors="replace") if menu.is_file() else ""
+    menu.unlink(missing_ok=True)
+    if model is not None and model.name not in text:
+        raise SystemExit(f"{stage_dir.name}: UI did not list {model.name}: {text[:300]}")
         menu = stage_dir / "_menu.txt"
         run = subprocess.run([str(stage_dir / "shuyi.exe"), "--dump-models", str(menu)],
                              cwd=stage_dir, capture_output=True, text=True, timeout=120,
@@ -296,10 +229,8 @@ def main() -> int:
     parser.add_argument("--version", default="1.1", help="version string in names and READMEs")
     parser.add_argument("--tag", default="v1.1", help="git tag the source archive comes from")
     parser.add_argument("--model", type=Path, default=None,
-                        help="weight to ship inside the UI packages (default: none)")
+                        help="weight to ship inside the UI package (default: none)")
     parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--cuda-bin", type=Path, default=Path("E:/CUDA/v12.4/bin"),
-                        help="directory holding cudart64_12.dll and cublas64_12.dll")
     args = parser.parse_args()
 
     version = args.version
@@ -309,13 +240,9 @@ def main() -> int:
         if not model.is_file():
             raise SystemExit(f"model not found: {model}")
     specs = variant_spec()
-    if specs["engine-cuda"]["engine"] is None:
-        raise SystemExit("CUDA engine not built: run tools\\build_cuda.bat "
-                         "(it needs an ASCII mirror of this repository; see the README)")
     for name, spec in specs.items():
-        for key in ("engine", "ui"):
-            if spec[key] is not None and not spec[key].is_file():
-                raise SystemExit(f"{name}: missing {spec[key]}")
+        if not spec["ui"].is_file():
+            raise SystemExit(f"{name}: missing {spec['ui']}")
 
     out = (args.out or (REPO / "dist" / version)).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -323,25 +250,12 @@ def main() -> int:
     if sources:
         print("note: the tree has uncommitted changes; BUILD.txt records HEAD, not the files")
 
-    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    # CUDA itself is NOT bundled: cublasLt64_12.dll alone is 473 MB, an absurd
-    # download for a 4 MB program.  It is a documented prerequisite instead, and
-    # the smoke test runs the CUDA package with that prerequisite on PATH -- which
-    # is what a machine that followed the README looks like.
-    runtime = []
-    for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-        candidate = system32 / name
-        if not candidate.is_file():
-            raise SystemExit(f"MSVC runtime not found: {candidate}")
-        runtime.append(candidate)
-
     for name, spec in specs.items():
-        cuda = spec["engine"] == specs["engine-cuda"]["engine"]
         stage_dir = out / f"shuyi-{version}-{name}"
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
-        stage(stage_dir, spec["engine"], spec["ui"], model, cuda, runtime if cuda else [], version)
-        smoke(stage_dir, spec["ui"] is not None, cuda, model, args.cuda_bin if cuda else None)
+        stage(stage_dir, spec["ui"], model, version)
+        smoke(stage_dir, model)
         archive = out / f"shuyi-{version}-{name}.zip"
         archive.unlink(missing_ok=True)
         zip_dir(stage_dir, archive)

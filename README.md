@@ -22,11 +22,12 @@
 ## Windows用户使用
 
 去
-[**Releases**](https://github.com/zhou-tian-xing/shuyi/releases/) 下载适合于自己设备的压缩包。
+[**Releases**](https://github.com/zhou-tian-xing/shuyi/releases/) 下载**界面包**。
 
-包里有编译产物；权重单独下载（见下文）。
+发布页只有界面：**引擎不随包发布**，也不单独发引擎包——它要自己从源码用 CMake 构建
+（见[构建](#构建)），把生成的 `shuyi_engine.exe` 放在 `shuyi.exe` 旁边。权重也单独下载（见下文）。
 
-解压 → 双击 `shuyi.exe` → 按空格让引擎分析，或直接落子。
+解压 → 构建引擎 → 双击 `shuyi.exe` → 按空格让引擎分析，或直接落子。
 
 左侧是分析的结果（胜率、目差、选点、走势），右侧是棋谱树：用 ↑/↓ 或滚轮回溯、点节点跳过去、
 点走势图上的一点跳到那一步、Delete 删掉一手和它后面的走法。把鼠标停在棋盘的分析标记上，
@@ -37,11 +38,11 @@
 
 如果有其他渠道下载模型，你可以把模型放在目录下，可以自动识别。
 
-> CPU 包不需要任何额外组件。CUDA 包额外需要 CUDA 12 运行时
+> 自己构建的 CPU 版引擎不需要任何额外组件。CUDA 版引擎额外需要 CUDA 12 运行时
 > （`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`，装 CUDA Toolkit 12.x 即可）。
 
-只要引擎（自己写前端、批量跑对局）：同一页面下的 engine 包，
-里面只有 `shuyi_engine.exe` 和协议文档。
+只要引擎（自己写前端、批量跑对局）：按上面的构建步骤编出 `shuyi_engine.exe`，
+协议见 [`protocol/ENGINE_PROTOCOL.md`](protocol/ENGINE_PROTOCOL.md)。
 
 ---
 
@@ -84,10 +85,10 @@ tools\build_cuda.bat
 （`SHUYI_CUDA_ROOT` 可改这个位置）。仓库里的 `build-cuda` 是指向该构建树的 junction，
 所以 `../build-cuda` 那套引擎发现和打包脚本照旧。
 
-出安装包（四个包 + 源码包）：
+出安装包（界面包 + 源码包；引擎不打包，用户自己构建）：
 
 ```bash
-python release/build_packages.py --version 1.1 --tag v1.1
+python release/build_packages.py --version 1.3 --tag v1.3
 ```
 
 ## 规则

@@ -151,8 +151,8 @@ cmake -S ui     -B build-ui
 cmake -S .    -B build -DSHUYI_BUILD_TOOLS=ON
 cmake -S tools -B build-tools
 
-# 发布包（四个包 + 源码包，默认不带权重）
-python release/build_packages.py --version 1.1 --tag v1.1
+# 发布包（界面包 + 源码包，不含引擎、默认不带权重）
+python release/build_packages.py --version 1.3 --tag v1.3
 ```
 
 `release/make_alpha.py` 与 `release/build_release.py` 是 1.0 之前那两代打包脚本，已被
