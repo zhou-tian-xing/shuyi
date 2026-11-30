@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Data-scaling chart: one dot per local weight, Elo against cumulative positions.
 
-The y axis is the 64-visit board's own fit (`random = 0`), which is one
-self-consistent scale: every number comes from the same fit over the same
-match graph.  Mixing in a differently anchored rating would put two rulers on
-one axis, so the separately anchored re-measurement lives in the CSV only.
+Two boards are available and each one is a self-consistent ruler: every number
+comes from the same fit over the same match graph, anchored at `random = 0`.
 
-    python training/plot_elo_scaling.py
+    python training/plot_elo_scaling.py                       # matches_64.csv
+    python training/plot_elo_scaling.py --board runs/leaderboard/matches_512.csv
+
+The left panel is the whole range, with a logistic per architecture that spans at
+least 0.2 decades.  The right panel appears when this board holds all three
+weights of the latest window: it zooms there and draws what the previous window's
+rate promised against what the window actually delivered.
 """
 import argparse
 import csv
@@ -97,9 +101,6 @@ def draw(rows, games, out, visits, emphasis):
     plt.rcParams.update({"font.family": font, "axes.unicode_minus": False,
                          "text.color": "#26313d", "axes.labelcolor": "#26313d",
                          "xtick.color": "#47556a", "ytick.color": "#47556a"})
-    fig, ax = plt.subplots(figsize=(11.4, 6.5), facecolor="#f8fafc")
-    ax.set_facecolor("#f8fafc")
-
     palette = dict(COLORS)
     for row in rows:
         palette.setdefault(row[2], "#26313d")
@@ -108,15 +109,37 @@ def draw(rows, games, out, visits, emphasis):
     # under a verified scope; a board measured end to end gets one marker style.
     newest = {row[1] for row in rows if row[5] is not None} if emphasis else set()
 
+    # The zoom panel explains one window, so it only exists when all three of its
+    # weights are on this board.  The 64-visit board stops before 2026-11-29, and
+    # a fixed two-column layout left it with an empty half.
+    debut, hinge, latest = ("b6c96-s305983-d3226791", "b6c96-s346359-d3675586",
+                            "b6c96-s457407-d4852674")
+    by_name = {row[1]: row for row in rated}
+    paired = all(name in by_name for name in (debut, hinge, latest))
+    if paired:
+        fig = plt.figure(figsize=(14.4, 6.7), facecolor="#f8fafc")
+        grid = fig.add_gridspec(1, 2, width_ratios=[1.52, 1.0], wspace=0.15)
+        ax = fig.add_subplot(grid[0, 0])
+        zoom = fig.add_subplot(grid[0, 1])
+        panels = (ax, zoom)
+    else:
+        fig, ax = plt.subplots(figsize=(11.4, 6.5), facecolor="#f8fafc")
+        zoom, panels = None, (ax,)
+    for panel in panels:
+        panel.set_facecolor("#f8fafc")
+        panel.grid(axis="y", color="#e3e9f2", lw=.8)
+        panel.set_axisbelow(True)
+        panel.spines[["top", "right"]].set_visible(False)
+        panel.spines[["left", "bottom"]].set_color("#b3bfd0")
+
+    reaches = [row[3] for row in rated]
     ax.set_xscale("log")
-    ax.set_xlim(2.6e4, 4.1e6)
+    # The limit follows the data: the chains now end at 4.85M positions, and a
+    # hard-coded 4.1M edge cut the newest generation off the right side.
+    ax.set_xlim(min(reaches) * .85, max(reaches) * 1.12)
     ax.xaxis.set_major_locator(FixedLocator([3e4, 1e5, 3e5, 1e6, 3e6]))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x / 1e4:g}万"))
     ax.xaxis.set_minor_formatter(NullFormatter())
-    ax.grid(axis="y", color="#e3e9f2", lw=.8)
-    ax.set_axisbelow(True)
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.spines[["left", "bottom"]].set_color("#b3bfd0")
 
     for x, y, arch, name in [(r[3], r[4], r[2], r[1]) for r in rated]:
         if not emphasis or name in newest:      # re-measured under the documented scope
@@ -131,9 +154,13 @@ def draw(rows, games, out, visits, emphasis):
     print(f"assumed ceiling = the architecture's best point + {CEILING_GAP} Elo")
     for arch in palette:
         pts = sorted((r[3], r[4]) for r in rated if r[2] == arch)
-        if len(pts) < 8:
-            continue
         log_x = np.log10([p[0] for p in pts])
+        # A logistic needs somewhere to bend.  b10c128's 15 points span 3.79M→
+        # 4.79M, i.e. 0.10 of a decade, and the fit answers that with a kernel of
+        # 671M positions -- a curve that says nothing.  Under 0.2 decades the
+        # points are drawn and no curve is claimed for them.
+        if len(pts) < 8 or log_x.max() - log_x.min() < 0.2:
+            continue
         y = np.array([p[1] for p in pts])
         top = y.max() + CEILING_GAP
 
@@ -156,6 +183,62 @@ def draw(rows, games, out, visits, emphasis):
                     fontsize=8.5, color="#8a3b12",
                     ha="right" if offset[0] < 0 else "left")
 
+    # The right panel is the part the extrapolation got wrong, so it fits nothing
+    # and draws only what was measured.  Through 2026-11-27 the newest window had
+    # run at about 1,030 Elo per decade, and 2026-11-29 was priced with that
+    # number; the same span of data then moved 450 per decade.  Plotting the
+    # dotted line the old rate promised against the solid line the window
+    # delivered is the whole argument, and it disappears in a 2-decade wide chart.
+    if paired:
+        first, pivot, last = by_name[debut], by_name[hinge], by_name[latest]
+        before = (pivot[4] - first[4]) / np.log10(pivot[3] / first[3])
+        after = (last[4] - pivot[4]) / np.log10(last[3] / pivot[3])
+        promised = pivot[4] + before * np.log10(last[3] / pivot[3])
+        print(f"  window 3.23M→3.68M: {before:.0f} Elo/decade   "
+              f"3.68M→4.85M: {after:.0f} Elo/decade  "
+              f"(the old rate promised +{promised - pivot[4]:.0f}, measured +{last[4] - pivot[4]:.0f})")
+
+        chain = sorted((row for row in rated if row[2] == "b6c96" and row[3] >= 2.8e6),
+                       key=lambda row: row[3])
+        rivals = [row for row in rated if row[2] != "b6c96" and row[3] >= 2.85e6]
+        zoom.set_xscale("log")
+        zoom.set_xlim(2.85e6, 5.35e6)
+        zoom.set_ylim(2820, 3200)
+        zoom.xaxis.set_major_locator(FixedLocator([3e6, 4e6, 5e6]))
+        zoom.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x / 1e4:g}万"))
+        zoom.xaxis.set_minor_formatter(NullFormatter())
+        zoom.plot([row[3] for row in chain], [row[4] for row in chain],
+                  color=palette.get("b6c96", "#c2521f"), lw=1.0, alpha=.35, zorder=1)
+        zoom.scatter([row[3] for row in chain], [row[4] for row in chain], s=44,
+                     color=palette.get("b6c96", "#c2521f"), edgecolor="white",
+                     linewidth=.8, zorder=3)
+        zoom.scatter([row[3] for row in rivals], [row[4] for row in rivals], s=44,
+                     color=palette.get("b10c128", "#1f7a5a"), edgecolor="white",
+                     linewidth=.8, zorder=3)
+        zoom.plot([pivot[3], last[3]], [pivot[4], promised], color="#8894a6", lw=1.4,
+                  ls=":", zorder=2)
+        zoom.annotate(f"旧速率 {before:,.0f} ELO/十倍 的外推", (last[3], promised),
+                      xytext=(-12, 8), textcoords="offset points", ha="right",
+                      fontsize=8.5, color="#5d6b7e")
+        zoom.plot([pivot[3], last[3]], [pivot[4], last[4]], color="#8a3b12", lw=2.2,
+                  alpha=.9, zorder=2)
+        zoom.annotate("起点 3676", (pivot[3], pivot[4]), xytext=(-9, -16),
+                      textcoords="offset points", fontsize=8, color="#26313d", ha="right")
+        zoom.annotate("末代 4853", (last[3], last[4]), xytext=(9, -13),
+                      textcoords="offset points", fontsize=8, color="#26313d", ha="left")
+        zoom.text(.03, .96,
+                  f"承诺 +{promised - pivot[4]:.0f}（{before:,.0f} ELO/十倍）\n"
+                  f"实测 +{last[4] - pivot[4]:.0f}（{after:,.0f} ELO/十倍）",
+                  transform=zoom.transAxes, va="top", fontsize=9.5, color="#26313d",
+                  linespacing=1.5,
+                  bbox=dict(boxstyle="round,pad=0.45", facecolor="#fdf3e7",
+                            edgecolor="#e0c7a8", lw=.8))
+        zoom.set_title("放大：最后一窗口（3.68M → 4.85M 局面）", loc="left",
+                       fontsize=11.5, pad=10, color="#26313d")
+        zoom.set_xlabel("累计自对弈局面数（对数刻度）", fontsize=9.5, labelpad=6)
+        zoom.set_ylabel(f"ELO（{visits} visits）", fontsize=9.5, labelpad=6)
+        zoom.tick_params(labelsize=9)
+
     handles = [Line2D([], [], marker="o", ls="none", ms=8, color=palette[a], label=a)
                for a in palette if any(r[2] == a for r in rated)]
     if emphasis:
@@ -172,16 +255,20 @@ def draw(rows, games, out, visits, emphasis):
     ax.set_title(f"棋力随训练数据量增长（{visits} visits）", loc="left",
                  fontsize=19, weight="bold", pad=30)
     ax.text(0, 1.02, f"{len(rated)} 份可评分权重 · {games:,} 局能读出分差 · "
-                     "曲线是每种架构各拟合一条逻辑斯蒂，渐近线按最优点 +400 假定",
+                     "逻辑斯蒂只给数据跨度 ≥0.2 个十倍的架构（b6c96），渐近线按最优点 +400 假定",
             transform=ax.transAxes, fontsize=9.5, color="#4d5c70")
-    fig.text(.125, .018, ("这张表的每条边都在同一批条件下重测（nopass、A=+0.5、"
-                          f"{visits} visits），所有点在同一个零点上；"
-                          if not emphasis else
-                          "旧榜里有一部分对局来自未标记来源，其规则与 A 值未逐条核验；"
-                          "淡色点没有同条件复测，低数据端的点因此不作强结论；")
-                         + "折线只表示趋势，横轴点位按文件名中的累计局面数。",
-             fontsize=8.5, color="#5d6b7e")
-    fig.subplots_adjust(left=.085, right=.975, top=.845, bottom=.135)
+    scope = ("这张表的每条边都在同一批条件下重测（nopass、A=+0.5、"
+             f"{visits} visits），所有点在同一个零点上；"
+             if not emphasis else
+             "旧榜里有一部分对局来自未标记来源，其规则与 A 值未逐条核验；"
+             "淡色点没有同条件复测，低数据端的点因此不作强结论；")
+    # Two lines, not one: the half-width figure cut the tail of a single long line
+    # off the right edge.
+    fig.text(.055, .012, scope + "\n"
+             "b10c128 的点只跨 0.10 个十倍（379万→479万），只画点、不拟合曲线；"
+             "折线只表示趋势，横轴点位按文件名中的累计局面数。",
+             fontsize=8.5, color="#5d6b7e", linespacing=1.6)
+    fig.subplots_adjust(left=.062, right=.985, top=.845, bottom=.155)
     stem = "elo_vs_data" if visits == 64 else f"elo_vs_data_{visits}"
     for suffix in ("png", "svg"):
         fig.savefig(out / f"{stem}.{suffix}", dpi=170, facecolor=fig.get_facecolor())
