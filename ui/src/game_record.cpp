@@ -173,7 +173,13 @@ bool GameRecord::erase(int id) {
     // Rebuild the tree in pre-order, skipping the deleted subtree.  Rebuilding
     // beats splicing indices: every node id that survives keeps its analysis and
     // there is exactly one place where ids are remapped.
+    //
+    // The root survives every erase -- it is the position the game starts from --
+    // so it is carried over whole, analysis included.  A fresh root would have
+    // thrown away the empty board's analysis on the first delete.
     std::vector<RecordNode> fresh(1);
+    fresh[0] = nodes_[0];
+    fresh[0].children.clear();  // rebuilt below, minus the deleted subtree
     std::vector<int> remap(nodes_.size(), -1);
     remap[0] = 0;
     const std::function<int(int, int)> copy = [&](int old, int newParent) -> int {

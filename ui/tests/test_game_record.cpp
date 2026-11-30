@@ -86,6 +86,8 @@ void testVariationReuse() {
 
 void testErase() {
     GameRecord record;
+    // The empty board has an analysis of its own; deleting a move must not take it.
+    record.setAnalysis(0, evaluated(0.61, 1.5));
     const int a = record.play(0, moveAt("a4-2"));
     const int b = record.play(a, moveAt("b2-5"));
     record.play(b, moveAt("c3-1"));
@@ -103,6 +105,8 @@ void testErase() {
     const int survivor = record.childrenOf(parent).front();
     check(record.node(survivor).move == moveAt("d4-7"), "the surviving node is unchanged");
     check(record.node(survivor).analysis.valid, "and keeps its analysis");
+    check(record.node(0).analysis.valid, "the root keeps its analysis");
+    check(std::fabs(record.node(0).analysis.winrate - 0.61) < 1e-9, "the root's numbers are its own");
 }
 
 void testSaveLoad() {
