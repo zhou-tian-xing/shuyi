@@ -58,9 +58,12 @@ using namespace shuyi;
 namespace {
 
 // v3 added the rule-set byte; v4 appends the game's final score to every sample,
-// which is the target of the score head.
-constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '4', '\0'};
-constexpr std::uint32_t kVersion = 4;
+// which is the target of the score head.  v5 appends the search's own root value
+// at the moment the move was chosen: it is what lets the trainer build KataGo's
+// short-horizon value targets (the exponentially weighted average of the next
+// turns' search values), which the final outcome alone cannot provide.
+constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '5', '\0'};
+constexpr std::uint32_t kVersion = 5;
 constexpr int kMaxPlies = 54;
 constexpr int kNumbers = 9;
 constexpr int kMoves = kCells * kNumbers; // 729
@@ -534,6 +537,9 @@ struct Sample {
     // int8 range.  It rides in the shard's reserved byte so the format stays
     // compatible; it is the target of the score head.
     std::int8_t finalScore = 0;
+    // The search's root value at this position, from the mover's perspective.
+    // v5 only: v4 shards simply have no such field.
+    float rootValue = 0.5f;
 };
 
 std::int8_t clampScoreByte(int score) {
@@ -566,6 +572,7 @@ bool writeShard(const std::string& path, const std::vector<Sample>& samples, Rul
         out.write(reinterpret_cast<const char*>(&s.game), sizeof(s.game));
         out.write(reinterpret_cast<const char*>(&s.ply), sizeof(s.ply));
         out.write(reinterpret_cast<const char*>(&s.finalScore), sizeof(s.finalScore));
+        out.write(reinterpret_cast<const char*>(&s.rootValue), sizeof(s.rootValue));
     }
     return static_cast<bool>(out);
 }
@@ -943,10 +950,17 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         out.hand = root.rem;
         out.ply = root.ply;
         out.game = 0;
+        double valueSum = 0.0;
         for (int e = begin; e < end; ++e) {
             out.policy[tree.move[e].cell * kNumbers + (tree.move[e].number - 1)] =
                 static_cast<float>(tree.edges[e].visits / total);
+            // edge.value accumulates the child's win probability from this node's
+            // point of view, so the visit-weighted mean is the root's own estimate.
+            valueSum += tree.edges[e].value;
         }
+        const double rootValue = valueSum / total;
+        out.rootValue = static_cast<float>(
+            rootValue < 0.0 ? 0.0 : (rootValue > 1.0 ? 1.0 : rootValue));
         g.samples.push_back(out);
     }
 

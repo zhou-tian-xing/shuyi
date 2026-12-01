@@ -40,6 +40,8 @@ V4_DTYPE = np.dtype(
     ]
 )
 
+V5_DTYPE = np.dtype(V4_DTYPE.descr + [("rootValue", "<f4")])
+
 
 def load(path):
     with open(path, "rb") as f:
@@ -47,11 +49,13 @@ def load(path):
         version, count = struct.unpack("<II", f.read(8))
         ruleset = 0
         dtype = V2_DTYPE
-        if magic in (b"SYSELF3\x00", b"SYSELF4\x00"):
+        if magic in (b"SYSELF3\x00", b"SYSELF4\x00", b"SYSELF5\x00"):
             ruleset = struct.unpack("<B", f.read(1))[0]
             f.read(3)
         if magic == b"SYSELF4\x00":
             dtype = V4_DTYPE
+        elif magic == b"SYSELF5\x00":
+            dtype = V5_DTYPE
         data = np.fromfile(f, dtype=dtype, count=count)
     return data, ruleset
 

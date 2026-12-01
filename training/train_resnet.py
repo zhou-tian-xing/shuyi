@@ -52,6 +52,7 @@ MAGIC1 = b"SYSELF1\x00"
 MAGIC2 = b"SYSELF2\x00"
 MAGIC3 = b"SYSELF3\x00"
 MAGIC4 = b"SYSELF4\x00"
+MAGIC5 = b"SYSELF5\x00"
 RULESET_NAMES = {0: "classic", 1: "blocking", 2: "nopass"}
 RULESET_CODES = {name: code for code, name in RULESET_NAMES.items()}
 
@@ -77,6 +78,24 @@ V4_DTYPE = np.dtype(
         ("score", "i1"),
     ]
 )
+
+# v5 appends the search's root value at the sampled position, which is what the
+# short-horizon value targets are built from.
+V5_DTYPE = np.dtype(
+    [
+        ("side", "u1"),
+        ("board", "i1", (CELLS,)),
+        ("hand", "u1", (18,)),
+        ("policy", "<f4", (POLICY,)),
+        ("value", "<f4"),
+        ("game", "<u4"),
+        ("ply", "u1"),
+        ("score", "i1"),
+        ("rootValue", "<f4"),
+    ],
+    align=False,
+)
+
 
 V2_DTYPE = np.dtype(
     [
@@ -155,6 +174,15 @@ class ResNet(nn.Module):
 def _read_shard(path):
     with open(path, "rb") as f:
         magic = f.read(8)
+        if magic == MAGIC5:
+            version, count = struct.unpack("<II", f.read(8))
+            ruleset = struct.unpack("<B", f.read(1))[0]
+            f.read(3)
+            dtype = V5_DTYPE
+            data = np.fromfile(f, dtype=dtype, count=count)
+            if len(data) != count:
+                raise ValueError(f"truncated dataset {path}: {len(data)}/{count}")
+            return data, version, ruleset
         if magic == MAGIC4:
             version, count = struct.unpack("<II", f.read(8))
             ruleset = struct.unpack("<B", f.read(1))[0]

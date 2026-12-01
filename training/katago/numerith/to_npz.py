@@ -24,6 +24,16 @@ import numpy as np
 from . import features as nf
 from . import spec
 
+# KataGo's short-horizon value targets: the exponentially weighted average of the
+# search values of the next turns, with lambda set so the mean horizon is roughly
+# 50, 16 and 6 turns on a 19x19 board, scaled down by board area here.
+BOARD_AREA = spec.NUM_CELLS
+HORIZON_LAMBDAS = (
+    1.0 / (1.0 + BOARD_AREA * 0.176),
+    1.0 / (1.0 + BOARD_AREA * 0.056),
+    1.0 / (1.0 + BOARD_AREA * 0.016),
+)
+
 
 def _final_result(value):
     """SYSELF4 `value` is the game result from the mover's view: 0/0.5/1."""
@@ -31,6 +41,41 @@ def _final_result(value):
     win = value
     loss = 1.0 - value
     return win, loss
+
+
+def fill_horizon_targets(gt, data):
+    """Fill the three auxiliary value horizons from the per-turn search values.
+
+    KataGo's target for turn t and horizon lambda is
+        (1-lambda) * sum_{t' >= t} value(t') * lambda^(t'-t)
+    which telescopes into the backward recursion used here: start from the final
+    outcome and fold each earlier turn in with `lambda*v + (1-lambda)*acc`.
+    The score channel has no per-turn source, so it gets the final margin in every
+    horizon; the value channels are what these heads are for.
+    """
+    n = len(data)
+    outcome = np.asarray(data["value"], dtype=np.float64)
+    root = np.asarray(data["rootValue"], dtype=np.float64)
+    score = np.asarray(data["score"], dtype=np.float64)
+    games = np.asarray(data["game"])
+    ply = np.asarray(data["ply"], dtype=np.int64)
+
+    for game in np.unique(games):
+        rows = np.flatnonzero(games == game)
+        rows = rows[np.argsort(ply[rows], kind="stable")]
+        if len(rows) == 0:
+            continue
+        for slot, lam in enumerate(HORIZON_LAMBDAS):
+            acc = float(outcome[rows[-1]])
+            for row in rows[::-1]:
+                acc = lam * float(root[row]) + (1.0 - lam) * acc
+                acc = min(1.0, max(0.0, acc))
+                base = spec.GT_TD_START + 4 * slot
+                gt[row, base + 0] = acc
+                gt[row, base + 1] = 1.0 - acc
+                gt[row, base + 2] = 0.0
+                gt[row, base + 3] = score[row]
+    return gt
 
 
 def build_arrays(data, a=0.5):
@@ -60,7 +105,14 @@ def build_arrays(data, a=0.5):
     gt[:, spec.GT_VALUE_MAIN + 2] = 0.0
     gt[:, spec.GT_SCOREMEAN] = np.asarray(data["score"], dtype=np.float32)
 
-    gt[:, spec.GT_WEIGHT_TD] = 1.0          # -> auxiliary value weight 0
+    # Short-horizon value targets need the per-turn search value, which only v5
+    # shards carry.  Without it the horizon heads stay at weight 0 rather than
+    # learning from a value we never recorded.
+    if "rootValue" in data.dtype.names:
+        fill_horizon_targets(gt, data)
+        gt[:, spec.GT_WEIGHT_TD] = 0.0      # -> auxiliary value weight 1
+    else:
+        gt[:, spec.GT_WEIGHT_TD] = 1.0      # -> auxiliary value weight 0
     gt[:, spec.GT_WEIGHT_GLOBAL] = 1.0
     gt[:, spec.GT_WEIGHT_POLICY_PLAYER] = 1.0
     gt[:, spec.GT_WEIGHT_OWNERSHIP] = 0.0   # -> ownership weight 0

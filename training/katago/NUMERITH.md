@@ -96,8 +96,31 @@ training:
 | main value `{win, loss, noresult}` | filled from the stored result, weight 1 |
 | main score mean | filled from the stored final margin |
 | score belief (282 bins) | one-hot at `score + 141` |
-| three auxiliary value horizons | weight 0 — needs per-ply MCTS values the C++ writer does not record yet |
+| three auxiliary value horizons | **filled** from SYSELF5 per-turn root values (see below); score channel carries the final margin |
 | ownership / scoring / lead / future-position | weight 0 |
+
+`to_npz` decides from the shard itself: a v5 shard turns the horizon heads on
+(`globalTargetsNC[:,24] = 0`), a v4 shard leaves them at weight 0 rather than
+learning from a value that was never recorded.
+
+### Short-horizon value targets (v5)
+
+KataGo's target for turn `t` and horizon `lambda` is
+
+    (1-lambda) * sum_{t' >= t} value(t') * lambda^(t'-t)
+
+which telescopes into a backward recursion: start from the game outcome and fold
+each earlier turn in with `lambda * rootValue(t) + (1-lambda) * acc`.  The three
+lambdas are `1/(1+area*0.176)`, `1/(1+area*0.056)`, `1/(1+area*0.016)` with
+`area = 81`, i.e. roughly the next 50 / 16 / 6 turns at 19x19 scale.
+
+`SYSELF5` exists only to carry `rootValue`: the search's own root value at the
+moment the move was chosen, from the mover's point of view (the visit-weighted
+mean of the root edges' accumulated values).  It is 4 bytes per row on top of
+v4; every older reader keeps working because v4 shards are unchanged.
+
+The TD *score* horizons stay off: the shard records no per-turn score estimate,
+so that channel would only relearn the final margin.
 
 Open question to settle when the C++ writer lands: the exact on-disk dtype and
 scale of `scoreDistrN` and `valueTargetsNCHW` in upstream's `trainingwrite.cpp`

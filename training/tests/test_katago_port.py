@@ -403,6 +403,58 @@ def test_dataset_dir_layout_and_game_level_split():
         assert batches
 
 
+def _synthetic_shard_v5(root_values, outcome, score, game=0, start_ply=0):
+    """A v5 shard with one game whose per-turn search values are known."""
+    base = _synthetic_shard(len(root_values))
+    dtype = np.dtype(base.dtype.descr + [("rootValue", "<f4")])
+    data = np.zeros(len(root_values), dtype=dtype)
+    for name in base.dtype.names:
+        data[name] = base[name]
+    data["rootValue"] = np.asarray(root_values, dtype=np.float32)
+    data["value"] = np.float32(outcome)
+    data["score"] = np.int8(score)
+    data["game"] = np.uint32(game)
+    data["ply"] = (start_ply + np.arange(len(root_values))).astype(np.uint8)
+    return data
+
+
+def test_horizon_targets_follow_the_kata_go_recursion():
+    """v5 root values must produce KataGo's short-horizon value targets."""
+    from numerith import spec, to_npz
+
+    root = [0.8, 0.65, 0.3]
+    outcome = 1.0
+    data = _synthetic_shard_v5(root, outcome, score=7)
+    arrays = to_npz.build_arrays(data, a=0.5)
+    gt = arrays["globalTargetsNC"]
+
+    # the three horizon heads are on (weight 1) once root values exist
+    assert np.allclose(gt[:, spec.GT_WEIGHT_TD], 0.0)
+
+    for slot, lam in enumerate(to_npz.HORIZON_LAMBDAS):
+        acc = outcome
+        for row in reversed(range(len(root))):
+            acc = lam * root[row] + (1.0 - lam) * acc
+            base = spec.GT_TD_START + 4 * slot
+            assert abs(float(gt[row, base + 0]) - acc) < 1e-5, (slot, row)
+            assert abs(float(gt[row, base + 1]) - (1.0 - acc)) < 1e-5
+            assert float(gt[row, base + 2]) == 0.0          # no draws in this game
+            assert abs(float(gt[row, base + 3]) - 7.0) < 1e-6  # score channel
+    # the main value target is still the final outcome
+    assert np.allclose(gt[:, spec.GT_VALUE_MAIN], outcome)
+    assert np.allclose(gt[:, spec.GT_WEIGHT_VALUE], 0.0)
+
+
+def test_v4_shard_keeps_horizon_heads_off():
+    """Without root values the horizon heads must stay at weight 0, not learn noise."""
+    from numerith import spec, to_npz
+
+    data = _synthetic_shard(4)
+    gt = to_npz.build_arrays(data, a=0.5)["globalTargetsNC"]
+    assert np.allclose(gt[:, spec.GT_WEIGHT_TD], 1.0)
+    assert np.allclose(gt[:, spec.GT_TD_START:spec.GT_TD_START + 12], 0.0)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
