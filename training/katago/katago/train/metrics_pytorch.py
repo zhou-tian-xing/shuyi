@@ -3,6 +3,7 @@ import math
 
 from ..train.model_pytorch import EXTRA_SCORE_DISTR_RADIUS, Model, compute_gain, ExtraOutputs, MetadataEncoder
 from ..train.trainloop_helpers import env_flag
+from ..train import modelconfigs
 
 import torch
 import torch.nn
@@ -27,7 +28,7 @@ class Metrics:
         self.world_size = world_size
         self.pos_len = raw_model.pos_len
         self.pos_area = raw_model.pos_len * raw_model.pos_len
-        self.policy_len = raw_model.pos_len * raw_model.pos_len + 1
+        self.policy_len = modelconfigs.get_policy_len(raw_model.config, raw_model.pos_len)
         self.value_len = 3
         self.num_td_values = 3
         self.num_futurepos_values = 2

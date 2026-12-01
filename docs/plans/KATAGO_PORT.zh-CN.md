@@ -172,22 +172,37 @@ KataGo 的训练数据质量一半来自搜索，这几条要一起搬（否则�
 
 ## 9. 进度
 
-**2026-12-01：M1 的代码骨架落地（未完成整条 M1）。**
+**2026-12-01 晚：M1 打通（数据 → 训练 → checkpoint），M3 的 Python 半边打通。**
 
-已做：
+| 里程碑 | 状态 |
+| --- | --- |
+| M1 数据格式 | **通**：SYSELF4 shard → npz（含 `train.py` 需要的 sidecar 与 `train.json`），KataGo 自己的 loader 能读 |
+| M2 头与 policy | **通**：15 个头形状全对，扁平 policy 下标 `cell*9+number-1`，对称性/掩码/`policy_len` 全部按每格 9 个动作打通 |
+| M3 推理 | **Python 半边通**：checkpoint → ONNX，ORT 与 PyTorch 15 个头最大差 4.8e-06；**C++ 引擎摄取未做** |
+| M4 跑一代对比 | 未做（要先有 selfplay 产的正确目标，见下） |
+| M5 搜索侧 6 条 | 未做 |
 
-- vendor `training/katago/`（KataGo master，MIT）：`katago/` 包 + `train.py` + `shuffle.py`，
-  四处改动全部限制在"游戏形状"，Go 配置分支逐位不变。改动清单与理由见
-  [../../training/katago/NUMERITH.md](../../training/katago/NUMERITH.md)。
-- `training/katago/numerith/`：`spec.py`（游戏形状 + loss 读的 80 通道下标）、
-  `features.py`（22 平面位打包 + 19 全局量）、`to_npz.py`（SYSELF4 → npz 六个键）。
-- `training/tests/test_katago_port.py`：7 个测试全绿，其中包括
-  **"我们的 shard → npz → KataGo 自己的 loader → KataGo 自己的模型 → 掩码交叉熵"整条链路**，
-  以及"Go 形状 b6c96（pos_len 19）未被改动"的回归守卫。
+已落地的六处 vendored 改动（全部限制在"游戏形状"，Go 分支不变）：
+`modelconfigs` 注册 `<kind>-9num`；`PolicyHead` 每格 9 个 logit；`apply_symmetry_policy`
+带上 `policy_per_cell`；`metrics_pytorch` 的 `policymask` / `policy_len` / `modelconfigs` 导入。
+清单与理由见 [../../training/katago/NUMERITH.md](../../training/katago/NUMERITH.md)。
 
-仍未做（下一次）：
+实测（本机 CPU，合成数据 64 行、1 epoch）：`p0loss = 6.598`（≈ ln 730，等于随机初始化
+在 730 个动作上的交叉熵）、`vloss = 1.20`、`sdregloss = 0.60`，而
+`tdvloss1..3 = oloss = sloss = 0` —— 说明"没填的目标"权重真的为 0，不是悄悄算了错的东西。
+checkpoint 里 `policy_head.conv2p.weight` 是 `(54, 32, 1, 1)` = 6 个 policy 输出 × 9 个数字。
 
-1. `to_npz.py` 的命令行入口，真 shard → 真 npz（当前只吃结构化数组）。
-2. 三个辅助价值档位 / ownership / scoring 的目标（需要 selfplay 记录每手 MCTS 根值）。
-3. 把 `train.py` 接到我们的 npz 上跑通 1 个 epoch（缺 `psutil` 依赖与训练配置）。
-4. 引擎侧 ONNX 推理（M3），仍是空白。
+踩到的坑（下次省时间）：
+
+- `-datadir` 要指到**装 `train.json` 的那一层**，数据在它下面的 `train/` 与 `val/`；
+- 每个 `.npz` 旁边要有 `<同名>.json` = `{"num_rows": N}`，否则 trainer 读不出行数；
+- `train.py` 需要 `python/muon/`（不只是 `katago/`）；
+- 本机 MX350 是 compute 6.1，Triton 拒绝编译 → 本地必须 `-no-compile`；
+- `torch.onnx.export` 必须给 `dynamic_axes`，否则 trace 出 batch=1 的图，ORT 喂 batch=2 会报错。
+
+下一步（按依赖顺序）：
+
+1. selfplay 记录每手 MCTS 根值/分差/所有权 → 三个辅助价值档位与 ownership 目标解掉（M2 的最后一块）。
+2. 引擎摄取 ONNX：在 `numerith_onnx/` 加一个 `katago_numerith` 模型契约（22 平面 + 19 全局量进，
+   15 个头出，policy 取前 729 维），搜索的 Q 从 `value_winloss` 与 `scoremean` 取（M3 的 C++ 半边）。
+3. 真数据上跑一代，与现役 b6c96 同池对战（M4）。

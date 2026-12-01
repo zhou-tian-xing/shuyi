@@ -2,25 +2,25 @@
 
 Upstream: KataGo `master`, tarball downloaded 2026-12-01,
 sha256 `c396163f9ce20dcf…` (MIT, `LICENSE` alongside).
-Copied verbatim from `python/`: the `katago/` package, `train.py`, `shuffle.py`.
+Copied from `python/`: the `katago/` package, `muon/`, `train.py`, `shuffle.py`.
 
 **Never edit a vendored file to change a training choice.** The point of porting
 instead of reimplementing is that loss weights, head widths, normalisation,
-surprise weighting and the data pipeline stay upstream, so a future `git pull`
-of KataGo is still meaningful. The only edits allowed are the game-shape ones
+surprise weighting and the data pipeline stay upstream, so a future update of
+KataGo is still meaningful. The only edits allowed are the game-shape ones
 listed below, and they must keep the upstream (Go) behaviour bit-identical.
 
-## The four edits
+## The six edits
 
 | file | what changed | why | guard |
 | --- | --- | --- | --- |
-| `katago/train/modelconfigs.py` | added `get_policy_per_cell`, `get_policy_len`, `numerith_config` (appended at end of file) | one cell holds 9 actions, not 1 | defaults to 1 |
-| `katago/train/model_pytorch.py` | `PolicyHead`: `conv2p` emits `num_policy_outputs * policy_per_cell` channels; forward masks per cell and interleaves the action axis so the flat index is `cell*9 + number-1` | same | `policy_per_cell == 1` takes the original code path |
-| `katago/train/data_processing_pytorch.py` | `apply_symmetry_policy` takes `policy_per_cell`; callers pass it | a symmetry rotates cells, never the number axis | default 1 |
-| `katago/train/metrics_pytorch.py` | `policymask` repeats the per-cell mask `policy_per_cell` times before masking the flat action axis | otherwise all but the first action of each cell look illegal | `policy_per_cell > 1` only |
+| `modelconfigs.py` | added `get_policy_per_cell`, `get_policy_len`, `numerith_config`; registered `<kind>-9num` names in `config_of_name` | one cell holds 9 actions | defaults to 1 |
+| `model_pytorch.py` | `PolicyHead`: `conv2p` emits `num_policy_outputs * policy_per_cell` channels; forward masks per cell and interleaves the action axis so the flat index is `cell*9 + number-1` | same | `policy_per_cell == 1` takes the original path |
+| `data_processing_pytorch.py` | `apply_symmetry_policy` takes `policy_per_cell`; callers pass it | a symmetry rotates cells, never the number axis | default 1 |
+| `metrics_pytorch.py` | `policymask` repeats the per-cell mask before masking the flat action axis; `self.policy_len` from `get_policy_len`; imports `modelconfigs` | otherwise only the first action of each cell looks legal, and the policy-shape assert fails | `policy_per_cell > 1` only |
 
 `git diff` against upstream should show exactly these four files plus the new
-`numerith/` package and `NUMERITH.md`.
+`numerith/` package, `muon/` (a dependency of `train.py`), and this file.
 
 ## Our side (`numerith/`)
 
@@ -28,11 +28,51 @@ listed below, and they must keep the upstream (Go) behaviour bit-identical.
 | --- | --- |
 | `spec.py` | game shape and the `globalTargetsNC` channel indices the loss reads |
 | `features.py` | 22 bit planes + 19 globals, bit-packed exactly as the loader unpacks them |
-| `to_npz.py` | SYSELF4 shard → the six npz arrays the trainer consumes |
+| `to_npz.py` | SYSELF4 shard → the six npz arrays, plus the sidecar/manifest files `train.py` waits for |
+| `export_onnx.py` | checkpoint or fresh model → ONNX, with a PyTorch-vs-ONNX-Runtime parity check |
 
 Feature layout is documented in `features.py`; plane 0 must stay the all-ones
 on-board mask because `metrics_pytorch` derives its mask (and therefore the
 policy/value/ownership masking) from it.
+
+## Run it
+
+```bash
+# 1. shards -> npz.  train.py wants: <datadir>/train.json  +  <datadir>/train/*.npz  +  <datadir>/val/*.npz
+python -m numerith.to_npz --data runs/training/<run>/gen_000/<shard>.dat \
+    --out <datadir>/train/shard_00.npz --manifest <datadir>/train.json --a 0.5
+python -m numerith.to_npz --data <val shard>.dat --out <datadir>/val/shard_00.npz
+
+# 2. train (PYTHONPATH must expose the vendored package)
+PYTHONPATH=training/katago python training/katago/train.py \
+    -traindir <rundir> -datadir <datadir> -pos-len 9 -batch-size 256 \
+    -model-kind b6c96-9num -samples-per-epoch <N> -no-compile
+
+# 3. export
+PYTHONPATH=training/katago python -m numerith.export_onnx \
+    --checkpoint <rundir>/checkpoint.ckpt --out model.onnx --check
+```
+
+`-no-compile` is only needed on a GPU that Triton refuses (the laptop MX350 is
+compute 6.1); on a supported card leave it off.
+
+A verified smoke run on the development laptop (synthetic data, 64 train rows,
+1 epoch, CPU): `p0loss = 6.598` (≈ ln 730, i.e. a chance-level policy on a fresh
+model), `vloss = 1.20`, `sdregloss = 0.60`, `tdvloss* = oloss = sloss = 0` —
+the zero-weight targets really are zero. Checkpoint
+`policy_head.conv2p.weight` is `(54, 32, 1, 1)` = 6 policy outputs × 9 numbers.
+
+## ONNX contract
+
+| | |
+| --- | --- |
+| inputs | `binaryInputNCHW` float32 `[N,22,9,9]` (plane 0 = on-board mask), `globalInputNC` float32 `[N,19]` |
+| outputs | `policy` `[N,6,730]`, `value_winloss` `[N,3]`, `td_value_winloss` `[N,3,3]`, `td_score` `[N,3]`, `ownership` `[N,1,9,9]`, `scoring` `[N,1,9,9]`, `futurepos` `[N,2,9,9]`, `seki` `[N,4,9,9]`, `scoremean` `[N]`, `scorestdev` `[N]`, `lead` `[N]`, `variance_time` `[N]`, `shortterm_value_error` `[N]`, `shortterm_score_error` `[N]`, `scorebelief` `[N,282]` |
+| batch axis | dynamic (traced at 1, checked at 2) |
+| parity | PyTorch vs ONNX Runtime, all 15 heads, worst `\|Δ\| = 4.8e-06` on the smoke model |
+
+The policy axis is `cell*9 + number-1` followed by the pass slot; legal-move
+masking is the caller's job (the graph already pushes off-board cells to -5000).
 
 ## Targets: what is filled, what is deliberately zero
 
@@ -59,8 +99,8 @@ scale of `scoreDistrN` and `valueTargetsNCHW` in upstream's `trainingwrite.cpp`
 python training/tests/test_katago_port.py      # or: python -m pytest training/tests -q
 ```
 
-Seven checks: flat policy index convention, all 15 head shapes, per-cell mask
+Nine checks: flat policy index convention, all 15 head shapes, per-cell mask
 reaching all 9 actions, symmetry moving cells but not numbers, feature plane 0
-being the mask, shard → npz → **upstream loader** → model → masked cross entropy
-round-trip, and a regression guard that a Go-shaped b6c96 config (pos_len 19) is
-untouched.
+being the mask, shard → npz → **upstream loader** → model → masked cross entropy,
+the `to_npz` CLI writing shard + sidecar + manifest, ONNX export parity, and a
+regression guard that a Go-shaped b6c96 config (pos_len 19) is untouched.

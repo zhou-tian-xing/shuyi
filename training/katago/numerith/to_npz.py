@@ -16,6 +16,7 @@ What we *do* fill today is what SYSELF4 already carries: the final result, the
 final margin, the visit-count policy and the features.  The auxiliary horizons
 need per-ply MCTS values, which the C++ writer does not record yet.
 """
+import json
 import os
 
 import numpy as np
@@ -94,3 +95,68 @@ def write_npz(path, arrays):
     np.savez(tmp, **arrays)
     os.replace(tmp, path)
     return path
+
+
+def read_shard(path):
+    """Read a SYSELF4 shard with the one parser we already have.
+
+    Reusing train_resnet._read_shard instead of duplicating the format keeps the
+    old trainer working on the same data.
+    """
+    import sys
+    training_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if training_dir not in sys.path:
+        sys.path.insert(0, training_dir)
+    import train_resnet
+    data, version, ruleset = train_resnet._read_shard(path)
+    return data, version, ruleset
+
+
+RULESET_NAMES = {0: "classic", 1: "blocking", 2: "nopass"}
+
+
+def main(argv=None):
+    import argparse
+    import hashlib
+
+    parser = argparse.ArgumentParser(description="SYSELF4 shard -> KataGo npz")
+    parser.add_argument("--data", nargs="+", required=True, help="SYSELF4 shard(s)")
+    parser.add_argument("--out", required=True, help="output .npz")
+    parser.add_argument("--a", type=float, default=0.5,
+                        help="komi-like offset the shard was generated with")
+    parser.add_argument("--limit", type=int, default=0, help="keep only the first N rows")
+    parser.add_argument("--manifest", default="", help="write a train.json range for this many rows")
+    args = parser.parse_args(argv)
+
+    chunks = []
+    rulesets = set()
+    for path in args.data:
+        data, version, ruleset = read_shard(path)
+        rulesets.add(ruleset)
+        chunks.append(data)
+        print(f"{path}: {len(data)} rows, format v{version}, "
+              f"ruleset {RULESET_NAMES.get(ruleset, ruleset)}", flush=True)
+    if len(rulesets) != 1:
+        raise SystemExit(f"shards mix rule sets: {sorted(rulesets)}")
+    data = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    if args.limit:
+        data = data[:args.limit]
+
+    arrays = build_arrays(data, a=args.a)
+    path = write_npz(args.out, arrays)
+    # train.py needs the row count next to every shard (or a directory index.json)
+    sidecar = os.path.splitext(path)[0] + ".json"
+    with open(sidecar, "w", encoding="utf-8") as f:
+        json.dump({"num_rows": int(len(data))}, f)
+    if args.manifest:
+        # the window the trainer believes it has: {"range": [first_row, total_rows]}
+        with open(args.manifest, "w", encoding="utf-8") as f:
+            json.dump({"range": [0, int(len(data))]}, f)
+        print(f"wrote manifest {args.manifest} range=0..{len(data)}", flush=True)
+    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+    print(f"wrote {path}: {len(data)} rows, sha256 {digest}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

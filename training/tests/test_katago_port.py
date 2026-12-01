@@ -10,6 +10,7 @@ Run with `python training/tests/test_katago_port.py` or pytest.  The checks are:
    eight symmetries.
 4. Feature planes/globals: plane 0 is the all-ones mask the trainer needs.
 """
+import json
 import os
 import sys
 
@@ -208,18 +209,17 @@ def test_upstream_go_model_is_unchanged():
         assert torch.allclose(ours, upstream)
 
 
+def _train_resnet():
+    training_dir = os.path.dirname(HERE)
+    if training_dir not in sys.path:
+        sys.path.insert(0, training_dir)
+    import train_resnet
+    return train_resnet
+
+
 def _synthetic_shard(n=2):
     """A SYSELF4-shaped structured array, same dtype train_resnet reads."""
-    dtype = np.dtype([
-        ("side", "u1"),
-        ("board", "i1", (spec.NUM_CELLS,)),
-        ("hand", "u1", (18,)),
-        ("policy", "<f4", (spec.NUM_CELLS * spec.POLICY_PER_CELL,)),
-        ("value", "<f4"),
-        ("game", "<u4"),
-        ("ply", "u1"),
-        ("score", "i1"),
-    ])
+    dtype = _train_resnet().V4_DTYPE
     data = np.zeros(n, dtype=dtype)
     rng = np.random.default_rng(7)
     for i in range(n):
@@ -306,6 +306,68 @@ def test_shard_to_npz_and_loader_roundtrip():
     assert float(target[:, -1].abs().sum()) == 0.0
     uniform = -(target * torch.log_softmax(torch.zeros_like(logits), dim=1)).sum(dim=1).mean()
     assert abs(float(uniform) - float(np.log(spec.POLICY_LEN))) < 1e-4
+
+
+def _write_syself4(path, data, ruleset=2, version=4):
+    """Write the on-disk SYSELF4 layout that train_resnet._read_shard parses."""
+    import struct
+    with open(path, "wb") as f:
+        f.write(b"SYSELF4\x00")
+        f.write(struct.pack("<II", version, len(data)))
+        f.write(struct.pack("<B", ruleset))
+        f.write(b"\x00\x00\x00")
+        f.write(data.tobytes())
+
+
+def test_cli_converts_a_real_shard_to_npz():
+    """The CLI path: .dat on disk -> npz -> upstream loader -> model."""
+    import tempfile
+
+    from katago.train import data_processing_pytorch as dp
+    from numerith import to_npz
+
+    data = _synthetic_shard(4)
+    with tempfile.TemporaryDirectory() as tmp:
+        shard = os.path.join(tmp, "gen_000.dat")
+        _write_syself4(shard, data, ruleset=2)
+        out = os.path.join(tmp, "shard.npz")
+        manifest = os.path.join(tmp, "train.json")
+        assert to_npz.main(["--data", shard, "--out", out, "--a", "0.5",
+                            "--manifest", manifest]) == 0
+        assert os.path.exists(out)
+        # train.py reads the row count next to every shard and the window from train.json
+        with open(os.path.splitext(out)[0] + ".json", encoding="utf-8") as f:
+            assert json.load(f) == {"num_rows": 4}
+        with open(manifest, encoding="utf-8") as f:
+            assert json.load(f) == {"range": [0, 4]}
+
+        batches = list(dp.read_npz_training_data(
+            [out], batch_size=4, world_size=1, rank=0, pos_len=spec.POS_LEN,
+            device=torch.device("cpu"), randomize_symmetries=True, include_meta=False,
+            model_config=_config(), prefetch_depth=1,
+        ))
+        assert len(batches) == 1
+        batch = batches[0]
+        # symmetries are on here, so only invariants may be asserted
+        assert batch["policyTargetsNCMove"].shape == (4, 2, spec.POLICY_LEN)
+        row_sums = batch["policyTargetsNCMove"][:, 0, :].sum(dim=1)
+        assert float((row_sums - 1.0).abs().max()) < 1e-5
+
+
+def test_onnx_export_matches_pytorch():
+    """The inference contract: ONNX Runtime must reproduce all 15 heads."""
+    import tempfile
+
+    from numerith import export_onnx
+
+    model, _config = export_onnx.build_model("b4c32-9num")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "model.onnx")
+        export_onnx.export(model, path)
+        assert os.path.getsize(path) > 0
+        # batch 2 on a graph traced at batch 1: the batch axis must be dynamic
+        worst = export_onnx.check_parity(model, path, batch=2)
+    assert worst < 1e-4, worst
 
 
 def main():

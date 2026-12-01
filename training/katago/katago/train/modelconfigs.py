@@ -2166,3 +2166,10 @@ def numerith_config(base_name: str, pos_len: int = 9, **overrides) -> ModelConfi
     config["policy_per_cell"] = 9
     config.update(overrides)
     return config
+
+
+# Register shuyi variants under "<go-config-name>-9num" so upstream's
+# `train.py -model-kind b6c96-9num` resolves without touching its argument
+# parsing.  Same architecture as the Go config, one action per number.
+for _name, _base in list(base_config_of_name.items()):
+    config_of_name[_name + "-9num"] = {**_base, "policy_per_cell": 9}
