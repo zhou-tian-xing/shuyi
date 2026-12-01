@@ -115,18 +115,104 @@ def read_shard(path):
 RULESET_NAMES = {0: "classic", 1: "blocking", 2: "nopass"}
 
 
+def write_dir(out_dir, data, a=0.5, rows_per_file=16384):
+    """Convert a large shard into a directory of npz chunks, memory-bounded.
+
+    One npz per `rows_per_file` rows plus a directory `index.json`, which is the
+    layout train.py reads without needing a per-file json.  Returns the total row
+    count and the chunk names.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    files = []
+    total = len(data)
+    for start in range(0, total, rows_per_file):
+        stop = min(start + rows_per_file, total)
+        chunk = data[start:stop]
+        name = f"data_{start // rows_per_file:05d}.npz"
+        write_npz(os.path.join(out_dir, name), build_arrays(chunk, a=a))
+        files.append({"name": name, "num_rows": int(len(chunk))})
+        print(f"  {name}: rows {start}..{stop}", flush=True)
+    with open(os.path.join(out_dir, "index.json"), "w", encoding="utf-8") as f:
+        json.dump({"files": files}, f)
+    # the trainer's window: {"range": [first_row, total_rows]}
+    with open(os.path.join(out_dir, "train.json"), "w", encoding="utf-8") as f:
+        json.dump({"range": [0, int(total)]}, f)
+    return total, files
+
+
+def write_dataset(out_dir, data, a=0.5, rows_per_file=16384, val_fraction=0.0, seed=1):
+    """Write the exact directory layout `train.py -datadir` expects.
+
+        <out_dir>/train.json          {"range": [0, num_train_rows]}
+        <out_dir>/train/index.json    per-file row counts
+        <out_dir>/train/data_NNNNN.npz
+        <out_dir>/val/index.json
+        <out_dir>/val/data_NNNNN.npz
+
+    The validation split is by *game*, not by row: rows of one game are highly
+    correlated, so splitting rows would leak the same game into both sides and
+    report a validation loss that is really training loss.
+    """
+    train_rows = np.arange(len(data))
+    val_rows = np.zeros(0, dtype=np.int64)
+    if val_fraction > 0.0:
+        games = np.unique(data["game"])
+        rng = np.random.default_rng(seed)
+        shuffled = games.copy()
+        rng.shuffle(shuffled)
+        n_val = max(1, int(round(len(games) * val_fraction)))
+        val_games = np.sort(shuffled[:n_val])
+        is_val = np.isin(data["game"], val_games)
+        val_rows = np.flatnonzero(is_val)
+        train_rows = np.flatnonzero(~is_val)
+
+    os.makedirs(os.path.join(out_dir, "train"), exist_ok=True)
+    written = {}
+    for split, rows in (("train", train_rows), ("val", val_rows)):
+        if len(rows) == 0:
+            continue
+        written[split] = _write_chunks(os.path.join(out_dir, split), data[rows], a, rows_per_file)
+    if "train" not in written:
+        raise ValueError("the validation split took every row; lower --val-fraction")
+    with open(os.path.join(out_dir, "train.json"), "w", encoding="utf-8") as f:
+        json.dump({"range": [0, int(len(train_rows))]}, f)
+    return written
+
+
+def _write_chunks(out_dir, data, a, rows_per_file):
+    os.makedirs(out_dir, exist_ok=True)
+    files = []
+    for start in range(0, len(data), rows_per_file):
+        stop = min(start + rows_per_file, len(data))
+        name = f"data_{start // rows_per_file:05d}.npz"
+        write_npz(os.path.join(out_dir, name), build_arrays(data[start:stop], a=a))
+        files.append({"name": name, "num_rows": int(stop - start)})
+        print(f"  {os.path.basename(out_dir)}/{name}: rows {start}..{stop}", flush=True)
+    with open(os.path.join(out_dir, "index.json"), "w", encoding="utf-8") as f:
+        json.dump({"files": files}, f)
+    return files
+
+
 def main(argv=None):
     import argparse
-    import hashlib
 
     parser = argparse.ArgumentParser(description="SYSELF4 shard -> KataGo npz")
     parser.add_argument("--data", nargs="+", required=True, help="SYSELF4 shard(s)")
-    parser.add_argument("--out", required=True, help="output .npz")
+    parser.add_argument("--out", default="", help="output .npz (single file)")
+    parser.add_argument("--out-dir", default="", help="output directory of chunked .npz files")
+    parser.add_argument("--dataset-dir", default="",
+                        help="output a train.py dataset (train/ val/ + train.json)")
+    parser.add_argument("--rows-per-file", type=int, default=16384)
+    parser.add_argument("--val-fraction", type=float, default=0.05,
+                        help="fraction of *games* held out for validation")
     parser.add_argument("--a", type=float, default=0.5,
                         help="komi-like offset the shard was generated with")
     parser.add_argument("--limit", type=int, default=0, help="keep only the first N rows")
     parser.add_argument("--manifest", default="", help="write a train.json range for this many rows")
     args = parser.parse_args(argv)
+    modes = sum(bool(x) for x in (args.out, args.out_dir, args.dataset_dir))
+    if modes != 1:
+        raise SystemExit("give exactly one of --out, --out-dir, --dataset-dir")
 
     chunks = []
     rulesets = set()
@@ -142,6 +228,22 @@ def main(argv=None):
     if args.limit:
         data = data[:args.limit]
 
+    if args.dataset_dir:
+        written = write_dataset(args.dataset_dir, data, a=args.a,
+                                rows_per_file=args.rows_per_file,
+                                val_fraction=args.val_fraction)
+        for split, files in written.items():
+            print(f"{split}: {sum(f['num_rows'] for f in files)} rows in {len(files)} file(s)",
+                  flush=True)
+        print(f"wrote dataset {args.dataset_dir}", flush=True)
+        return 0
+
+    if args.out_dir:
+        total, files = write_dir(args.out_dir, data, a=args.a, rows_per_file=args.rows_per_file)
+        print(f"wrote {args.out_dir}: {total} rows in {len(files)} file(s), "
+              f"index.json + train.json", flush=True)
+        return 0
+
     arrays = build_arrays(data, a=args.a)
     path = write_npz(args.out, arrays)
     # train.py needs the row count next to every shard (or a directory index.json)
@@ -153,8 +255,7 @@ def main(argv=None):
         with open(args.manifest, "w", encoding="utf-8") as f:
             json.dump({"range": [0, int(len(data))]}, f)
         print(f"wrote manifest {args.manifest} range=0..{len(data)}", flush=True)
-    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
-    print(f"wrote {path}: {len(data)} rows, sha256 {digest}", flush=True)
+    print(f"wrote {path}: {len(data)} rows", flush=True)
     return 0
 
 

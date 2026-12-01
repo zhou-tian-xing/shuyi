@@ -370,6 +370,39 @@ def test_onnx_export_matches_pytorch():
     assert worst < 1e-4, worst
 
 
+def test_dataset_dir_layout_and_game_level_split():
+    """--dataset-dir must produce exactly what train.py -datadir expects."""
+    import tempfile
+
+    from katago.train import data_processing_pytorch as dp
+    from numerith import to_npz
+
+    # 40 rows, 40 games: one row per game, so a 25% split must move exactly 10 rows
+    data = _synthetic_shard(40)
+    with tempfile.TemporaryDirectory() as tmp:
+        shard = os.path.join(tmp, "gen.dat")
+        _write_syself4(shard, data)
+        dataset = os.path.join(tmp, "dataset")
+        assert to_npz.main(["--data", shard, "--dataset-dir", dataset,
+                            "--rows-per-file", "16", "--val-fraction", "0.25"]) == 0
+        with open(os.path.join(dataset, "train.json"), encoding="utf-8") as f:
+            assert json.load(f) == {"range": [0, 30]}
+        counts = {}
+        for split in ("train", "val"):
+            with open(os.path.join(dataset, split, "index.json"), encoding="utf-8") as f:
+                files = json.load(f)["files"]
+            counts[split] = sum(f["num_rows"] for f in files)
+        assert counts == {"train": 30, "val": 10}, counts
+
+        # the trainer's own loader must accept the val directory
+        batches = list(dp.read_npz_training_data(
+            [os.path.join(dataset, "val", "data_00000.npz")], batch_size=2, world_size=1, rank=0,
+            pos_len=spec.POS_LEN, device=torch.device("cpu"), randomize_symmetries=False,
+            include_meta=False, model_config=_config(), prefetch_depth=1,
+        ))
+        assert batches
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:

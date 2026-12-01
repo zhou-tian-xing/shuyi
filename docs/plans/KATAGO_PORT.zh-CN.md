@@ -206,3 +206,36 @@ checkpoint 里 `policy_head.conv2p.weight` 是 `(54, 32, 1, 1)` = 6 个 policy �
 2. 引擎摄取 ONNX：在 `numerith_onnx/` 加一个 `katago_numerith` 模型契约（22 平面 + 19 全局量进，
    15 个头出，policy 取前 729 维），搜索的 Q 从 `value_winloss` 与 `scoremean` 取（M3 的 C++ 半边）。
 3. 真数据上跑一代，与现役 b6c96 同池对战（M4）。
+
+## 10. 训练闭环已经能跑（2026-12-01 深夜）
+
+实测链路（本机 MX350，`b6c96-9num`，batch 256）：
+
+| 阶段 | 命令 | 实测 |
+| --- | --- | --- |
+| 数据转换 | `python -m numerith.to_npz --data <shard> --dataset-dir <D>` | **17,213 行/秒**（20 万行 11.6 秒；分块 16384 行/文件，内存有界） |
+| 训练 1 遍 | `train.py -datadir <D> -pos-len 9 -batch-size 256 -model-kind b6c96-9num` | 19 万行 **约 7.5 分钟**（≈440 样本/秒，MX350，`-no-compile`） |
+| 导出 | `python -m numerith.export_onnx --checkpoint <R>/checkpoint.ckpt --out model.onnx --check` | 4.10 MB，15 个头与 PyTorch 最大差 **1.5e-05** |
+| 一键 | `python -m numerith.run_loop --shards ... --workdir ...` | 三段串联并打印各自耗时 |
+
+验证集是**按对局分**的（`--val-fraction`），不是按行分——否则同一局的相邻局面会同时出现在
+两边，验证损失读出来就是训练损失。
+
+按这个比率推算：一台 3080 大约是 MX350 的 10–15 倍，19 万行一遍 ≈ **30–45 秒**。也就是说
+**训练不再是瓶颈**：一代 3,774 局自对弈（约 19.6 万局面）在 3080 上要 77 分钟，训练 4 遍才
+3 分钟。窗口预算应该继续往"多产数据"倾斜。
+
+**当前阻塞**：租的服务器已经回收（`SHUYI_HOST` 连接失败：`Unable to connect to port 10912
+on 223.109.239.36`）。本机只有 MX350（2 GB，compute 6.1，Triton 拒绝编译），跑不出"高性能"。
+需要一台新机器；准备好之后：
+
+```bash
+# 1. 把仓库放到服务器上（training/ssh.py put 或 git clone）
+# 2. 装依赖并自检（会顺带导出一个模型做 PyTorch/ONNX 一致性检查）
+bash training/katago/bootstrap_server.sh
+# 3. 自对弈产数据（沿用现有 selfplay），再把 shard 转成数据集并训练
+PYTHONPATH=training/katago python -m numerith.run_loop     --shards runs/training/<run>/gen_00N/<shard>.dat     --workdir runs/training/<run>/katago     --batch-size 256 --samples-per-epoch <train_rows> --epochs 4
+```
+
+仍未做：三个辅助价值档位与 ownership 目标（需要 selfplay 记录每手 MCTS 根值/分差，数据格式
+v5），以及引擎侧摄入 KataGo 契约的 ONNX（M3 的 C++ 半边）。
