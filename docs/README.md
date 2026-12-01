@@ -35,6 +35,7 @@
 |---|---|
 | [plans/SERVER_PLAN.zh-CN.md](plans/SERVER_PLAN.zh-CN.md) | 服务器预案：预算模型、visits 取值、质量闸门 |
 | [plans/NEXT_STEPS.zh-CN.md](plans/NEXT_STEPS.zh-CN.md) | 当前棋力提升计划、固定参照、停滞诊断 |
+| [plans/KATAGO_PORT.zh-CN.md](plans/KATAGO_PORT.zh-CN.md) | 完全仿照 KataGo 的移植计划：vendor 清单、数据格式、头与损失、里程碑 |
 | [reports/NUMERITH_ONNX_MODEL.zh-CN.md](reports/NUMERITH_ONNX_MODEL.zh-CN.md) | 外部 ONNX 模型（tf3-b7c192nbt，18.6M）解构、6–0 对局记录、该抄什么 |
 | [reports/KATAGO_TRAINING_GAP.zh-CN.md](reports/KATAGO_TRAINING_GAP.zh-CN.md) | 训练方法 vs KataGo：八处缺失、我们自己的实测、待办清单 |
 | [reports/NETWORK_ARCH_GAP.zh-CN.md](reports/NETWORK_ARCH_GAP.zh-CN.md) | 网络架构 vs KataGo：逐层对照、五处缺陷、transformer/bottleneck 分阶段方案 |

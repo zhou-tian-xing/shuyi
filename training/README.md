@@ -860,8 +860,13 @@ CPU MCTS-NN ~100 s/局。所以 512 的表能完整跑前三种，CPU MCTS-NN �
 在每步慢 10.6 倍的条件下，同为 64 visits 与同为 1000 ms/步各 6–0，打穿我们的榜首
 `b10c128-s403675`。所以"容量不是瓶颈"这句话作废，真因是**架构形状 + 目标形式 + 搜索形式**。
 解构与对局记录见
-[../docs/reports/NUMERITH_ONNX_MODEL.zh-CN.md](../docs/reports/NUMERITH_ONNX_MODEL.zh-CN.md)，
-架构方案已按它改写（分差目标 → 宽价值头 → nbt → 注意力）。
+[../docs/reports/NUMERITH_ONNX_MODEL.zh-CN.md](../docs/reports/NUMERITH_ONNX_MODEL.zh-CN.md)。
+
+**方向已定（2026-12-01）**：不模仿那个外部模型，而是**完全仿照 KataGo 的训练流程和网络
+架构**（胜率仍是主价值头，KataGo 本来就是 3 类 win/loss/noresult；分差是辅助头）。
+具体做法是 vendor 它的 `model_pytorch.py` / `train.py` / `metrics_pytorch.py` /
+`shuffle.py`，我们只负责"自对弈写 KataGo 格式的目标"和"ONNX 推理"，不再自己维护网络代码。
+移植计划与里程碑见 [../docs/plans/KATAGO_PORT.zh-CN.md](../docs/plans/KATAGO_PORT.zh-CN.md)。
 
 ---
 

@@ -1,0 +1,169 @@
+# 完全仿照 KataGo：移植计划
+
+2026-12-01。用户定的方向：**不要模仿那个外部 ONNX 模型**（它只是存在性证据），
+**胜率仍然是重要的一环**，做法是**完全照抄 KataGo 的训练流程和网络架构**。当初这个项目
+本来应该直接改 KataGo 的代码，因为嫌复杂才自己实现——上面几份差距清单就是那次"自己实现"
+的账单。
+
+这份文件是移植计划：什么直接 vendor、什么必须自己写、按什么顺序验收。
+
+---
+
+## 0. 三个决定
+
+1. **胜率不丢。** KataGo 的主价值头本来就是胜率——3 类 `{win, loss, noresult}` 交叉熵。
+   分差（score mean / stdev / 分布）、lead、ownership 全是**辅助头**，不是替代。所以"完全
+   照抄 KataGo"和"胜率重要"不冲突。
+2. **A（komi）按 KataGo 的方式进网络**：作为全局输入特征（KataGo 的 komi 就是这么喂的）。
+   我上一轮提的"用分数分布解析算 A"作废——那不是 KataGo 的做法。
+3. **网络代码不再由我们维护。** 网络照 KataGo 的 `model_pytorch.py` 定义（vendored），
+   推理走 ONNX Runtime（KataGo 自带 `dumponnx`，且 `numerith_onnx/` 已经证明 ORT 路线在
+   本仓库能跑）。手写的 `nn.cpp` / `nn_cuda.cu` 停在这一代，不再跟着架构改——否则"嫌复杂
+   所以自己实现"这件事会再发生一次。
+
+## 1. 边界：vendor 什么，自己写什么
+
+| 层 | 来源 | 说明 |
+| --- | --- | --- |
+| 网络定义 | **vendor** `python/katago/train/model_pytorch.py` + `modelconfigs.py` | 只改常量：棋盘 9×9、policy 每个格子 9 个数字 |
+| 训练循环 | **vendor** `python/train.py` + `trainloop_helpers.py` | 不改逻辑；用 `-max-epochs-this-instance` / 单卡跑 |
+| 损失 | **vendor** `metrics_pytorch.py` | 全部头、全部系数原样 |
+| 数据管线 | **vendor** `python/shuffle.py` + `data_processing_pytorch.py` | 吃 KataGo 的二进制自对弈数据 → npz |
+| 自对弈 | **自己写**（我们已有） | 但输出必须是 KataGo 的二进制训练数据格式 |
+| 训练目标生成 | **移植** `cpp/dataio/trainingwrite.cpp` 的写入半边 | value 5 档、score 分布、ownership、Q、policy 权重 |
+| 特征编码 | **自己写**（22 平面 + 19 全局，宽度照 KataGo） | 语义用数弈的，模型不在乎语义 |
+| 推理 | **自己写**（ONNX Runtime + 现有引擎外壳） | 复用 `numerith_onnx/src/` 的 batched backend |
+
+关键认识：**模型只认张量形状，不认语义。** 只要我们的 22 张平面 / 19 个全局量 / 729 维
+policy / 各头的目标在"自对弈写盘"和"引擎推理"两边一致，KataGo 的 Python 一行都不用改。
+
+## 2. 数据格式（直接采用 KataGo 的 npz）
+
+`shuffle.py` 会校验 8 个键：
+
+```
+binaryInputNCHWPacked   uint8   位打包的 22 平面
+globalInputNC           float16/32  [N, 19]
+policyTargetsNCMove     int16    [N, C, 729]      C = 1 或 2（乐观 policy）
+globalTargetsNC         float32  [N, 80]
+scoreDistrN             float16/32 [N, 841]    分数分布，覆盖 ±(面积+60)；19×19 是 841，9×9 我们取 281（±141）或 163（±81）
+valueTargetsNCHW        int8     [N, 4, 9, 9]     所有权/终局区域等 4 通道（19×19 时是 [N,4,19,19]）
+metadataInputNC         (可选)   [N, ...]
+qValueTargetsNCMove     (可选)   int16 [N, 3, 729]
+```
+
+`globalTargetsNC` 的 80 个通道里，我们要填的（与 `trainingwrite.cpp` / `metrics_pytorch.py`
+对齐）：
+
+| 通道 | 含义 | 我们的来源 |
+| --- | --- | --- |
+| 0–3 | value 档 0（λ=0，即时 MCTS 价值）win/loss/noresult/权重 | 该手搜索根值 |
+| 4–15 | 另 3 档 λ（1/(1+0.176·81)、1/(1+0.056·81)、1/(1+0.016·81)） | 后续手根值的指数加权 |
+| 16–19 | 主价值档（λ=1，**最终胜负**） | 终局结果 |
+| 20 | ownership 权重 | 有终局棋盘就有 |
+| 21 / 29 | score mean 目标 / 权重 | 终局分差 |
+| 22 | variance time | 后续胜负方差的到达时间 |
+| 27–28 | 第二套 policy 的权重 | 默认 |
+| 30–32 | policy surprise / 熵（统计用） | 搜索先验与目标算 KL |
+| 35 | value 权重（soft resignation 降权） | 见 §4 |
+| 36–40 | 历史包含标记 | 由训练器随机掉历史 |
+| 47 | komi（= 我们的 A） | 配置 |
+
+`valueTargetsNCHW` 的 4 个通道：ownership（每格归谁）、最终区域、scoring、以及"是否启用"
+—— 对应 KataGo 的 ownership / final area 目标。
+
+## 3. 网络：先 b6c96，再 nbt，再 transformer
+
+完全按 `modelconfigs.py` 取，**不改结构**，只改常量：
+
+| 参数 | KataGo | 我们 |
+| --- | --- | --- |
+| 棋盘 | `pos_len = 19` | **9** |
+| policy 每格输出 | 1（一个落点一个 logit） | **9**（一个数字一个 logit），摊平成 729 |
+| pass | 有 | nopass 不用；保留一个 pass logit 给经典规则 |
+| 输入平面 | 22 | 22（语义自定义） |
+| 全局特征 | 19 | 19（把 A 放进来） |
+| 头 | policy(+optimistic) / value 3 类 / score mean+stdev / lead / vartime / ownership / score belief / Q 值 | **全保留**，只改尺寸 |
+
+阶段：`b6c96`（1.03M，和现役同参数量，先证明管线通）→ `b10c128` → `b10c256nbt` →
+`b10c384nbt`（KataGo 标"该成本下的推荐配置"）→ transformer 版本。
+
+**唯一必须动的地方是 policy 头**：`conv2p` 从 `1×1 p1→num_policy_outputs` 改成
+`1×1 p1→9·num_policy_outputs` 再 reshape，并把对称性变换、`fillPolicyTarget`、
+合法着法 mask 的对齐方式改成"(格子, 数字)"两维。这是整个移植里最容易出错的地方，
+要有断言：policy 张量在 8 种旋转下与目标同步。
+
+## 4. 训练：系数原样照抄
+
+`metrics_pytorch.py` 里的乘数就是规格（不要调，除非有对照）：
+
+| 损失 | 系数 |
+| --- | ---: |
+| policy（本人） | 1.0 |
+| policy（对手/辅助） | 0.15 |
+| value（3 类 CE） | 1.20 |
+| TD value（KL，3 档） | 1.20 × `td_value_loss_scales` |
+| ownership | 1.5 |
+| scoring | 4.0 × `(sqrt(loss/2+1)−1)` |
+| score mean | 0.0015（Huber δ=12） |
+| score belief（cdf / pdf） | 0.020 / 0.020 |
+| score stdev | 0.001 |
+| lead | 0.0060 |
+| variance time | 0.0003 |
+| 短线价值/分数误差 | 2.0 / 0.00002 |
+| Q 值（winloss / score） | 1.5 / 0.0008 |
+
+数据侧（这些是"训练方法"的一半，必须一起搬）：
+
+- `-max-train-bucket-per-new-data 4`、`-max-train-bucket-size 5000000`、`-no-repeat-files`。
+- **policy surprise 加权**（`playSettings.policySurpriseDataWeight = 0.5`、
+  `valueSurpriseDataWeight = 0.1`）：把每手的写入次数按 KL(目标‖先验) 重分配。
+- **soft resignation**：胜负已定后降 `targetWeight` 到 0.1。
+- **playout cap randomization**：25% 全搜索、75% 廉价搜索，廉价那批 policy 权重 0.15。
+  （注意：我们实测 512→1024 visits 只慢 1.6%，这条搬过来要重新标定比例，见 §7 风险。）
+
+## 5. 搜索：产数据质量的另一半
+
+KataGo 的训练数据质量一半来自搜索，这几条要一起搬（否则数据分布和它的训练方法对不上）：
+
+1. **forced playouts + policy target pruning**（论文 §3.2）：被强制探索出来的访问不计入目标。
+2. **根节点 policy softmax 温度**（1.25 早盘 → 1.1，半衰期按棋盘面积）。
+3. **shaped Dirichlet noise**（总 alpha = 10.83 × 面积比，一半均匀一半按 logit 集中）。
+4. **subtree value bias correction**（λ=0.35、α=0.8，桶 = 上一手/上两手 + 5x5 局部模式）：
+   官称 30–60 Elo。
+5. **dynamic variance-scaled cPUCT + uncertainty-weighted playouts**：官称 +75 Elo。
+6. **score/ownership 在搜索里的使用**：终局精确解 + 每格所有权。
+
+## 6. 里程碑
+
+| # | 内容 | 验收 |
+| --- | --- | --- |
+| **M1** | 自对弈输出 KataGo 二进制训练数据；`shuffle.py` → npz；`train.py` 能读 | 跑通 `train.py` 1 个 epoch 不报错，且 loss 数量级合理 |
+| **M2** | policy 头 9-per-cell 改造 + 全部头打通（含 ownership / score belief / Q） | `python/test.py` 通过；导出 ONNX 与 PyTorch 数值一致 |
+| **M3** | 引擎改走 ONNX Runtime（复用 `numerith_onnx/` 外壳，CUDA EP） | 同一局面 CPU / ORT-CUDA / PyTorch 三方逐头数值一致 |
+| **M4** | 训练闭环跑一代（b6c96），与现役 b6c96 同池对战 | Elo 不输现役（管线正确性），再看涨 |
+| **M5** | 搜索侧 6 条搬完 + 数据加权打开 | 同数据量下 Elo 提升可测 |
+
+## 7. 风险与代价（要提前认）
+
+1. **这是把项目从"自研引擎"改成"KataGo 训练栈 + ONNX 推理"**，改的是主干，不是补丁。
+   UI 的模型发现、`.bin` 格式、`nn.cpp`/`nn_cuda.cu` 都要让位或并行保留一段时间。
+2. **ORT 的推理速度**要重新量：`numerith_onnx` 实测 18.6M 模型 CPU 单次前向 20–30 ms。
+   GPU 上要用 CUDA Execution Provider，并测 batch 吞吐；如果比手写 CUDA 慢很多，
+   self-play 吞吐会掉，窗口预算要重算。
+3. **playout cap randomization 的收益在我们这儿可能不成立**（visits 不贵）。这条要单独
+   对照，不能因为"KataGo 有"就默认搬。
+4. **KataGo 的训练配置是按 19×19 围棋调的**（bucket 4、窗口 5M、batch 256、lr 曲线）。
+   我们 9×9、每局 54 手、729 个着法，这些常数要重新标定，但**不要和结构一起改**。
+5. **对照仍然是唯一标准**：M4/M5 都要在同一份冻结语料、同一 visits、同池对局上比，
+   否则又会变成"感觉更强了"。
+
+## 8. 参考
+
+- 论文：[Accelerating Self-Play Learning in Go](https://arxiv.org/abs/1902.10565)
+- 方法汇总：[docs/KataGoMethods.md](https://github.com/lightvector/KataGo/blob/master/docs/KataGoMethods.md)
+- 架构说明：[docs/NetworkArchitectures.md](https://github.com/lightvector/KataGo/blob/master/docs/NetworkArchitectures.md)
+- ONNX：`docs/ONNX_Model_Files.md`（v1.18+ 的 `dumponnx` 与 `.onnx` 直接加载）
+- 我们的差距清单：[KATAGO_TRAINING_GAP.zh-CN.md](../reports/KATAGO_TRAINING_GAP.zh-CN.md)、
+  [NETWORK_ARCH_GAP.zh-CN.md](../reports/NETWORK_ARCH_GAP.zh-CN.md)
+- 外部模型只作参考解构，**不作模板**：[NUMERITH_ONNX_MODEL.zh-CN.md](../reports/NUMERITH_ONNX_MODEL.zh-CN.md)
