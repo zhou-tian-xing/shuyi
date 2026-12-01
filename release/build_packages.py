@@ -59,7 +59,8 @@ COMMON_TAIL = """
 一分钟上手
 ----------
 1. 解压到任意目录。
-2. 把引擎包也解压到这个目录（见下「引擎」），`shuyi_engine.exe` 要和 shuyi.exe 并排。
+2. 把引擎包也解压到这个目录（见下「引擎」），`shuyi_engine.exe` 要和 shuyi.exe 并排；
+   解压工具要是先替你建了个同名子目录，把里面的文件挪出来。
 3. 双击 shuyi.exe。左侧「AI评估」那一行显示这次搜索的量与速度，下面一行是状态；
    没有权重时它会写「没有模型：把 .bin 放进 models/」。
 4. 点棋盘落子；空格开始 / 暂停分析。开着分析时，落子或翻棋谱都会在新局面接着算；
@@ -75,7 +76,7 @@ COMMON_TAIL = """
 引擎
 ----
 界面不含搜索代码：搜索在引擎里，两个程序只通过文本协议通信。发布页上和界面包并排有两个
-引擎包，解压到本目录即可：
+引擎包，里面的 `shuyi_engine.exe` 要和 shuyi.exe 并排：
 
     shuyi-{version}-engine-cpu.zip    CPU 引擎，任何 x64 Windows 都能跑，无需额外组件
     shuyi-{version}-engine-cuda.zip   CUDA 引擎，需要 NVIDIA 驱动和 CUDA 12 运行时
@@ -467,6 +468,13 @@ def main() -> int:
                 raise SystemExit(f"{name}: missing {spec[key]}")
 
     out = (args.out or (REPO / "dist" / version)).resolve()
+    # Staging clears its directory before copying; a source binary kept inside the
+    # output tree would be deleted on the way past it.
+    for name, spec in specs.items():
+        for key in ("ui", "engine"):
+            source = spec[key]
+            if source is not None and out in source.resolve().parents:
+                raise SystemExit(f"{name}: {source} lives inside {out}; move it out first")
     out.mkdir(parents=True, exist_ok=True)
     if git("status", "--porcelain"):
         print("note: the tree has uncommitted changes; the packages record the tag, not the files")
