@@ -26,7 +26,11 @@ BLOCKS="${BLOCKS:-6}"
 CHANNELS="${CHANNELS:-96}"
 RULESET="${RULESET:-nopass}"
 KOMI="${KOMI:-0.5}"
-LR="${LR:-2e-4}"
+# 2e-5 for a warm start.  Measured on the 3080: from the same parent, on the same
+# 79k-position shard, for the same 8 epochs, lr 2e-4 came back 53 Elo *below* the
+# parent and lr 2e-5 came back 17 Elo above it.  A fresh chain from random weights
+# needs the old 2e-4 and is not what this script does (it requires MODEL).
+LR="${LR:-2e-5}"
 REPLAY_GENS="${REPLAY_GENS:-2}"
 SCORE_WEIGHT="${SCORE_WEIGHT:-0.5}"
 # A only changes the value target between two integers, so a continuous draw over
@@ -116,10 +120,12 @@ else
     echo "fastest: $RATE games/s with $PLAY_GROUPS group(s)"
 fi
 
-# The floor is ~200k positions per generation (3,900 games), the volume the only
-# run that gained strength on this shape used; the 2026-12-01 3080 trial ran
-# 3 x 1,520 games x 8 passes and gained nothing (see training/README.md §6).
-SIZING="--min-games ${MIN_GAMES:-3900} --max-games ${MAX_GAMES:-6000} --max-gens ${MAX_GENS:-16} --min-gens ${MIN_GENS:-1}"
+# The games floor stays at 2,000: the 2026-12-01 trial's 53 Elo loss turned out
+# to be the learning rate, not the data volume (see training/README.md §6), so
+# the 3,900-game floor that was briefly set here had no evidence behind it.
+# `min_gens=1` stays: a window that cannot hold four honest generations should
+# run one big one instead of four starved ones.
+SIZING="--min-games ${MIN_GAMES:-2000} --max-games ${MAX_GAMES:-4000} --max-gens ${MAX_GENS:-16} --min-gens ${MIN_GENS:-1}"
 "$PYTHON" "$REPO/training/budget.py" --rate "$RATE" --hours "$HOURS" --params "$PARAMS" \
     --visits "$VISITS" --arena-games "$ARENA_GAMES" --train-rate "$TRAIN_RATE" \
     --replay-gens "$REPLAY_GENS" $SIZING \

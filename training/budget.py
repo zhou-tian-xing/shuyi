@@ -59,7 +59,7 @@ def deadline_exceeded(remaining_seconds, gen_seconds, slack=1.15):
 
 def plan(rate_games_per_s, hours, params_millions=1.03, visits=1024,
          arena_games=100, setup_minutes=15, tail_minutes=12,
-         min_gens=1, max_gens=16, min_games=3900, max_games=6000,
+         min_gens=1, max_gens=16, min_games=2000, max_games=4000,
          train_rate=20000.0, batch=512, replay_gens=2):
     """Return a plan dict; raises ValueError when the window fits nothing."""
     if rate_games_per_s <= 0:
@@ -256,10 +256,9 @@ def main(argv=None):
                              "constraint, and a short window should run one big generation "
                              "instead of several starved ones")
     parser.add_argument("--max-gens", type=int, default=16)
-    parser.add_argument("--min-games", type=int, default=3900,
-                        help="floor on games per generation (3,900 = 203k positions, "
-                             "the volume the strength-gaining 2026-11-29 run used)")
-    parser.add_argument("--max-games", type=int, default=6000,
+    parser.add_argument("--min-games", type=int, default=2000,
+                        help="floor on games per generation; a few hundred teach nothing")
+    parser.add_argument("--max-games", type=int, default=4000,
                         help="ceiling on games per generation; above it, add a generation")
     parser.add_argument("--train-rate", type=float, default=20000.0)
     parser.add_argument("--replay-gens", type=int, default=2)

@@ -928,6 +928,13 @@ def main(argv=None):
             "cumulative_steps": cumulative_steps,
             "cumulative_data": cumulative_data,
             "train_summary": summary.get("last", {}),
+            # The trainer measures the warm start on this generation's held-out
+            # positions before it trains.  If the candidate cannot beat that, the
+            # generation is a regression in the only number the trainer can see --
+            # say it here, because the arena only reports the score and a 60-game
+            # score cannot distinguish -53 Elo from noise.
+            "train_baseline": summary.get("baseline_val_loss"),
+            "val_improved": summary.get("val_improved"),
             "candidate": str(candidate),
             "finished": now(),
         }
@@ -957,6 +964,11 @@ def main(argv=None):
             record["arena"] = {"note": "bootstrap generation; nothing to compare against"}
         else:
             record["arena"] = arena(args, gen_dir, gen, candidate, previous_model)
+        if record.get("val_improved") is False:
+            log(f"generation {gen}: WARNING val did not beat the warm start "
+                f"({record.get('train_baseline')} -> {summary.get('best_val_loss')}); "
+                f"the chain advances anyway (sequential training), but this generation "
+                f"is a regression on its own data")
         record["continues_training_chain"] = True
         model_name = args.name_template.format(
             blocks=args.blocks, channels=args.channels,
