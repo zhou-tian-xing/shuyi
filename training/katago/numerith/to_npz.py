@@ -65,16 +65,28 @@ def fill_horizon_targets(gt, data):
         rows = rows[np.argsort(ply[rows], kind="stable")]
         if len(rows) == 0:
             continue
+        # Policy surprise weighting writes some positions more than once.  The
+        # horizon target belongs to the *position*, not the row, so fold each ply
+        # once and copy the result to that ply's duplicates.
+        unique_plies = []
+        for row in rows:
+            if not unique_plies or int(ply[row]) != unique_plies[-1]:
+                unique_plies.append(int(ply[row]))
+        first_row = {}
+        for row in rows:
+            first_row.setdefault(int(ply[row]), row)
         for slot, lam in enumerate(HORIZON_LAMBDAS):
             acc = float(outcome[rows[-1]])
-            for row in rows[::-1]:
+            base = spec.GT_TD_START + 4 * slot
+            for turn in reversed(unique_plies):
+                row = first_row[turn]
                 acc = lam * float(root[row]) + (1.0 - lam) * acc
                 acc = min(1.0, max(0.0, acc))
-                base = spec.GT_TD_START + 4 * slot
-                gt[row, base + 0] = acc
-                gt[row, base + 1] = 1.0 - acc
-                gt[row, base + 2] = 0.0
-                gt[row, base + 3] = score[row]
+                for duplicate in rows[ply[rows] == turn]:
+                    gt[duplicate, base + 0] = acc
+                    gt[duplicate, base + 1] = 1.0 - acc
+                    gt[duplicate, base + 2] = 0.0
+                    gt[duplicate, base + 3] = score[duplicate]
     return gt
 
 

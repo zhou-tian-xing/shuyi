@@ -455,6 +455,28 @@ def test_v4_shard_keeps_horizon_heads_off():
     assert np.allclose(gt[:, spec.GT_TD_START:spec.GT_TD_START + 12], 0.0)
 
 
+
+def test_duplicate_rows_share_one_horizon_target():
+    """Surprise weighting can write a position twice; the horizon target belongs
+    to the position, so both copies must come out identical and must not fold the
+    same value into the recursion twice."""
+    from numerith import spec, to_npz
+
+    root = [0.8, 0.65, 0.3]
+    data = _synthetic_shard_v5(root, outcome=1.0, score=7)
+    single = to_npz.build_arrays(data, a=0.5)["globalTargetsNC"]
+
+    # duplicate the middle position, as the surprise pass would
+    dup = np.concatenate([data[:2], data[1:2], data[2:]])
+    doubled = to_npz.build_arrays(dup, a=0.5)["globalTargetsNC"]
+
+    span = slice(spec.GT_TD_START, spec.GT_TD_START + 12)
+    assert np.allclose(doubled[0, span], single[0, span])      # first turn
+    assert np.allclose(doubled[1, span], single[1, span])      # the duplicate
+    assert np.allclose(doubled[2, span], single[1, span])      # its twin
+    assert np.allclose(doubled[3, span], single[2, span])      # last turn
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:

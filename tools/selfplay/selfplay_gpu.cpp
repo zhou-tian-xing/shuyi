@@ -154,6 +154,12 @@ struct Options {
     double dirichlet = 0.3;
     double cpuct = 1.5;
     double komi = 1.0;
+    // KataGo's policy surprise weighting: half of the per-game write budget is
+    // spread uniformly, the other half proportionally to how much the search
+    // disagreed with the root prior.  A game keeps its total row count; only the
+    // distribution of those rows across positions changes.
+    double surpriseWeight = 0.5;
+    double surpriseCap = 6.0;  // no single position may become this many rows
     std::uint64_t seed = 20261122;
     std::string model;
     std::string modelB;
@@ -185,6 +191,8 @@ void usage() {
         << "  --temp T / --temp-moves N   self-play temperature schedule\n"
         << "  --noise W / --dirichlet A   Dirichlet root noise\n"
         << "  --cpuct C            PUCT constant\n"
+        << "  --surprise-weight W  share of the write budget spread by policy surprise\n"
+        << "                       (0 = one row per position, 0.5 = KataGo default)\n"
         << "  --oneply-temp T      softmax temperature for oneply targets\n"
         << "  --chunk N            positions per CUDA call inside one batch\n"
         << "  --groups N           concurrent game groups (default 1); each group runs\n"
@@ -257,6 +265,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.oneplyTempScale = std::stod(next("--oneply-temp-scale"));
         } else if (arg == "--noise") {
             o.noise = std::stod(next("--noise"));
+        } else if (arg == "--surprise-weight") {
+            o.surpriseWeight = std::stod(next("--surprise-weight"));
         } else if (arg == "--dirichlet") {
             o.dirichlet = std::stod(next("--dirichlet"));
         } else if (arg == "--cpuct") {
@@ -540,6 +550,9 @@ struct Sample {
     // The search's root value at this position, from the mover's perspective.
     // v5 only: v4 shards simply have no such field.
     float rootValue = 0.5f;
+    // KL(target || root prior) at this position.  Used to decide how many times
+    // the row is written, never what it says.
+    float surprise = 0.0f;
 };
 
 std::int8_t clampScoreByte(int score) {
@@ -961,6 +974,16 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         const double rootValue = valueSum / total;
         out.rootValue = static_cast<float>(
             rootValue < 0.0 ? 0.0 : (rootValue > 1.0 ? 1.0 : rootValue));
+        // KL(target || prior) over the root's expanded moves.  The prior already
+        // carries the Dirichlet noise, which is the quantity KataGo weights by.
+        double surprise = 0.0;
+        for (int e = begin; e < end; ++e) {
+            const double target = tree.edges[e].visits / total;
+            if (target <= 0.0) continue;
+            const double prior = tree.edges[e].prior > 1e-9 ? tree.edges[e].prior : 1e-9;
+            surprise += target * static_cast<double>(std::log(target / prior));
+        }
+        out.surprise = static_cast<float>(surprise < 0.0 ? 0.0 : surprise);
         g.samples.push_back(out);
     }
 
@@ -1156,12 +1179,34 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
         } else {
             ++out.draws;
         }
-        for (Sample& sample : games[static_cast<std::size_t>(g)].samples) {
+        auto& gameSamples = games[static_cast<std::size_t>(g)].samples;
+        for (Sample& sample : gameSamples) {
             sample.value = static_cast<float>(sample.side == 0 ? red : 1.0 - red);
             sample.game = static_cast<std::uint32_t>(start + g);
             const int rawScore = static_cast<int>(final.raw);
             sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
-            out.samples.push_back(sample);
+        }
+        // Redistribute this game's write budget: (1-w) uniform, w by surprise.  The
+        // weights sum to the number of positions, so the shard keeps its size, and
+        // the fractional part is resolved by one coin flip (KataGo does the same).
+        const double n = static_cast<double>(gameSamples.size());
+        double surpriseSum = 0.0;
+        for (const Sample& sample : gameSamples) surpriseSum += sample.surprise;
+        std::mt19937_64 rng(o.seed + 104729ULL * static_cast<std::uint64_t>(start + g));
+        for (const Sample& sample : gameSamples) {
+            double weight = 1.0;
+            if (o.surpriseWeight > 0.0 && surpriseSum > 1e-9 && n > 0.0) {
+                const double share = sample.surprise / surpriseSum;
+                weight = (1.0 - o.surpriseWeight) + o.surpriseWeight * share * n;
+            }
+            if (weight > o.surpriseCap) weight = o.surpriseCap;
+            const int whole = static_cast<int>(weight);
+            for (int copy = 0; copy < whole; ++copy) out.samples.push_back(sample);
+            const double remainder = weight - static_cast<double>(whole);
+            if (remainder > 0.0 &&
+                std::uniform_real_distribution<double>(0.0, 1.0)(rng) < remainder) {
+                out.samples.push_back(sample);
+            }
         }
     }
     return out;
