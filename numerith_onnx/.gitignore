@@ -1,0 +1,6 @@
+# The model and the runtime DLL are data/binaries, not source.  This route is
+# experimental and is deliberately not part of the repository's git story yet.
+/model/
+/runtime/*.dll
+/runtime/*.lib
+/build/

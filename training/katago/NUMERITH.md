@@ -74,6 +74,17 @@ the zero-weight targets really are zero. Checkpoint
 The policy axis is `cell*9 + number-1` followed by the pass slot; legal-move
 masking is the caller's job (the graph already pushes off-board cells to -5000).
 
+The C++ engine consumes this contract directly: `numerith_onnx` detects it by the
+input names (`binaryInputNCHW`/`globalInputNC`), reads `policy` (channel 0, first
+729 entries), `scoremean` and `value_winloss`, and treats `scoremean/10` as the
+search's score unit while applying A itself.  `set_a` reaches the network because
+the encoder writes A into global 0 and the session is rebuilt on `set_a`;
+`capabilities` reports `a_input=1` for these models.
+
+Parity measured on the start position (the one encoding both sides can build
+without rules logic): C++ `score10 = -0.337409` against Python `-0.337409`
+(6 dp), same policy argmax (cell 9, number 4).
+
 ## Targets: what is filled, what is deliberately zero
 
 `to_npz.py` fills only what SYSELF4 already records and sets an explicit **zero

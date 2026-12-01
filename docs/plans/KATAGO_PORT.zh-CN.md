@@ -239,3 +239,26 @@ PYTHONPATH=training/katago python -m numerith.run_loop     --shards runs/trainin
 
 仍未做：三个辅助价值档位与 ownership 目标（需要 selfplay 记录每手 MCTS 根值/分差，数据格式
 v5），以及引擎侧摄入 KataGo 契约的 ONNX（M3 的 C++ 半边）。
+
+## 11. M3 已闭合：引擎直接吃 KataGo 契约的 ONNX（2026-12-01）
+
+`numerith_onnx` 现在认两种契约，靠输入名区分：
+
+| 契约 | 输入 | 取用的输出 |
+| --- | --- | --- |
+| 外部数弈模型 | `binary [B,81]` int32、`overall [B,19]` | `policy`、`value_score10` |
+| **KataGo 架构（新）** | `binaryInputNCHW [B,22,9,9]`、`globalInputNC [B,19]` | `policy`（第 0 头前 729 维）、`scoremean`、`value_winloss` |
+
+- 特征编码在 `src/onnx_net.cpp::encodeFeaturesKatago`，与 `numerith/features.py` 同一套
+  平面/全局量定义（plane 0 必须是在盘掩码）。
+- 分数单位：`scoremean` 是原始目差（点），引擎按 `scoremean/10` 作为搜索的分数单位，
+  A 由搜索自己加——和外部模型的 `value_score10` 完全同一套约定，所以 `score_mcts` 没改。
+- `set_a` 会重建搜索，构造函数把 A 推进网络；`capabilities` 对这些模型报 `a_input=1`。
+- **实测一致性**：起始局面 C++ `score10 = -0.337409`，Python `-0.337409`（6 位小数相同），
+  policy argmax 同为 cell 9 / number 4。`numerith_onnx_tests` 在
+  `NUMERITH_KATAGO_MODEL=<model.onnx>` 下跑这几项检查。
+- 协议面已通：`set_model <model.onnx>` 之后 `capabilities` 报 `a_input=1`，
+  `genmove red 64` 返回 `h8 4`。
+
+剩下三件事，按依赖顺序：selfplay 记录每手 MCTS 根值 → 数据格式 v5 → 辅助价值档位与
+ownership 目标；然后是真实 GPU 上跑一代与现役 b6c96 同池对战。
