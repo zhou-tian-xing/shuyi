@@ -7,7 +7,7 @@
 
 | 你的机器 | 下载 | 里面有什么 |
 | --- | --- | --- |
-| 任何 x64 Windows | **`shuyi-1.0-ui.zip`** | 界面 + 最强模型（4.7 MB），不含引擎 |
+| 任何 x64 Windows | **`shuyi-1.0-ui.zip`** | 界面 + 最强模型，不含引擎 |
 | 任何 x64 Windows | `shuyi-1.0-engine-cpu.zip` | CPU 引擎，无需额外组件 |
 | 有 NVIDIA GPU | `shuyi-1.0-engine-cuda.zip` | CUDA 引擎，需要 CUDA 12 运行时 |
 
