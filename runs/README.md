@@ -177,3 +177,38 @@ A 输入，会自己补偿。结论在 `docs/RULES.zh-CN.md` §4.4。
 导入出来的那批旧表**原样保留在 `runs/leaderboard/legacy/`**，不混进工作表——它们和
 新数据的来源不同，混在一起也说不清哪一格是谁下的。
 
+## 2026-11-29：服务器回收（那台机器随后被抹盘）
+
+租的 3080（`root@223.109.239.36:10912`）用完要还，把除自对弈语料以外的全部结果取回来，
+**按本文件的约定并进既有目录**，没有新建顶层目录：
+
+| 取回的东西 | 落到哪里 |
+| --- | --- |
+| 模型权重（105 个文件 / 538 MB） | `training/<run>/models/`；其中 29 个是新文件，76 个按 sha256 判定与本地已有字节相同、直接跳过。teacher_ab 的四个臂归 `diagnosis/teacher_ab/` |
+| manifest、plan、日志、`gen_XXX/arena/`、`train_summary.json`、`train_metrics.csv` | `training/<run>/`（11 份 manifest、57 份 `match.json`、215 个 log） |
+| 评测原始 JSON | `eval/{b10arms,b10windows,b6c96-nopass-20261127a-v256,b6c96-nopass-20261127a-v512,value64,ladder512,…}` |
+| 排行榜 | `leaderboard/matches_{64,128,256,512}.csv`（与本地同内容，未覆盖） |
+
+合并脚本是 `diagnosis/merge_server_data.py`：按 sha256 去重，同名但内容不同只报告不覆盖。
+
+**没取的（都能重建，所以不占地方）**：`gen_XXX/selfplay/shard_*.bin`（约 30 GB，参数和
+种子在 manifest 里）、`gen_XXX/checkpoints/*.pt`（续训的优化器状态）、conda 环境、
+`build/`、服务器上的 `src/` 副本（源码在 git）。**这回没有再攒分片和 checkpoint**，
+符合 11-24 那条约定。
+
+取回后 `runs/` 是 1788 个文件 / 623 MB，其中模型 90 个 / 488 MB。
+
+### 这一批新进来的 run
+
+| 目录 | 规则 | 时间 | 代 | 模型 | 结果 |
+| --- | --- | --- | ---: | --- | --- |
+| `training/b10c128-nopass-20261127a` | nopass | 11-27 17:43 → 11-28 03:0x | 5 | `b10c128-s358959…` … `s459519` | 每代 60 遍：−62，遍数过多 |
+| `training/b10c128-nopass-20261128a` | nopass | 11-28 | 5 | `b10c128-s352603…` … `s402555` | 每代 2,332 局：+7/+21/−28/+35/+12，均值 +9 |
+| `training/b10c128-nopass-20261128b` | nopass | 11-28 17:43 → 11-29 09:25 | 5 | `b10c128-s357811…` … `s449539` | 每代 4,285 局：+21/+44/+73/+35/+30，均值 +40.6，最好 `s403675` **+3051** |
+| `training/b6c96-nopass-20261129a` | nopass | 11-29 13:06 → 22:08 | 6 | `b6c96-s356467…` … `s457407` | 每代 3,775 局：+28/+12/+30/+45/+54/+54，末代 **+3033**，终点 485 万局面 |
+| `training/b10arms` | nopass | 11-28 | 1 代各一次 | `b10c128-{e8,e28,e60}-1s`、`s28`、`s28b` | 同分片不同遍数：+16/+29/−32 |
+| `training/b10windows` | nopass | 11-29 | 1 | `b10c128-v512` | 512 visits 自对弈一代：−20（半份数据、无 replay，与 visits 混在一起，判不了 visits） |
+
+`training/b10c128-grow`（扩宽的起点，字节等同 `training/b10c128-init/b10c128-s346359-d3675586.bin`）
+和 `training/b10c128-plan` 也一并回来，是那一轮扩宽的输入和计划。
+
