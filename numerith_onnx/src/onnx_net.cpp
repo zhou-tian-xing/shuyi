@@ -621,6 +621,158 @@ bool OnnxNet::katagoContract() const { return impl_ && impl_->katago; }
 void OnnxNet::setA(double aValue) { impl_->aValue = aValue; }
 double OnnxNet::aValue() const { return impl_->aValue; }
 
+bool OnnxNet::evaluateBatchRaw(const float* spatial, const float* global, int batch,
+                                std::vector<float>* policy, std::vector<float>* score10,
+                                std::vector<float>* winrate, std::string* error) {
+    // KataGo-contract models take the same two tensors whether they came from a
+    // `shuyi::Position` or from a self-play driver's own node structs, so the
+    // graph call lives here and both callers share it.
+    if (!loaded()) {
+        if (error) *error = "the ONNX model is not loaded";
+        return false;
+    }
+    if (batch <= 0 || !spatial || !global) {
+        if (error) *error = "empty batch";
+        return false;
+    }
+    if (!impl_->katago) {
+        if (error) *error = "raw-plane evaluation needs a KataGo-contract model";
+        return false;
+    }
+    const OrtApi* api = impl_->api;
+    const std::size_t planes = static_cast<std::size_t>(kKatagoPlanes) * kBoardCells;
+
+    std::lock_guard<std::mutex> lock(impl_->runMutex);
+    const int64_t spatialShape[4] = {batch, kKatagoPlanes, 9, 9};
+    const int64_t globalShape[2] = {batch, kGlobalFeatures};
+    const char* inputNames[2] = {impl_->binaryName.c_str(), impl_->overallName.c_str()};
+    const char* outputNames[3] = {impl_->katagoPolicyName.c_str(),
+                                  impl_->katagoScoreName.c_str(),
+                                  impl_->katagoValueName.c_str()};
+    OrtValue* spatialValue = nullptr;
+    OrtValue* globalValue = nullptr;
+    OrtValue* outputs[3] = {nullptr, nullptr, nullptr};
+    OrtValue* inputs[2] = {nullptr, nullptr};
+
+    const auto cleanup = [&]() {
+        if (spatialValue) api->ReleaseValue(spatialValue);
+        if (globalValue) api->ReleaseValue(globalValue);
+        for (OrtValue* value : outputs) {
+            if (value) api->ReleaseValue(value);
+        }
+    };
+
+    if (!impl_->check(api->CreateTensorWithDataAsOrtValue(
+                          impl_->memory, const_cast<float*>(spatial),
+                          static_cast<std::size_t>(batch) * planes * sizeof(float),
+                          spatialShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &spatialValue),
+                      "CreateTensor(binaryInputNCHW)", error) ||
+        !impl_->check(api->CreateTensorWithDataAsOrtValue(
+                          impl_->memory, const_cast<float*>(global),
+                          static_cast<std::size_t>(batch) * kGlobalFeatures * sizeof(float),
+                          globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &globalValue),
+                      "CreateTensor(globalInputNC)", error)) {
+        cleanup();
+        return false;
+    }
+    inputs[0] = spatialValue;
+    inputs[1] = globalValue;
+    if (!impl_->check(api->Run(impl_->session, nullptr, inputNames, inputs, 2, outputNames, 3,
+                               outputs),
+                      "Run", error)) {
+        cleanup();
+        return false;
+    }
+    if (!outputs[0] || !outputs[1]) {
+        if (error) *error = "the model did not return policy/scoremean";
+        cleanup();
+        return false;
+    }
+
+    std::size_t policyCount = 0;
+    std::size_t scoreCount = 0;
+    OrtTensorTypeAndShapeInfo* info = nullptr;
+    if (!impl_->check(api->GetTensorTypeAndShape(outputs[0], &info),
+                      "GetTensorTypeAndShape(policy)", error)) {
+        cleanup();
+        return false;
+    }
+    api->GetTensorShapeElementCount(info, &policyCount);
+    api->ReleaseTensorTypeAndShapeInfo(info);
+    if (!impl_->check(api->GetTensorTypeAndShape(outputs[1], &info),
+                      "GetTensorTypeAndShape(scoremean)", error)) {
+        cleanup();
+        return false;
+    }
+    api->GetTensorShapeElementCount(info, &scoreCount);
+    api->ReleaseTensorTypeAndShapeInfo(info);
+
+    const std::size_t perSample = static_cast<std::size_t>(kPolicySize) + 1;
+    if (scoreCount != static_cast<std::size_t>(batch) || policyCount % (static_cast<std::size_t>(batch) * perSample) != 0) {
+        if (error) *error = "the model returned an unexpected output size";
+        cleanup();
+        return false;
+    }
+    const std::size_t heads = policyCount / (static_cast<std::size_t>(batch) * perSample);
+
+    float* policyData = nullptr;
+    float* scoreData = nullptr;
+    if (!impl_->check(api->GetTensorMutableData(outputs[0], reinterpret_cast<void**>(&policyData)),
+                      "GetTensorMutableData(policy)", error) ||
+        !impl_->check(api->GetTensorMutableData(outputs[1], reinterpret_cast<void**>(&scoreData)),
+                      "GetTensorMutableData(scoremean)", error)) {
+        cleanup();
+        return false;
+    }
+    if (policy) {
+        policy->resize(static_cast<std::size_t>(batch) * kPolicySize);
+        for (int b = 0; b < batch; ++b) {
+            const float* src = policyData + (static_cast<std::size_t>(b) * heads) * perSample;
+            std::copy(src, src + kPolicySize,
+                      policy->begin() + static_cast<std::size_t>(b) * kPolicySize);
+        }
+    }
+    // The score head predicts the raw margin in points; this route's search
+    // works in tenths of a point, the same unit the external model used.
+    if (score10) {
+        score10->resize(static_cast<std::size_t>(batch));
+        for (int b = 0; b < batch; ++b) {
+            (*score10)[static_cast<std::size_t>(b)] = scoreData[b] / 10.0f;
+        }
+    }
+    if (winrate) {
+        // {win, loss, noresult}; a draw-equivalent counts as half a win, the same
+        // convention the data writer uses for a 0.5 result.
+        winrate->resize(static_cast<std::size_t>(batch));
+        float* valueData = nullptr;
+        std::size_t valueCount = 0;
+        bool ok = outputs[2] != nullptr;
+        if (ok) {
+            OrtTensorTypeAndShapeInfo* valueInfo = nullptr;
+            ok = impl_->check(api->GetTensorTypeAndShape(outputs[2], &valueInfo),
+                              "GetTensorTypeAndShape(value)", error);
+            if (ok) {
+                api->GetTensorShapeElementCount(valueInfo, &valueCount);
+                api->ReleaseTensorTypeAndShapeInfo(valueInfo);
+                ok = impl_->check(
+                    api->GetTensorMutableData(outputs[2], reinterpret_cast<void**>(&valueData)),
+                    "GetTensorMutableData(value)", error);
+            }
+        }
+        if (!ok || valueCount != static_cast<std::size_t>(batch) * 3) {
+            if (ok && error) *error = "the model returned an unexpected value-head size";
+            cleanup();
+            return false;
+        }
+        for (int b = 0; b < batch; ++b) {
+            const float* p = valueData + static_cast<std::size_t>(b) * 3;
+            (*winrate)[static_cast<std::size_t>(b)] = p[0] + 0.5f * p[2];
+        }
+    }
+    cleanup();
+    return true;
+}
+
 bool OnnxNet::evaluateBatch(const shuyi::Position* positions, int batch, std::vector<float>* policy,
                             std::vector<float>* score10, std::string* error) {
     if (!loaded()) {
@@ -631,7 +783,6 @@ bool OnnxNet::evaluateBatch(const shuyi::Position* positions, int batch, std::ve
         if (error) *error = "empty batch";
         return false;
     }
-    const OrtApi* api = impl_->api;
     if (impl_->katago) {
         const std::size_t planes = static_cast<std::size_t>(kKatagoPlanes) * kBoardCells;
         std::vector<float> spatial(static_cast<std::size_t>(batch) * planes);
@@ -641,106 +792,10 @@ bool OnnxNet::evaluateBatch(const shuyi::Position* positions, int batch, std::ve
                                  spatial.data() + static_cast<std::size_t>(i) * planes,
                                  global.data() + static_cast<std::size_t>(i) * kGlobalFeatures);
         }
-
-        std::lock_guard<std::mutex> lock(impl_->runMutex);
-        const int64_t spatialShape[4] = {batch, kKatagoPlanes, 9, 9};
-        const int64_t globalShape[2] = {batch, kGlobalFeatures};
-        const char* inputNames[2] = {impl_->binaryName.c_str(), impl_->overallName.c_str()};
-        const char* outputNames[3] = {impl_->katagoPolicyName.c_str(),
-                                      impl_->katagoScoreName.c_str(),
-                                      impl_->katagoValueName.c_str()};
-        OrtValue* spatialValue = nullptr;
-        OrtValue* globalValue = nullptr;
-        OrtValue* outputs[3] = {nullptr, nullptr, nullptr};
-        OrtValue* inputs[2] = {nullptr, nullptr};
-
-        const auto cleanup = [&]() {
-            if (spatialValue) api->ReleaseValue(spatialValue);
-            if (globalValue) api->ReleaseValue(globalValue);
-            for (OrtValue* value : outputs) {
-                if (value) api->ReleaseValue(value);
-            }
-        };
-
-        if (!impl_->check(api->CreateTensorWithDataAsOrtValue(
-                              impl_->memory, spatial.data(), spatial.size() * sizeof(float),
-                              spatialShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &spatialValue),
-                          "CreateTensor(binaryInputNCHW)", error) ||
-            !impl_->check(api->CreateTensorWithDataAsOrtValue(
-                              impl_->memory, global.data(), global.size() * sizeof(float),
-                              globalShape, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &globalValue),
-                          "CreateTensor(globalInputNC)", error)) {
-            cleanup();
-            return false;
-        }
-        inputs[0] = spatialValue;
-        inputs[1] = globalValue;
-        if (!impl_->check(api->Run(impl_->session, nullptr, inputNames, inputs, 2, outputNames, 3,
-                                   outputs),
-                          "Run", error)) {
-            cleanup();
-            return false;
-        }
-        if (!outputs[0] || !outputs[1]) {
-            if (error) *error = "the model did not return policy/scoremean";
-            cleanup();
-            return false;
-        }
-
-        std::size_t policyCount = 0;
-        std::size_t scoreCount = 0;
-        OrtTensorTypeAndShapeInfo* info = nullptr;
-        if (!impl_->check(api->GetTensorTypeAndShape(outputs[0], &info),
-                          "GetTensorTypeAndShape(policy)", error)) {
-            cleanup();
-            return false;
-        }
-        api->GetTensorShapeElementCount(info, &policyCount);
-        api->ReleaseTensorTypeAndShapeInfo(info);
-        if (!impl_->check(api->GetTensorTypeAndShape(outputs[1], &info),
-                          "GetTensorTypeAndShape(scoremean)", error)) {
-            cleanup();
-            return false;
-        }
-        api->GetTensorShapeElementCount(info, &scoreCount);
-        api->ReleaseTensorTypeAndShapeInfo(info);
-
-        const std::size_t perSample = static_cast<std::size_t>(kPolicySize) + 1;
-        if (scoreCount != static_cast<std::size_t>(batch) || policyCount % (static_cast<std::size_t>(batch) * perSample) != 0) {
-            if (error) *error = "the model returned an unexpected output size";
-            cleanup();
-            return false;
-        }
-        const std::size_t heads = policyCount / (static_cast<std::size_t>(batch) * perSample);
-
-        float* policyData = nullptr;
-        float* scoreData = nullptr;
-        if (!impl_->check(api->GetTensorMutableData(outputs[0], reinterpret_cast<void**>(&policyData)),
-                          "GetTensorMutableData(policy)", error) ||
-            !impl_->check(api->GetTensorMutableData(outputs[1], reinterpret_cast<void**>(&scoreData)),
-                          "GetTensorMutableData(scoremean)", error)) {
-            cleanup();
-            return false;
-        }
-        if (policy) {
-            policy->resize(static_cast<std::size_t>(batch) * kPolicySize);
-            for (int b = 0; b < batch; ++b) {
-                const float* src = policyData + (static_cast<std::size_t>(b) * heads) * perSample;
-                std::copy(src, src + kPolicySize,
-                          policy->begin() + static_cast<std::size_t>(b) * kPolicySize);
-            }
-        }
-        // The score head predicts the raw margin in points; this route's search
-        // works in tenths of a point, the same unit the external model used.
-        if (score10) {
-            score10->resize(static_cast<std::size_t>(batch));
-            for (int b = 0; b < batch; ++b) {
-                (*score10)[static_cast<std::size_t>(b)] = scoreData[b] / 10.0f;
-            }
-        }
-        cleanup();
-        return true;
+        return evaluateBatchRaw(spatial.data(), global.data(), batch, policy, score10, nullptr, error);
     }
+
+    const OrtApi* api = impl_->api;
 
     std::vector<std::int32_t> binary(static_cast<std::size_t>(batch) * kBoardCells);
     std::vector<float> overall(static_cast<std::size_t>(batch) * kGlobalFeatures);

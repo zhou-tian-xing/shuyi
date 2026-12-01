@@ -105,6 +105,17 @@ public:
     bool evaluate(const shuyi::Position& position, std::array<float, kPolicySize>* policy,
                   float* score10, std::string* error = nullptr);
 
+    // KataGo-contract models can also be fed pre-encoded tensors, which is what a
+    // self-play driver with its own node structs wants: it already knows how to
+    // build the 22 planes and should not have to construct a Position per leaf.
+    //   spatial [batch][kKatagoPlanes][81] plane-major, global [batch][19]
+    // Writes batch*729 policy logits and batch score10 values.
+    // `winrate`, when given, receives the value head's P(win) from the mover's
+    // perspective (win + half of noresult), which is what a search needs as its Q.
+    bool evaluateBatchRaw(const float* spatial, const float* global, int batch,
+                          std::vector<float>* policy, std::vector<float>* score10,
+                          std::vector<float>* winrate, std::string* error = nullptr);
+
     // Softmax over the *legal* moves of one position, in cell*9+number-1 order.
     // Illegal entries are exactly zero.  A position with no legal placement has
     // no policy at all and leaves every entry zero.

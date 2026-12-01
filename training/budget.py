@@ -31,7 +31,14 @@ ARENA_SEARCH_FACTOR = 0.8    # a match searches both sides: a bit slower per gam
 # a weaker teacher's data 28 loses 95.  A 3M model at this data volume wants
 # more *data* per generation, never more passes over the same data, so the
 # parameter count no longer enters this number.
-EPOCHS_PER_GENERATION = 28
+#
+# Lowered 28 -> 8 on 2026-12-01 after reading the per-epoch curves: in every
+# generation of b6c96-nopass-20261129a the validation loss is at its best at
+# epoch 1 and rises monotonically afterwards, while val_value (measured at the A
+# the engine actually plays) degrades from 0.166 to 0.195 over 28 passes.  The
+# extra passes only memorise the shard, and the arms already measured 8 as tying
+# 28, so that wall clock belongs to more games instead.
+EPOCHS_PER_GENERATION = 8
 
 
 def steps_per_generation(positions, epochs, batch=512, train_share=0.94):
@@ -186,7 +193,10 @@ def self_test():
     assert p["generations"] >= 4
     assert p["games_per_generation"] >= 2000
     assert p["total_hours"] <= 10.0
-    assert p["optimizer_steps_per_generation"] >= 3000
+    # The guard is about sample presentations, not steps: with fewer passes the
+    # same data volume yields fewer steps, so a step count would silently
+    # forbid the 8-pass setting that the per-epoch curves argued for.
+    assert p["optimizer_steps_per_generation"] * 512 >= 1_400_000
     # A slower box must buy fewer, smaller generations -- never a plan that
     # overruns the window, and never one that drops under the 2,000-game floor:
     # below that it has to refuse instead of quietly producing toy generations.
@@ -194,8 +204,10 @@ def self_test():
     assert slow["total_hours"] <= 10.0, slow
     assert slow["total_positions"] < p["total_positions"]
     assert slow["games_per_generation"] >= 2000
+    # With 8 passes a generation trains in a fraction of the wall clock, so the
+    # box that cannot hold the 2,000-game floor is much slower than it used to be.
     try:
-        plan(0.25, 10.0, 1.03, 1024)
+        plan(0.05, 10.0, 1.03, 1024)
     except ValueError:
         pass
     else:

@@ -29,6 +29,13 @@ KOMI="${KOMI:-0.5}"
 LR="${LR:-2e-4}"
 REPLAY_GENS="${REPLAY_GENS:-2}"
 SCORE_WEIGHT="${SCORE_WEIGHT:-0.5}"
+# A only changes the value target between two integers, so a continuous draw over
+# [-4,4] spends most of the capacity on classes the engine never plays: the
+# 2026-11-29 run trained 65% of its samples on seven unused A classes and
+# val_value at the operating A rose from 0.166 to 0.195 over 28 epochs.  Three
+# representatives plus a dominant anchor keep the operating point sharp.
+A_VALUES="${A_VALUES:-$KOMI,1.5,-0.5}"
+A_ANCHOR_FRACTION="${A_ANCHOR_FRACTION:-0.7}"
 ARENA_GAMES="${ARENA_GAMES:-100}"
 # 0 = the arena uses the self-play budget.  Measuring the per-generation
 # increment at the ladder's budget (512) instead of the training budget is what
@@ -152,7 +159,7 @@ exec "$PYTHON" "$REPO/training/pipeline.py" \
     --batch-games "$BATCH_GAMES" \
     --groups "$PLAY_GROUPS" \
     --komi "$KOMI" --ruleset "$RULESET" \
-    --a-cond --a-anchor "$KOMI" \
+    --a-cond --a-anchor "$KOMI" --a-anchor-fraction "$A_ANCHOR_FRACTION" --a-values "$A_VALUES" \
     --score-weight "$SCORE_WEIGHT" \
     --replay-gens "$REPLAY_GENS" \
     --lr "$LR" --epochs "$EPOCHS" \
