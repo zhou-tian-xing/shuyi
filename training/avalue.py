@@ -30,6 +30,48 @@ from evalconfig import EVAL_VISITS  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]  # repo root (training/..)
 
 
+def fit_margin(points):
+    """Weighted linear fit of Red's mean margin on komi: E[T|A] = b0 + b1*A.
+
+    The second reading of the same games.  A win/loss column only keeps the sign
+    of `T = raw + A`; the margin keeps the distance, so this fit can say "A=0.5 is
+    0.4 points too generous" where the win-rate fit at the same sample size can
+    only say "somewhere near 0.5".
+
+    `komi` is added to Red's raw score, so a game that ignored komi would move
+    Red's margin by exactly +1 per point of A: the slope is near +1 and A* is the
+    A that pays off Red's raw deficit.  Returns (A*, slope, se(A*), intercept) or
+    None when the margins are missing or degenerate.
+    """
+    rows = [point for point in points
+            if point.get("margin_mean") is not None and point.get("margin_se")]
+    if len(rows) < 2:
+        return None
+    sw = swx = swy = swxx = swxy = 0.0
+    for point in rows:
+        w = 1.0 / max(point["margin_se"] ** 2, 1e-12)
+        komi, mean = point["komi"], point["margin_mean"]
+        sw += w
+        swx += w * komi
+        swy += w * mean
+        swxx += w * komi * komi
+        swxy += w * komi * mean
+    det = sw * swxx - swx * swx
+    if abs(det) < 1e-12:
+        return None
+    b0 = (swxx * swy - swx * swxy) / det
+    b1 = (sw * swxy - swx * swy) / det
+    if abs(b1) < 1e-9:
+        return None
+    var_b0 = swxx / det
+    var_b1 = sw / det
+    cov = -swx / det
+    a_star = -b0 / b1
+    # Delta method on b0 + b1*A* = 0, which is the same expression as the ratio.
+    var = (var_b0 + a_star * a_star * var_b1 + 2.0 * a_star * cov) / (b1 * b1)
+    return a_star, b1, math.sqrt(max(0.0, var)), b0
+
+
 def _wilson(wins: float, n: int, z: float = 1.96) -> tuple[float, float]:
     if n == 0:
         return (0.0, 1.0)
@@ -40,10 +82,68 @@ def _wilson(wins: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return (centre - half, centre + half)
 
 
+def arm_paths(workdir: Path, komi: float) -> tuple[Path, Path]:
+    """The per-game CSV and the summary JSON one komi points writes."""
+    stem = f"komi_{komi:+.2f}".replace("+", "p").replace("-", "m")
+    return workdir / f"{stem}.csv", workdir / f"{stem}.json"
+
+
+def load_arm(csv_path: Path, json_path: Path, komi: float) -> dict:
+    """Read one arm's raw data into the record the statistics are computed from.
+
+    Split out of `play_one` so the same numbers can be recomputed from a retrieved
+    directory without replaying the games: the raw CSV is the artifact, the
+    summary is a view of it.
+    """
+    red_wins = 0.0
+    games = 0
+    margins = []
+    with csv_path.open() as handle:
+        for row in csv.DictReader(handle):
+            result = int(row["result"])
+            a_is_red = int(row["a_is_red"]) == 1
+            games += 1
+            if result == 0:
+                # A draw is half a win for Red, matching the Elo convention.
+                red_wins += 0.5
+            elif (result > 0) == a_is_red:
+                red_wins += 1.0
+            # Red's margin in points, A included.  Absent on binaries built before
+            # the column existed; the score-side statistic then reports nothing
+            # rather than guessing it from the win/loss column.
+            raw_margin = row.get("red_margin")
+            if raw_margin not in (None, ""):
+                margins.append(float(raw_margin))
+    stat = json.loads(json_path.read_text())
+    record = {
+        "komi": komi,
+        "games": games,
+        "red_score": red_wins / games if games else 0.5,
+        "a_wins": stat["a_wins"],
+        "b_wins": stat["b_wins"],
+        "draws": stat["draws"],
+        "seconds": stat["seconds"],
+        "csv": str(csv_path),
+    }
+    if margins:
+        mean = sum(margins) / len(margins)
+        var = sum((value - mean) ** 2 for value in margins) / max(1, len(margins) - 1)
+        se = math.sqrt(var / len(margins))
+        record.update({
+            "margin_mean": mean,
+            "margin_sd": math.sqrt(var),
+            "margin_se": se,
+            "margin_ci_low": mean - 1.96 * se,
+            "margin_ci_high": mean + 1.96 * se,
+            # Share of games that finished level, which only an integer A allows.
+            "margin_zero_share": sum(1 for value in margins if value == 0.0) / len(margins),
+        })
+    return record
+
+
 def play_one(binary: Path, model: Path, model_b: Path | None, args, komi: float,
              workdir: Path) -> dict:
-    csv_path = workdir / f"komi_{komi:+.2f}.csv".replace("+", "p").replace("-", "m")
-    json_path = workdir / f"komi_{komi:+.2f}.json".replace("+", "p").replace("-", "m")
+    csv_path, json_path = arm_paths(workdir, komi)
     cmd = [
         str(binary), "--mode", "match",
         "--model", str(model), "--name-a", model.stem,
@@ -62,29 +162,7 @@ def play_one(binary: Path, model: Path, model_b: Path | None, args, komi: float,
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr[-2000:])
         raise SystemExit(f"match failed at komi {komi} (exit {proc.returncode})")
-
-    red_wins = 0.0
-    games = 0
-    with csv_path.open() as handle:
-        for row in csv.DictReader(handle):
-            result = int(row["result"])
-            a_is_red = int(row["a_is_red"]) == 1
-            games += 1
-            if result == 0:
-                # A draw is half a win for Red, matching the Elo convention.
-                red_wins += 0.5
-            elif (result > 0) == a_is_red:
-                red_wins += 1.0
-    stat = json.loads(json_path.read_text())
-    return {
-        "komi": komi,
-        "games": games,
-        "red_score": red_wins / games if games else 0.5,
-        "a_wins": stat["a_wins"],
-        "b_wins": stat["b_wins"],
-        "draws": stat["draws"],
-        "seconds": stat["seconds"],
-    }
+    return load_arm(csv_path, json_path, komi)
 
 
 def fit_logistic(points: list[dict]) -> tuple[float, float, float]:
@@ -174,6 +252,8 @@ def main() -> int:
     ap.add_argument("--json", type=Path, default=None)
     ap.add_argument("--self-test", action="store_true",
                     help="fit a synthetic curve with a known crossing and exit")
+    ap.add_argument("--analyze-only", action="store_true",
+                    help="read the komi_*.csv/json already in --workdir instead of playing")
     args = ap.parse_args()
 
     if args.self_test:
@@ -190,16 +270,46 @@ def main() -> int:
         ok = abs(a_star - expected) < 0.01 and slope > 0
         print(f"self-test: A*={a_star:+.3f} (expected {expected:+.3f}) slope={slope:+.3f} "
               f"-> {'PASS' if ok else 'FAIL'}")
-        return 0 if ok else 1
+        if not ok:
+            return 1
 
-    if args.model is None:
+        # The margin fit: `komi` is added to Red's raw score, so Red's mean margin
+        # moves with A one point for one point when the play is unchanged.  Here
+        # Red is 0.8 points down on the raw board, so the fair A is what pays that
+        # off: mean margin = -0.8 + A, crossing zero at A = +0.8.
+        margin_points = []
+        for komi in (0.0, 0.5, 1.0):
+            mean = -0.8 + komi
+            margin_points.append({"komi": komi, "margin_mean": mean,
+                                  "margin_se": 0.05, "games": 400})
+        fitted = fit_margin(margin_points)
+        if fitted is None:
+            print("self-test: margin fit returned nothing -> FAIL")
+            return 1
+        margin_a, margin_slope, margin_se, _b0 = fitted
+        ok_margin = (abs(margin_a - 0.8) < 0.02 and abs(margin_slope - 1.0) < 0.02
+                     and margin_se < 0.05)
+        print(f"self-test: margin A*={margin_a:+.3f} (expected +0.800) "
+              f"slope={margin_slope:+.3f} (expected +1.000) SE={margin_se:.3f} -> "
+              f"{'PASS' if ok_margin else 'FAIL'}")
+        return 0 if ok_margin else 1
+
+    if args.model is None and not args.analyze_only:
         raise SystemExit("--model is required")
     komis = [float(x) for x in args.komis.split(",") if x.strip()]
     workdir = args.workdir or (REPO / "runs" / "avalue")
     workdir.mkdir(parents=True, exist_ok=True)
 
     points = []
-    if args.workers <= 1:
+    if args.analyze_only:
+        # The retrieved directory is the input: recompute both views from the
+        # per-game CSVs so a number in the report always has its games behind it.
+        for komi in komis:
+            csv_path, json_path = arm_paths(workdir, komi)
+            if not csv_path.exists() or not json_path.exists():
+                raise SystemExit(f"missing raw data for A={komi:+.2f}: {csv_path}")
+            points.append(load_arm(csv_path, json_path, komi))
+    elif args.workers <= 1:
         for komi in komis:
             points.append(play_one(args.binary, args.model, args.model_b, args, komi, workdir))
     else:
@@ -212,18 +322,54 @@ def main() -> int:
                 komis))
         points.sort(key=lambda point: point["komi"])
 
-    print("\nA-value probe (%s, %s visits, %d games per point)" %
-          (args.model.name, args.visits, args.games))
-    print("  A      Red score   95% CI              W/D/L")
+    model_name = args.model.name if args.model else f"(from {workdir.name})"
+    print("\nA-value probe (%s, %s games per point)" % (model_name, args.games))
+    print("  A      Red score   95% CI              W/D/L         mean margin  [95% CI]")
     for point in points:
         low, high = _wilson(point["red_score"] * point["games"], point["games"])
-        print("  %+5.2f  %.3f       [%.3f, %.3f]      %d/%d/%d"
+        margin = "   --   "
+        if point.get("margin_mean") is not None:
+            margin = "  %+6.2f  [%+.2f, %+.2f]" % (point["margin_mean"],
+                                                   point["margin_ci_low"],
+                                                   point["margin_ci_high"])
+        print("  %+5.2f  %.3f       [%.3f, %.3f]      %d/%d/%d    %s"
               % (point["komi"], point["red_score"], low, high,
-                 point["a_wins"], point["draws"], point["b_wins"]))
+                 point["a_wins"], point["draws"], point["b_wins"], margin))
 
     a_star, slope, se = fit_logistic(points)
-    print("\n  fitted A* = %+.3f  (slope %.3f log-odds/point, SE %.3f)" % (a_star, slope, se))
-    print("  => %s rule set, model %s: fair A = %+.2f" % (args.ruleset, args.model.name, a_star))
+    if not math.isfinite(a_star) or se > 5.0 or abs(a_star) > 10.0:
+        # Three noisy points can leave the slope indistinguishable from zero, and
+        # then the crossing is wherever the prior happens to sit -- a fantasy
+        # number.  Say so instead of printing it.
+        print("\n  win-rate view: no usable crossing (slope %.3f, SE(A*) %.1f): "
+              "too few games or too flat a curve" % (slope, se))
+        a_star = None
+    else:
+        print("\n  win-rate view: A* = %+.3f ± %.3f  (slope %.3f log-odds/point)"
+              % (a_star, 1.96 * se, slope))
+    margin_fit = fit_margin(points)
+    margin_a = None
+    if margin_fit is None:
+        print("  score view:   no margins in the per-game CSV (binary predates the column)")
+    else:
+        margin_a, margin_slope, margin_se, _intercept = margin_fit
+        print("  score view:   A* = %+.3f ± %.3f  (slope %+.3f points/point)"
+              % (margin_a, 1.96 * margin_se, margin_slope))
+
+    # What the caller actually has to choose from: the probed values, ranked by
+    # distance from balanced.  Both readings are shown side by side; when they
+    # disagree the two lines above are the disagreement, not a fudge.
+    print("\n  candidates (|win-50%| / |mean margin|):")
+    for point in sorted(points, key=lambda p: abs(p["red_score"] - 0.5)):
+        gap = "     --  " if point.get("margin_mean") is None else "%+7.2f" % point["margin_mean"]
+        print("    A=%+5.2f   win %.3f (%+.1f pp, %d games)   margin %s"
+              % (point["komi"], point["red_score"], 100 * (point["red_score"] - 0.5),
+                 point["games"], gap))
+
+    best_win = min(points, key=lambda p: abs(p["red_score"] - 0.5))
+    print("\n  => %s, %s visits: fairest probed A = %+.2f (win %.1f%%, %d games/point)"
+          % (args.ruleset, args.visits, best_win["komi"], 100 * best_win["red_score"],
+             best_win["games"]))
 
     record = {
         "ruleset": args.ruleset,
@@ -235,6 +381,10 @@ def main() -> int:
         "a_star": a_star,
         "slope": slope,
         "a_star_se": se,
+        "margin_a_star": margin_a,
+        "margin_slope": None if margin_fit is None else margin_fit[1],
+        "margin_a_star_se": None if margin_fit is None else margin_fit[2],
+        "best_probed": best_win["komi"],
         "created": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
     }
     out = args.json or (workdir / f"avalue-{args.ruleset}.json")

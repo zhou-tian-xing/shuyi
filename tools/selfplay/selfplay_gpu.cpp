@@ -1454,6 +1454,11 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     int bWins = 0;
     int draws = 0;
     std::vector<int> results(o.games, -1); // 1 = A won, 0 = draw, -1 = A lost
+    // Red's margin (raw score + komi) per game.  An A-value calibration scores
+    // games by the margin as well as by the result, and the win/loss column
+    // alone cannot say how far from balanced an A is -- only which side of
+    // zero each game fell on.
+    std::vector<double> margins(o.games, 0.0);
 
     for (int start = 0; start < o.games; start += o.batchGames) {
         const int count = std::min(o.batchGames, o.games - start);
@@ -1505,6 +1510,7 @@ int runMatch(Evaluator& evaluator, const Options& o) {
             const Node& final = games[g].tree.nodes[0];
             const double total = static_cast<double>(final.raw) + o.komi;
             const int redResult = total > 0.0 ? 1 : (total < 0.0 ? -1 : 0);
+            margins[start + g] = total;
             int a;
             if (!terminalState(final) || redResult == 0) a = 0;
             else a = (redResult > 0) == (aIsRed[g] == 1) ? 1 : -1;
@@ -1553,9 +1559,10 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     if (!o.csvOut.empty()) {
         std::FILE* f = fopenUtf8(o.csvOut, "w");
         if (f) {
-            std::fprintf(f, "game,a_is_red,result\n");
+            std::fprintf(f, "game,a_is_red,result,red_margin\n");
             for (int g = 0; g < o.games; ++g) {
-                std::fprintf(f, "%d,%d,%d\n", g, (g % 2 == 0) ? 1 : 0, results[g]);
+                std::fprintf(f, "%d,%d,%d,%.3f\n", g, (g % 2 == 0) ? 1 : 0,
+                             results[g], margins[g]);
             }
             std::fclose(f);
         }
