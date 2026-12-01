@@ -870,6 +870,23 @@ CPU MCTS-NN ~100 s/局。所以 512 的表能完整跑前三种，CPU MCTS-NN �
 
 ---
 
+### 2026-12-01 · 训练栈换成 vendor 的 KataGo（第一步）
+
+训练器不再由我们自己写。`training/katago/` 是 KataGo `master` 的原样拷贝（MIT）：
+`katago/` 包 + `train.py` + `shuffle.py`。我们只改"游戏形状"四处——每个格子 9 个动作，
+其余（损失系数、头宽、归一化、数据管线）一行不动，Go 配置分支逐位不变（有回归测试）。
+
+我们自己的部分只有 `training/katago/numerith/`：22 平面 + 19 全局量的特征编码、
+SYSELF4 → npz 的转换，以及 `spec.py` 里 loss 读的 80 个通道下标。
+
+当前状态：`python training/tests/test_katago_port.py` 7 项全绿，其中包含
+"我们的 shard → npz → **KataGo 自己的 loader** → KataGo 自己的模型 → 掩码交叉熵" 的整条链路。
+尚未做：to_npz 的 CLI、三个辅助价值档位的目标（需要 selfplay 记录每手 MCTS 根值）、
+`train.py` 实跑一个 epoch、引擎侧 ONNX 推理。
+细节见 `katago/NUMERITH.md` 与 [../docs/plans/KATAGO_PORT.zh-CN.md](../docs/plans/KATAGO_PORT.zh-CN.md)。
+
+---
+
 ## 7. 横评结果（2026-11-23，经典规则，本机）
 
 `training/arena.py --games 6 --time 80 --visits 96`，锚点 random = 0，168 局（**预算不统一，已被 9.2 的 512 visits 表取代，仅作历史记录**）：

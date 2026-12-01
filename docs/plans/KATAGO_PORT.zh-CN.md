@@ -167,3 +167,27 @@ KataGo 的训练数据质量一半来自搜索，这几条要一起搬（否则�
 - 我们的差距清单：[KATAGO_TRAINING_GAP.zh-CN.md](../reports/KATAGO_TRAINING_GAP.zh-CN.md)、
   [NETWORK_ARCH_GAP.zh-CN.md](../reports/NETWORK_ARCH_GAP.zh-CN.md)
 - 外部模型只作参考解构，**不作模板**：[NUMERITH_ONNX_MODEL.zh-CN.md](../reports/NUMERITH_ONNX_MODEL.zh-CN.md)
+
+---
+
+## 9. 进度
+
+**2026-12-01：M1 的代码骨架落地（未完成整条 M1）。**
+
+已做：
+
+- vendor `training/katago/`（KataGo master，MIT）：`katago/` 包 + `train.py` + `shuffle.py`，
+  四处改动全部限制在"游戏形状"，Go 配置分支逐位不变。改动清单与理由见
+  [../../training/katago/NUMERITH.md](../../training/katago/NUMERITH.md)。
+- `training/katago/numerith/`：`spec.py`（游戏形状 + loss 读的 80 通道下标）、
+  `features.py`（22 平面位打包 + 19 全局量）、`to_npz.py`（SYSELF4 → npz 六个键）。
+- `training/tests/test_katago_port.py`：7 个测试全绿，其中包括
+  **"我们的 shard → npz → KataGo 自己的 loader → KataGo 自己的模型 → 掩码交叉熵"整条链路**，
+  以及"Go 形状 b6c96（pos_len 19）未被改动"的回归守卫。
+
+仍未做（下一次）：
+
+1. `to_npz.py` 的命令行入口，真 shard → 真 npz（当前只吃结构化数组）。
+2. 三个辅助价值档位 / ownership / scoring 的目标（需要 selfplay 记录每手 MCTS 根值）。
+3. 把 `train.py` 接到我们的 npz 上跑通 1 个 epoch（缺 `psutil` 依赖与训练配置）。
+4. 引擎侧 ONNX 推理（M3），仍是空白。
