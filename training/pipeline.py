@@ -84,15 +84,26 @@ def resolve_binary(value):
     return path
 
 
+SHARD_MAGIC = re.compile(rb"SYSELF[0-9]\x00")
+
+
 def shard_stats(path):
+    """Row count from a shard header, 0 if the file is not a shard.
+
+    The magic is matched by pattern, not by a fixed list: the list used to stop at
+    SYSELF4, so every SYSELF5 generation -- the format the self-play binary has
+    written since the root-value change -- read back as "0 samples" and the run
+    aborted right after producing its data.  A pattern accepts the next version
+    without another edit; `training/tests/test_pipeline_shards.py` pins it.
+    """
     try:
         with open(path, "rb") as f:
             magic = f.read(8)
             version, count = struct.unpack("<II", f.read(8))
-        if magic not in (b"SYSELF1\x00", b"SYSELF2\x00", b"SYSELF3\x00", b"SYSELF4\x00"):
+        if not SHARD_MAGIC.fullmatch(magic):
             return 0
         return int(count)
-    except OSError:
+    except (OSError, struct.error):
         return 0
 
 
@@ -223,6 +234,8 @@ def generate(args, gen_dir, gen, mode, model):
     ]
     if mode != "random":
         cmd += ["--model", str(model)]
+    if mode in ("selfplay", "oneply"):
+        cmd += ["--surprise-weight", str(args.surprise_weight)]
     if mode == "oneply":
         cmd += ["--oneply-temp-scale", str(args.oneply_temp_scale)]
     if mode == "selfplay":
@@ -620,6 +633,12 @@ def main(argv=None):
                              "class, e.g. -2.5,-1.5,-0.5,0.5,1.5,2.5).  Empty falls back to "
                              "the trainer's continuous --a-range draw, which teaches the "
                              "same label many times over")
+    parser.add_argument("--surprise-weight", type=float, default=0.5,
+                        help="share of each game's row budget spread by policy surprise "
+                             "(0 = one row per position, 0.5 = KataGo's default).  The "
+                             "self-play binary also defaults to 0.5; passing it explicitly "
+                             "puts the value in the generation log instead of leaving it "
+                             "to whatever default the binary was built with")
     parser.add_argument("--replay-gens", type=int, default=1)
     parser.add_argument("--train-from-scratch", action="store_true",
                         help="ignore the previous generation's weights (gen 0 always does)")

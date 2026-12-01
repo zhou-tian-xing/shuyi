@@ -1,4 +1,4 @@
-"""Turn shuyi self-play shards (SYSELF4) into KataGo npz training data.
+"""Turn shuyi self-play shards (SYSELF4/SYSELF5) into KataGo npz training data.
 
 This is the only piece of the data path we own: the vendored trainer consumes
 `binaryInputNCHWPacked / globalInputNC / policyTargetsNCMove / globalTargetsNC /
@@ -12,7 +12,8 @@ than a made-up value, so a wrong guess cannot quietly corrupt training:
     globalTargetsNC[:, 33] = 0  -> future-position weight 0
     globalTargetsNC[:, 34] = 0  -> scoring weight 0
 
-What we *do* fill today is what SYSELF4 already carries: the final result, the
+What we *do* fill today is what SYSELF4 already carries (SYSELF5 adds the search
+root value, which this converter ignores): the final result, the
 final margin, the visit-count policy and the features.  The auxiliary horizons
 need per-ply MCTS values, which the C++ writer does not record yet.
 """

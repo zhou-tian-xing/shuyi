@@ -38,7 +38,7 @@ def _run(cmd, env=None, **kwargs):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="one timed pass of the training loop")
-    parser.add_argument("--shards", nargs="+", required=True, help="SYSELF4 .dat shards")
+    parser.add_argument("--shards", nargs="+", required=True, help="SYSELF4/5 shards")
     parser.add_argument("--workdir", required=True, help="where dataset/, run/ and model.onnx go")
     parser.add_argument("--a", type=float, default=0.5)
     parser.add_argument("--val-fraction", type=float, default=0.05)
