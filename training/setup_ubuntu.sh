@@ -21,7 +21,7 @@ fi
 for tool in python3 cmake ninja g++; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
-        echo "on Ubuntu: sudo apt-get install -y python3 python3-venv cmake ninja-build g++" >&2
+        echo "on Ubuntu: sudo apt-get install -y python3 python3-venv cmake ninja-build g++ curl" >&2
         exit 1
     fi
 done
@@ -32,16 +32,37 @@ fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
 python -m pip install --upgrade pip wheel setuptools
-# CUDA 12.4 wheels.  If the host has a different driver/CUDA, change the
-# index URL (cu124 -> cu121/cu118) and verify torch.cuda.is_available().
-# TORCH_INDEX_URL exists because download.pytorch.org crawls from mainland
-# China (~260 KB/s, i.e. ~50 min for this wheel); the Tsinghua mirror serves the
-# same build in about two minutes:
-#   TORCH_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash training/setup_ubuntu.sh
+# PyTorch, two paths.  The official index is the normal one:
+#   TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
+# but it is not usable from mainland China (measured 17.6 KB/s on the 3080 box,
+# i.e. a couple of hours for the wheels), so a mirror wheel can be given instead:
+#   TORCH_WHEEL_URL=<link to torch-<version>+cu124-cp3xx-cp3xx-linux_x86_64.whl>
+# and it is fetched with parallel range requests (training/fetch_wheel.py) and
+# installed with --no-deps.  --no-deps matters: the +cu124 wheel declares the
+# nvidia-* packages as dependencies, and pip then pulls another ~1.7 GB that the
+# host usually already has as a CUDA toolkit -- except for three libraries, which
+# SHARED_LIB_SPECS installs below.
+TORCH_VERSION="${TORCH_VERSION:-2.4.1}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu124}"
-python -m pip install \
-    --index-url "$TORCH_INDEX_URL" \
-    "torch==2.4.1"
+PIP_INDEX_URL_EXTRA="${PIP_INDEX_URL_EXTRA:-}"
+# libcudnn.so.9 and libnccl.so.2 are linked by libtorch_cuda.so and are *not* part
+# of the CUDA toolkit; libcupti.so.12 ships in the toolkit but only under
+# extras/CUPTI/lib64, which the loader does not search.  Without all three,
+# `import torch` fails with "cannot open shared object file" even though
+# torch.cuda would have been fine.  Verify at the end of this script.
+SHARED_LIB_SPECS="${SHARED_LIB_SPECS:-nvidia-cudnn-cu12==9.1.0.70 nvidia-nccl-cu12==2.20.5 nvidia-cuda-cupti-cu12==12.4.99}"
+if [ -n "${TORCH_WHEEL_URL:-}" ]; then
+    wheel="/tmp/$(basename "${TORCH_WHEEL_URL%%#*}")"
+    python training/fetch_wheel.py "$TORCH_WHEEL_URL" "$wheel" "${TORCH_WHEEL_PARTS:-4}"
+    python -m pip install --no-deps "$wheel"
+else
+    python -m pip install --index-url "$TORCH_INDEX_URL" "torch==$TORCH_VERSION"
+fi
+if [ -n "$PIP_INDEX_URL_EXTRA" ]; then
+    python -m pip install --no-deps --index-url "$PIP_INDEX_URL_EXTRA" $SHARED_LIB_SPECS
+else
+    python -m pip install --no-deps $SHARED_LIB_SPECS
+fi
 python -m pip install "numpy>=1.26,<2" "tensorboard>=2.16"
 
 python - <<'PY'
@@ -55,6 +76,13 @@ if not torch.cuda.is_available():
 print("cuda runtime", torch.version.cuda)
 print("device", torch.cuda.get_device_name(0))
 print("capability", torch.cuda.get_device_capability(0))
+# Importing torch only proves the loader found its libraries; a convolution proves
+# cuDNN is really there, which is the failure this host hit (import ok, first
+# conv raised).  Cheap enough to always run.
+import torch.nn as nn
+layer = nn.Conv2d(16, 16, 3, padding=1).cuda()
+out = layer(torch.randn(8, 16, 9, 9, device="cuda"))
+print("cudnn", torch.backends.cudnn.version(), "conv", tuple(out.shape))
 PY
 
 # The training server is a developer machine: it needs tools/ (self-play,
