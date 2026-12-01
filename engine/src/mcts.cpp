@@ -399,7 +399,18 @@ private:
                                 ? options_.nnOverride->hasScoreHead()
                                 : nn_.hasScoreHead();
             }
-            if (scoreOut) *scoreOut = output.expectedScore;
+            // The head predicts the game's *raw* margin, not the total: that is
+            // the target the trainer feeds it (the shard's score byte, "final raw
+            // score from the mover's perspective"), while the *value* target is
+            // rebuilt for a sampled A on every epoch.  Every other score in this
+            // file is a total, i.e. raw + A from the side to move, so the A term
+            // has to be added here.  Without it the 目差 row ignored the A setting
+            // while the win rate -- which is A-conditioned -- moved with it, so the
+            // two rows described different games.
+            if (scoreOut) {
+                const double aSign = position.sideToMove() == Player::Red ? 1.0 : -1.0;
+                *scoreOut = output.expectedScore + aSign * options_.aValue;
+            }
             float maxLogit = -std::numeric_limits<float>::infinity();
             std::vector<float> weights(moves.size());
             for (std::size_t i = 0; i < moves.size(); ++i) {

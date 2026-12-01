@@ -757,6 +757,9 @@ void testNnModel() {
     nnOptions.mctsRootChildren = 1;
     nnOptions.mctsMaxChildren = 1;
     nnOptions.nnValueBlend = 1.0;
+    // At A = 0 the total score *is* the head's raw prediction, so the assertion
+    // below is exact instead of "within one A of it".
+    nnOptions.aValue = 0.0;
     auto scoreEngine = makeEngine(EngineKind::MctsNn, nnOptions);
     CHECK(scoreEngine != nullptr);
     SearchRequest scoreRequest;
@@ -769,7 +772,25 @@ void testNnModel() {
                      scoreAnalysis.averageScore, scoreAnalysis.winrate, scoreAnalysis.visits,
                      -std::tanh(1.0f) * kScoreScale);
     }
-    CHECK(std::fabs(scoreAnalysis.averageScore + std::tanh(1.0f) * kScoreScale) < 1.0);
+    CHECK(std::fabs(scoreAnalysis.averageScore + std::tanh(1.0f) * kScoreScale) < 1e-3);
+
+    // Moving A must move the published 目差 by exactly A and nothing else.  The
+    // head cannot do it: its target is the raw margin, so a second A answers with
+    // the same number, and the A term has to come from the search.  This is the
+    // bug a report found on 2026-12-01 -- the win rate followed the A buttons and
+    // the score did not, because only the value head is trained against a sampled
+    // A.  The model here is A-blind on purpose: the whole shift has to come from
+    // the engine, so an A-blind fixture is the sharper test.
+    const double aSign = position.sideToMove() == Player::Red ? 1.0 : -1.0;
+    const auto scoreAt = [&](double aValue) {
+        EngineOptions atA = nnOptions;
+        atA.aValue = aValue;
+        auto engine = makeEngine(EngineKind::MctsNn, atA);
+        CHECK(engine != nullptr);
+        return engine->search(position, scoreRequest).averageScore;
+    };
+    const double delta = scoreAt(2.5) - scoreAt(0.5);
+    CHECK(std::fabs(delta - 2.0 * aSign) < 1e-6);
     std::filesystem::remove(temp);
 }
 
