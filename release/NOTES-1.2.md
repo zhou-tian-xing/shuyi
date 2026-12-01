@@ -1,4 +1,4 @@
-只发布界面：包不含引擎，也不含权重，模型在发布页单独下载。
+界面包不含引擎和权重：引擎、权重都在发布页单独下载。
 
 **1.2 新增**
 
@@ -32,13 +32,13 @@
 
 **包**
 
-- 发布页只提供界面包 `shuyi-1.2-ui.zip`：`shuyi.exe` 和文档，**不含引擎、不含权重**。
-- 引擎要自己构建：源码见同页的源码包（或仓库），
-  `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`、
-  `cmake --build build --target shuyi_engine`，把生成的 `shuyi_engine.exe` 放在 `shuyi.exe` 旁边
-  （或在 `shuyi-ui.ini` 里用 `engine=` 指过去）。界面只通过文本协议和引擎通信。
-- CUDA 版引擎加 `-DSHUYI_CUDA=ON`，需要 CUDA 12 运行时（`cudart64_12.dll`、`cublas64_12.dll`、
-  `cublasLt64_12.dll`）。
+- 发布页提供三个包：
+  - `shuyi-1.2-ui.zip`：`shuyi.exe` 和文档，不含引擎、不含权重。
+  - `shuyi-1.2-engine-cpu.zip`：CPU 无头引擎，无需额外组件。
+  - `shuyi-1.2-engine-cuda.zip`：CUDA 无头引擎，需要 CUDA 12 运行时（`cudart64_12.dll`、
+    `cublas64_12.dll`、`cublasLt64_12.dll`）。
+- 两个引擎包里都是 `shuyi_engine.exe`：解压到 `shuyi.exe` 旁边即可，也可以在 `shuyi-ui.ini` 里用
+  `engine=` 指过去。界面只通过文本协议和引擎通信。
 - 权重不在包里：把 `b<blocks>c<channels>-s<steps>-d<data>.bin` 放进 `models/` 即可。
 
 **截图**

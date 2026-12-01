@@ -7,16 +7,13 @@
 
 | 你的机器 | 下载 | 里面有什么 |
 | --- | --- | --- |
-| 任何 x64 Windows | **`shuyi-1.0-ui.zip`** | 界面 + 最强模型（4.7 MB）；**不含引擎** |
+| 任何 x64 Windows | **`shuyi-1.0-ui.zip`** | 界面 + 最强模型（4.7 MB），不含引擎 |
+| 任何 x64 Windows | `shuyi-1.0-engine-cpu.zip` | CPU 引擎，无需额外组件 |
+| 有 NVIDIA GPU | `shuyi-1.0-engine-cuda.zip` | CUDA 引擎，需要 CUDA 12 运行时 |
 
-**解压 → 构建引擎（见下）→ 双击 `shuyi.exe` → 按空格分析，或直接落子。** 包里自带权重，不用另外下载。
-
-> **引擎要自己构建。** 发布页只有界面，引擎不随包发布：源码见同页的源码包（或仓库），
-> `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` 加
-> `cmake --build build --target shuyi_engine`，把生成的 `shuyi_engine.exe` 放在 `shuyi.exe` 旁边
-> （或在 `shuyi-ui.ini` 里用 `engine=` 指过去）。界面只通过文本协议和引擎通信。
-> CUDA 版引擎加 `-DSHUYI_CUDA=ON`，需要 NVIDIA 驱动和 CUDA 12 运行时（`cudart64_12.dll`、
-> `cublas64_12.dll`、`cublasLt64_12.dll`）；CPU 版引擎不需要任何额外组件。
+**解压界面包，再把一个引擎包解压到同一个目录 → 双击 `shuyi.exe` → 按空格分析，或直接落子。**
+界面包里自带权重，不用另外下载。两个引擎包里都是 `shuyi_engine.exe`，覆盖就是换后端；
+也可以在 `shuyi-ui.ini` 里用 `engine=` 指到别处。界面只通过文本协议和引擎通信。
 
 ## 怎么玩
 

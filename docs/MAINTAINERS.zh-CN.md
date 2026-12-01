@@ -132,7 +132,8 @@ training/                     训练流水线（pipeline.py 是入口）、评�
 ```
 
 `tools/` 与 `training/` 永远不进发布包；`release/build_packages.py` 只拷 `ui/`、`engine/`、
-`protocol/` 的产物（`--model` 才会把一份权重塞进 UI 包，默认不带）。
+`numerith_onnx/`、`protocol/` 的产物（`--model` 才会把一份权重塞进 UI 包，默认不带；
+ONNX 引擎包永远不带模型和 ONNX Runtime）。
 
 ---
 
@@ -151,8 +152,9 @@ cmake -S ui     -B build-ui
 cmake -S .    -B build -DSHUYI_BUILD_TOOLS=ON
 cmake -S tools -B build-tools
 
-# 发布包（界面包 + 源码包，不含引擎、默认不带权重）
-python release/build_packages.py --version 1.3 --tag v1.3
+# 发布包（界面包 + engine-cpu / engine-cuda / engine-onnx + 源码包，默认不带权重）
+python release/build_packages.py --version 1.4 --tag v1.4 \
+    --engine-onnx numerith_onnx/build/numerith_onnx_engine.exe
 ```
 
 `release/make_alpha.py` 与 `release/build_release.py` 是 1.0 之前那两代打包脚本，已被

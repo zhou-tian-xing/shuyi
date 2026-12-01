@@ -24,10 +24,14 @@
 去
 [**Releases**](https://github.com/zhou-tian-xing/shuyi/releases/) 下载**界面包**。
 
-发布页只有界面：**引擎不随包发布**，也不单独发引擎包——它要自己从源码用 CMake 构建
-（见[构建](#构建)），把生成的 `shuyi_engine.exe` 放在 `shuyi.exe` 旁边。权重也单独下载（见下文）。
+发布页上有**界面包**和两个**引擎包**（CPU / CUDA）——界面和引擎是两个程序，分别下载：
 
-解压 → 构建引擎 → 双击 `shuyi.exe` → 按空格让引擎分析，或直接落子。
+1. 解压界面包。
+2. 把 `shuyi-<版本>-engine-cpu.zip` 或 `shuyi-<版本>-engine-cuda.zip` 解压到同一个目录。
+3. 双击 `shuyi.exe`。
+
+两个引擎包里都是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `shuyi-ui.ini` 里用 `engine=` 指到
+别处。权重单独下载（见下文）。
 
 左侧是分析的结果（胜率、目差、选点、走势），右侧是棋谱树：用 ↑/↓ 或滚轮回溯、点节点跳过去、
 点走势图上的一点跳到那一步、Delete 删掉一手和它后面的走法。把鼠标停在棋盘的分析标记上，
@@ -38,11 +42,11 @@
 
 如果有其他渠道下载模型，你可以把模型放在目录下，可以自动识别。
 
-> 自己构建的 CPU 版引擎不需要任何额外组件。CUDA 版引擎额外需要 CUDA 12 运行时
+> CPU 版引擎不需要任何额外组件。CUDA 版引擎额外需要 CUDA 12 运行时
 > （`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`，装 CUDA Toolkit 12.x 即可）。
 
-只要引擎（自己写前端、批量跑对局）：按上面的构建步骤编出 `shuyi_engine.exe`，
-协议见 [`protocol/ENGINE_PROTOCOL.md`](protocol/ENGINE_PROTOCOL.md)。
+只要引擎（自己写前端、批量跑对局）：下载 `engine-cpu` / `engine-cuda` 包，或按上面的构建
+步骤自己编出 `shuyi_engine.exe`；协议见 [`protocol/ENGINE_PROTOCOL.md`](protocol/ENGINE_PROTOCOL.md)。
 
 ---
 
@@ -56,6 +60,7 @@
 | `engine/` | `shuyi_engine`：无头引擎，行协议（`random` / `mcts` / `mcts_nn`） |
 | `ui/` | `shuyi.exe`：Win32 界面，不含搜索 |
 | `protocol/` | 协议 v2 与一致性测试 |
+| `numerith_onnx/` | ONNX 分数网络引擎：另一条搜索（目差目标 + PUCT），吃 `.onnx` |
 | `tools/` | 自对弈、锦标赛、证明检查、bench 等开发工具 |
 | `training/` | Python 训练与评测流水线 |
 | `release/` | 打包与发布脚本 |
@@ -85,10 +90,19 @@ tools\build_cuda.bat
 （`SHUYI_CUDA_ROOT` 可改这个位置）。仓库里的 `build-cuda` 是指向该构建树的 junction，
 所以 `../build-cuda` 那套引擎发现和打包脚本照旧。
 
-出安装包（界面包 + 源码包；引擎不打包，用户自己构建）：
+出安装包（界面包 + 两个引擎包 + 源码包）：
 
 ```bash
-python release/build_packages.py --version 1.3 --tag v1.3
+python release/build_packages.py --version 1.4 --tag v1.4
+```
+
+ONNX 引擎（`numerith_onnx/`）单独构建、单独打包，包内不含模型和 ONNX Runtime：
+
+```bash
+cmake -S numerith_onnx -B numerith_onnx/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build numerith_onnx/build -j 8
+python release/build_packages.py --version 1.4 --tag v1.4 --no-ui --no-engine-cpu \
+    --engine-onnx numerith_onnx/build/numerith_onnx_engine.exe
 ```
 
 ## 规则
