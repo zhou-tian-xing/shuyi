@@ -59,7 +59,7 @@ def deadline_exceeded(remaining_seconds, gen_seconds, slack=1.15):
 
 def plan(rate_games_per_s, hours, params_millions=1.03, visits=1024,
          arena_games=100, setup_minutes=15, tail_minutes=12,
-         min_gens=4, max_gens=16, min_games=2000, max_games=4000,
+         min_gens=1, max_gens=16, min_games=3900, max_games=6000,
          train_rate=20000.0, batch=512, replay_gens=2):
     """Return a plan dict; raises ValueError when the window fits nothing."""
     if rate_games_per_s <= 0:
@@ -109,9 +109,20 @@ def plan(rate_games_per_s, hours, params_millions=1.03, visits=1024,
     # Generations are the unit of learning: each one replaces the data with a
     # search run by a better network and adds a step of the ladder.  So spend the
     # window on as many generations as it fits, subject to each one still holding
-    # at least `min_games` games -- few hundred games teach nothing, and 2,000 is
-    # the floor that has been holding up (the 2026-11-25 runs: 2,177 and 4,194
-    # games both improved every generation, 4,194 just bought fewer of them).
+    # at least `min_games` games -- few hundred games teach nothing.
+    #
+    # The floor is in *positions*, because that is what the trainer consumes:
+    # 3,900 games = 203k positions = the per-generation volume of the only run
+    # that gained strength on this shape (b6c96-nopass-20261129a: 196k positions
+    # per generation, six generations, +27.8 -> +54.2 Elo at 512 visits).  It used
+    # 28 passes over that data; this code now uses 8, so cutting the volume too
+    # (the 2,000-game floor that used to live here) would drop the samples seen
+    # per generation by 8.8x.  Measured consequence of doing exactly that on the
+    # 3080 trial of 2026-12-01: 3 generations x 1,520 games x 8 passes = 0.63M
+    # sample-passes per generation, and the arena against the parent model read
+    # 0.367 / 0.433 / 0.367 -- no gain, where the 5.5M-pass generations of the
+    # 2026-11-29 run gained ~9 Elo each.  A window that cannot hold 3,900 games
+    # per generation should run one big generation, not three starved ones.
     # The old rule was "one generation per 90 minutes", which is a description of
     # the last run rather than a reason, and it silently halved the number of
     # model updates when self-play got faster.
@@ -240,11 +251,15 @@ def main(argv=None):
     parser.add_argument("--arena-games", type=int, default=100)
     parser.add_argument("--setup-minutes", type=float, default=15)
     parser.add_argument("--tail-minutes", type=float, default=12)
-    parser.add_argument("--min-gens", type=int, default=4)
+    parser.add_argument("--min-gens", type=int, default=1,
+                        help="floor on generations; the games floor below is the real "
+                             "constraint, and a short window should run one big generation "
+                             "instead of several starved ones")
     parser.add_argument("--max-gens", type=int, default=16)
-    parser.add_argument("--min-games", type=int, default=2000,
-                        help="floor on games per generation; a few hundred teach nothing")
-    parser.add_argument("--max-games", type=int, default=4000,
+    parser.add_argument("--min-games", type=int, default=3900,
+                        help="floor on games per generation (3,900 = 203k positions, "
+                             "the volume the strength-gaining 2026-11-29 run used)")
+    parser.add_argument("--max-games", type=int, default=6000,
                         help="ceiling on games per generation; above it, add a generation")
     parser.add_argument("--train-rate", type=float, default=20000.0)
     parser.add_argument("--replay-gens", type=int, default=2)

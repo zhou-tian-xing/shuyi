@@ -25,10 +25,14 @@ def check(condition, what):
 def test_sizing():
     p = budget.plan(0.58, 10.0, 1.03, 1024)
     check(p["generations"] >= 4, "ten hours must fit at least four generations")
-    check(p["games_per_generation"] >= 2000,
-          f"375-game generations are the failure this exists to stop, got {p['games_per_generation']}")
-    check(p["games_per_generation"] <= 4000,
-          f"above 4,000 games a generation should be split, got {p['games_per_generation']}")
+    # The floor is 3,900 games = ~203k positions per generation, the volume of the
+    # only run that gained strength on this shape.  The 3080 trial of 2026-12-01
+    # used 3 x 1,520 games and gained nothing (arena 0.367/0.433/0.367 against the
+    # parent), so a plan that lands there again is the failure this check names.
+    check(p["games_per_generation"] >= 3900,
+          f"a generation below the 3,900-game floor teaches nothing, got {p['games_per_generation']}")
+    check(p["games_per_generation"] <= 6000,
+          f"above 6,000 games a generation should be split, got {p['games_per_generation']}")
     check(p["optimizer_steps_per_generation"] >= 3000,
           "a generation needs enough gradient steps to move the weights")
     check(p["total_hours"] <= 10.0, "the plan must fit the window")
@@ -38,7 +42,7 @@ def test_sizing():
     # box must get more of them, not just bigger ones.
     fast = budget.plan(1.20, 10.0, 1.03, 1024)
     check(fast["generations"] > p["generations"], "a faster box buys more generations")
-    check(fast["games_per_generation"] >= 2000, "and still at least 2,000 games each")
+    check(fast["games_per_generation"] >= 3900, "and still at least 3,900 games each")
     check(fast["total_positions"] >= p["total_positions"] * 0.8,
           "more generations must not cost most of the data")
 
