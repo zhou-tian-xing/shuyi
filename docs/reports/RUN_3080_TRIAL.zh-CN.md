@@ -9,7 +9,7 @@
 | 问题 | 答案 |
 | --- | --- |
 | 装环境要多久？ | 从裸机到 `import torch` + CUDA 卷积可用约 55 分钟，其中 40 分钟是下载 |
-| 自对弈多快？ | **0.883 局/秒**（b6c96，1024 visits，8 组并发）= 48.8k 次网络评估/秒 |
+| 自对弈多快？ | **0.883 局/秒**（b6c96，1024 visits，8 组并发）= 47.0k 次网络评估/秒 |
 | 训练多快？ | **23.5k 样本/秒**（b6c96，batch 256/512，AMP，数据全在内存） |
 | 走完全流程？ | 是，但**必须先修一个会让每代数据被判为空的 bug**（见 §4） |
 | 两小时试跑买到什么？ | 管线跑通 + 吞吐标定；**棋力没涨**：每代只喂了 79k 局面，是门槛的 0.4 倍（见 §5） |
@@ -88,7 +88,7 @@ logits 差 0.025 是 fp32 的累加顺序差（CUDA 走 im2col+cuBLAS，CPU 走�
 ## 2. 自对弈吞吐：真正的杠杆是"同时在下的局数"
 
 模型 `b6c96-s457407-d4852674`（1.03 M 参数，37 平面，24 维全局量），1024 visits，
-无过手规则，A=0.5。每局约 54 手，所以 1 局 = 约 55,300 次网络评估。
+无过手规则，A=0.5。实测每局 52.1 个局面（1,520 局产 79,192 局面），一局约 53,300 次网络评估。
 
 | 局数 | `--batch-games` | `--groups` | 局/秒 |
 | ---: | ---: | ---: | ---: |
@@ -112,7 +112,8 @@ logits 差 0.025 是 fp32 的累加顺序差（CUDA 走 im2col+cuBLAS，CPU 走�
    就是"同时在下的局数"；局数不够时 GPU 每次都在等一个填不满的小 batch。
 2. **`--groups` 是 2 倍杠杆，但 8 组就到顶。** 64 局时 1 组 0.484、4 组 0.746、8 组
    0.824；128 局 8 组 0.883、12 组反而 0.809（8 个物理核，组数超了就互相抢）。
-3. **0.883 局/秒 = 48.8k 评估/秒**（0.883 × 54 × 1024）。这个数字是后面所有账的基准：
+3. **0.883 局/秒 = 47.0k 评估/秒**（自对弈日志实测 `sims/s=47039`；52.1 局面/局 × 1024 visits）。
+   这个数字是后面所有账的基准：
    自对弈是搜索瓶颈，一次模拟正好一次评估，所以"架构贵几倍"直接等于"局/秒 掉几倍"。
 
 每代 1520 局 → 约 29 分钟自对弈 + 1 分钟训练 + 1 分钟竞技场 ≈ 31 分钟/代。
@@ -262,3 +263,29 @@ transformer 块是"81 token 自注意力（q/k/v/out 独立）+ 2× FFN + post-L
 再决定要不要往 18.6 M 放大。一开始就按外部模型的规模上，在这张卡上是 11 小时一代——
 那是把钱烧在等待上。
 
+
+---
+
+## 7. 复现这台机器（下次照抄）
+
+```bash
+# 1. 系统依赖（裸机没有 cmake/ninja/curl）
+apt-get update && apt-get install -y cmake ninja-build curl python3-venv python3-pip
+
+# 2. torch：镜像 wheel 并行下载 + 只补三个真缺的库，最后跑一次 CUDA 卷积自检
+TORCH_WHEEL_URL='https://mirrors.aliyun.com/pytorch-wheels/cu124/torch-2.4.1%2Bcu124-cp310-cp310-linux_x86_64.whl' \
+PIP_INDEX_URL_EXTRA='https://mirrors.aliyun.com/pypi/simple' \
+SHARED_LIB_SPECS='nvidia-cudnn-cu12==9.1.0.70 nvidia-nccl-cu12==2.20.5 nvidia-cuda-cupti-cu12==12.4.99' \
+    bash training/setup_ubuntu.sh
+
+# 3. 定窗口、起点模型；脚本自己探速、按 3,900 局/代的地板排代
+HOURS=10 MODEL=models/b6c96-s457407-d4852674.bin RUN_NAME=b6c96-nopass-20261202 \
+BATCH_GAMES=16 PLAY_GROUPS='1 4 8' bash training/run_session.sh
+```
+
+`PLAY_GROUPS` 让脚本在真实模型上按 1/4/8 组各探一次速并取最快（本次 8 组），这一步
+花 5 分钟，但它决定整个窗口的规模——用猜的组数会按一半的速度排代。
+
+窗口结束时机器上留下的东西（本次）：`/root/shuyi`（仓库 + `build/` + `.venv`）、
+`/root/shuyi/runs/training/<run>/`（模型、分片、日志、manifest）。分片没有拉回本地
+（一代 79k 局面 = 233 MB），模型和 manifest 已拉回 `runs/training/b6c96-nopass-20261201b/`。
