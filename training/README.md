@@ -835,6 +835,29 @@ CPU MCTS-NN ~100 s/局。所以 512 的表能完整跑前三种，CPU MCTS-NN �
 
 ---
 
+### 2026-12-01 · 训练方法与网络架构：把"仿照 KataGo"这条要求落成清单
+
+用户的批评：这个训练脚本当初说仿照 KataGo，实际写成了 AlphaZero 的最小实现，细节全靠拍脑袋。
+两份清单因此落地，**下次改训练器或改模型结构之前先读它们**：
+
+- [../docs/reports/KATAGO_TRAINING_GAP.zh-CN.md](../docs/reports/KATAGO_TRAINING_GAP.zh-CN.md)
+  ——训练侧。KataGo 有而我们没有的：policy surprise 加权（`policySurpriseDataWeight = 0.5`
+  / `valueSurpriseDataWeight = 0.1`，默认就开）、3 类 value + 交叉熵、短线价值目标（4 个头）、
+  已定局局面降权、policy target pruning、`-max-train-bucket-per-new-data 4`。
+  以及我们自己的实测：**每代 28 遍训练只有第 1 遍在起作用**（val 从 epoch 1 起不降，
+  `val_value` 0.166 → 0.195）、价值目标已经贴着伯努利噪声地板、A 值 65% 撒在 7 个用不到的
+  等价类上。
+- [../docs/reports/NETWORK_ARCH_GAP.zh-CN.md](../docs/reports/NETWORK_ARCH_GAP.zh-CN.md)
+  ——架构侧。我们的 b6c96 和 KataGo 的 b6c96 参数几乎一样（1,031,566 vs 1,027,911），
+  但价值头是"每格 1 通道 + 81 格等权平均"（KataGo 是每格 32 通道 + 三种池化 + 64 宽 MLP），
+  主干没有全局池化块、全局量只在头里，A 条件化应该走分数分布而不是 32 单元的 MLP。
+  分阶段方案 A–F：A（Fixup/预激活，零引擎成本）→ B（头）→ C（gpool）→ D（分数分布/所有权）
+  → E（bottleneck）→ F（transformer）。
+
+一句话结论：**我们的出口比入口窄一个数量级，而且每一代把同一份语料背了 28 遍。**
+
+---
+
 ## 7. 横评结果（2026-11-23，经典规则，本机）
 
 `training/arena.py --games 6 --time 80 --visits 96`，锚点 random = 0，168 局（**预算不统一，已被 9.2 的 512 visits 表取代，仅作历史记录**）：
