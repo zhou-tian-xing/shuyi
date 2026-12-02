@@ -17,6 +17,9 @@ MODEL="${MODEL:?set MODEL to a .bin}"
 GAMES="${GAMES:-200}"
 VISITS="${VISITS:-256}"
 BIN="${BIN:-./build/shuyi_selfplay_gpu}"
+# 额外参数原样透传：真实的自对弈带 --stats/--noise/--dirichlet/--root-k，
+# 而这些会改变每棵树能同时凑出的叶子数，也就是 GPU 等 CPU 的时长。
+EXTRA="${EXTRA:-}"
 [ -f "$MODEL" ] || { echo "no such model: $MODEL"; exit 1; }
 
 for cfg in "$@"; do
@@ -29,6 +32,7 @@ for cfg in "$@"; do
     "$BIN" --mode selfplay --model "$MODEL" --games "$GAMES" --batch-games "$bg" \
         --groups "$groups" --visits "$VISITS" --ruleset nopass --komi 0.5 --opening 2 \
         --temp-moves 12 --temperature 1.0 --seed 5 --chunk 1024 \
+        $EXTRA \
         --out /tmp/bench_selfplay.bin > /tmp/bench_selfplay.log 2>&1
     rc=$?
     end=$(date +%s%N)

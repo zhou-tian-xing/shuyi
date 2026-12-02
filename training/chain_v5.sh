@@ -28,11 +28,21 @@ RUN="${RUN:?set RUN to the run directory, e.g. runs/training/tf2-b4c128nbt-nopas
 BIN="${BIN:-./build/shuyi_selfplay_gpu}"
 PY="${PY:-python}"
 GAMES="${GAMES:-4000}"          # 每代自对弈局数
-# 256 visits：等时下 4,000 局。实测（3080，v5）1,024 visits 的 GPU 占用只有 76%，
-# 256 visits 的四种并发形状都是 94–96%，即后者才是把卡喂饱的设置；4,000 局约 58 分钟。
+# 256 visits：等时下 4,000 局。实测（3080，v5，带 --noise/--dirichlet/--root-k）：
+# 4,000 局用了 75.6 分钟，即 0.88 局/秒、GPU 占用 ~82%。不带噪声的裸测是 1.16 局/秒
+# （94-96%），差的那 24% 是每局手数被压短造成的假象，不能拿来估预算。1,024 visits 时
+# 占用只有 76%；并发形状（batch-games × groups）在 128×8…64×32 之间只差 2%，别再调它。
 VISITS="${VISITS:-256}"
 BATCH_GAMES="${BATCH_GAMES:-64}"
-GROUPS="${GROUPS:-16}"
+GROUPS="${GROUPS:-16}"          # 16 与 32 实测相同（0.795 对 0.791），16 就够喂满
+# 同一个 run 同时只许有一个循环：重复启动会让两个实例抢同一个 shard 路径，把
+# 一代的语料写花，而且两边都会以为自己该训练。（实测踩过一次。）
+LOCK="$RUN/.chain.lock"
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    echo "[$(date '+%F %T')] another chain already holds $LOCK, exiting" | tee -a "$LOG"
+    exit 0
+fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
