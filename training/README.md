@@ -326,6 +326,12 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 - **ownership 逐格监督 + SYSELF6**：`1x1 256→19`，目标是行棋方视角下的终局棋盘（0 空、
   1..9 我方、10..18 对方），交叉熵、`--ownership-weight`。shard 每行 +82 字节
   （3,030 → 3,112 B），写端 `selfplay_gpu.cpp`、读端 `V6_DTYPE`；引擎消费掉这个头但不求值。
+  注意终局棋盘**不是**得分的加总（计分是每格"邻域最大红数−最大黑数"之和），它只是完全
+  决定得分；早期注释写成"分解"是错的，已改。
+- **2026-12-02 服务器验收**（3080）：`v5_parity` 在卡上 8.0e-7 / 9.0e-8 / 1.2e-5；`selfplay_gpu`
+  用 b6c96 下 8 局写出 SYSELF6（413 行、3,112 B/行、终局平均 53.8 个非空格）；`train_resnet
+  --arch nbtft --channels 256 --input-planes 37 --ownership-weight 0.1` 训练 3 epoch 并写出
+  11,618,860 字节的 `SHUYINN5`；`shuyi_engine` `set_model` 后 `genmove red` 出 `c1 1`。
 - **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
   `--attention-blocks` 非零时自动切换，旧的 `b6c96-...` 不变（历史模型按名字索引）。
 - **格式 v5 与 CPU 引擎已打通**（没有用 GPU）：`arch_nbtft.save_v5/load_v5` ↔ `nn_v5.cpp`，

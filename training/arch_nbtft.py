@@ -229,9 +229,11 @@ class OwnershipHead(nn.Module):
 
     Go's ownership head answers "who owns this point at the end", and its job in
     the training signal is the same here: a dense per-cell gradient that points
-    straight at the thing the value head has to summarise.  It goes one step
-    further because in this game the number on a cell is what that cell is worth,
-    so the head is the score decomposed rather than a proxy for it.
+    straight at the thing the value head has to summarise.  In this game the
+    cell's final number is what the scoring rule reads (each cell scores the
+    highest red number in its 5-cell neighbourhood minus the black one), so the
+    final board determines the score -- it is not the score summed, and an
+    earlier comment here said it was.
 
     Training only.  The engine reads the weights and never runs them (KataGo
     ships auxiliary heads the search ignores, for the same reason).

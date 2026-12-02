@@ -645,9 +645,12 @@ def augment_batch(x, policy, mask, generator=None):
 def ownership_targets(data):
     """Per-cell classes from the final board, in the mover's frame.
 
-    Go's ownership head answers "who ends up owning this point"; in this game the
-    stronger question is "what number ends up on this cell", because the final
-    board *is* the score decomposed.  Class 0 is an empty cell, 1..9 a stone of
+    Go's ownership head answers "who ends up owning this point".  Here the
+    analogue is "what number ends up on this cell".  The final board does *not*
+    sum to the score -- Position::evaluateCell scores each cell as (highest red
+    number among the cell and its four neighbours) minus the black one, and the
+    total is the sum of those -- but the final board determines that score
+    completely, which is what makes it a dense, per-cell view of the outcome.  Class 0 is an empty cell, 1..9 a stone of
     the side to move with that number, 10..18 the opponent's.  Mover-relative so
     the target agrees with the value and score heads, which are also relative.
     """
@@ -659,7 +662,7 @@ def ownership_targets(data):
     theirs = relative < 0
     classes[mine] = relative[mine]
     classes[theirs] = 9 + (-relative[theirs])
-    return torch.from_numpy(classes)
+    return torch.from_numpy(classes).long()
 
 
 def split_by_game(data, val_fraction, seed):

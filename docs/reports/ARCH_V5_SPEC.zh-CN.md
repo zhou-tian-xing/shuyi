@@ -264,8 +264,10 @@ logits/value/score。
 
 ## 9. ownership（逐格监督）+ SYSELF6：已实现
 
-围棋模型的 ownership 头给主干的是**稠密逐格梯度**，而且直接指向终局。数弈的对应物更直接：
-终局每格的数字决定得分，所以"预测终局每格的数字"既是 ownership 又是分数的分解。
+围棋模型的 ownership 头给主干的是**稠密逐格梯度**，而且直接指向终局。数弈的对应物是
+"预测终局每格的数字"。注意它**不是**得分的加总：`Position::evaluateCell` 对每格算
+（本格与四邻中最大的红数 − 最大的黑数），总分是这 81 个格子分之和。但终局棋盘**完全决定**
+这个分数，所以它仍然是一个稠密、逐格、直指结果的监督信号。
 
 - **目标**：每格 19 类 —— 0 空格、1..9 我方的号、10..18 对方的号，按**行棋方视角**（与
   value/score 同框）。来自 SYSELF6 的终局棋盘。
@@ -274,6 +276,8 @@ logits/value/score。
 - **引擎**：读到 fb 位后**消费掉但不求值**（KataGo 对辅助头同样处理）；parity 的
   "trailing bytes" 检查保证消费的长度正确。
 - **数据**：`SYSELF6` 每行 +82 字节（终局 81 格 + 1 字节预留），行宽 **3,030 → 3,112 B**。
+  2026-12-02 在 3080 上验过：8 局 / 64 visits 产出 413 行、3,112 B/行，`finalBoard` 每行平均
+  53.8 个非空格（= 54 手全下完），ownership 目标覆盖 0..18 全部 19 类。
   写端 `tools/selfplay/selfplay_gpu.cpp`，读端 `training/train_resnet.py` 的 `V6_DTYPE`，
   `training/train_resnet.py: test_v6_row_layout_matches_the_cpp_writer` 按写端的字节顺序
   逐字段构造一行再读回来，两端任一边改字段都会在这里红。

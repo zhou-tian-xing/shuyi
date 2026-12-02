@@ -550,9 +550,10 @@ struct Sample {
     // The search's root value at this position, from the mover's perspective.
     // v5 only: v4 shards simply have no such field.
     float rootValue = 0.5f;
-    // v6: the board the game actually ended on.  It is the target of the
-    // per-cell ownership head, and in this game it is also the score
-    // decomposed: the final number on a cell is what that cell is worth.
+    // v6: the board the game actually ended on, the target of the per-cell
+    // ownership head.  The final board determines the score (each cell scores
+    // its neighbourhood's highest red number minus the black one) but does not
+    // sum to it.
     // 81 bytes, signed like `board` (positive = Red).
     std::array<std::int8_t, kCells> finalBoard{};
     // KL(target || root prior) at this position.  Used to decide how many times
