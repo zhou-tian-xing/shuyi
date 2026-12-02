@@ -39,6 +39,7 @@
 | [reports/NUMERITH_ONNX_MODEL.zh-CN.md](reports/NUMERITH_ONNX_MODEL.zh-CN.md) | 外部 ONNX 模型（tf3-b7c192nbt，18.6M）解构、6–0 对局记录、该抄什么 |
 | [reports/KATAGO_TRAINING_GAP.zh-CN.md](reports/KATAGO_TRAINING_GAP.zh-CN.md) | 训练方法 vs KataGo：八处缺失、我们自己的实测、待办清单 |
 | [reports/NETWORK_ARCH_GAP.zh-CN.md](reports/NETWORK_ARCH_GAP.zh-CN.md) | 网络架构 vs KataGo：逐层对照、五处缺陷、transformer/bottleneck 分阶段方案 |
+| [reports/ARCH_V5_SPEC.zh-CN.md](reports/ARCH_V5_SPEC.zh-CN.md) | 下一代架构 v5 规格：4 nbt + 2 attention 256/128、价值出口 3 路池化、47 层、格式与引擎改动清单 |
 | [reports/LADDER_512.zh-CN.md](reports/LADDER_512.zh-CN.md) | 512 visits 阶梯：按不确定度分配局数、两表对比、断开图的坑 |
 | [reports/RUN_20261127A.zh-CN.md](reports/RUN_20261127A.zh-CN.md) | 修复后首轮 4 代：提升只在 512/1024 visits 显现，64 visits 几乎不动 |
 | [reports/SCALING_ANALYSIS.zh-CN.md](reports/SCALING_ANALYSIS.zh-CN.md) | 变慢归因：数据量–Elo 曲线、两轮对比、已修的三处训练缺陷、容量对照方案 |

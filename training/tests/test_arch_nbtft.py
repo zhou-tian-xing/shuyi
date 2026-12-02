@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""The v5 trunk must keep the shape the cost model was computed for.
+
+The architecture was chosen against a measured number: a layer costs about 5%
+of self-play throughput, so 60 layers is ~2.6x the shipping trunk's 21.  A
+block added here or a head widened there silently moves that ratio, and the
+first place it would show up is a paid window that produces half the
+generations it was budgeted for.  These tests pin the count, the parameter
+budget and the output contract.
+"""
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import arch_nbtft as arch  # noqa: E402
+
+
+def small():
+    """One block of each kind: the same code path at a test-sized cost."""
+    return arch.NbtftNet(channels=32, mid=16, trunk=("nbt", "tf", "nbt"), heads=4)
+
+
+def test_production_shape_costs_what_was_budgeted():
+    net = arch.NbtftNet()
+    params = sum(p.numel() for p in net.parameters())
+    assert 2.4e6 < params < 2.8e6, f"{params} parameters, the arm was sized at 2.59M"
+    # 46 against 21 for the shipping trunk, which is the ~2.4x throughput
+    # assumption.  The budget is 50; a block added without re-running the
+    # bench is how a window quietly halves its generations.
+    assert arch.layer_count(net) <= 50, arch.layer_count(net)
+    macs = arch.macs_per_eval(net)
+    assert 150e6 < macs < 260e6, f"{macs} MAC per evaluation"
+
+
+def test_forward_matches_the_trainer_contract():
+    net = small().eval()
+    with torch.no_grad():
+        logits, value, score = net(torch.zeros(3, arch.PLANES, 9, 9), torch.zeros(3, arch.GLOBALS))
+    assert logits.shape == (3, arch.POLICY)
+    assert value.shape == (3,) and score.shape == (3,)
+    assert torch.all((value > 0) & (value < 1))
+    assert torch.all(score.abs() <= 1.0)
+
+
+def test_the_score_head_rides_on_the_shared_value_hidden_layer():
+    net = small()
+    assert net.value_head.out.in_features == net.value_head.score.in_features
+    assert net.value_head.fc1.in_features == 3 * arch.VALUE_CHANNELS + arch.GLOBALS
+
+
+def test_relative_bias_indexes_row_and_column_offsets():
+    index_r, index_c = arch.relative_bias_index(9, 9)
+    # Token i is (i // 9, i % 9); entry [i * 81 + j] is the offset for pair (i, j).
+    assert int(index_r[0]) == 8                   # (0,0): dr = 0 -> offset h-1
+    assert int(index_c[8 * 81 + 0]) == 16         # col 8 vs col 0: dc = +8
+    assert int(index_c[0 * 81 + 8]) == 0          # col 0 vs col 8: dc = -8
+    assert int(index_r[80 * 81 + 0]) == 16        # row 8 vs row 0: dr = +8
+    assert index_r.numel() == index_c.numel() == 81 * 81
+
+
+def test_attention_block_gathers_a_bias_of_the_right_shape():
+    block = arch.AttentionBlock(32, heads=4).eval()
+    with torch.no_grad():
+        out = block(torch.zeros(2, 32, 9, 9))
+    assert out.shape == (2, 32, 9, 9)
+    assert block.bias.shape == (4, 17, 17)
+    assert block.index_r.numel() == 81 * 81
+
+
+def test_every_parameter_gets_a_gradient():
+    """A head that is built but never called is the classic silent dud."""
+    net = small()
+    logits, value, score = net(torch.randn(2, arch.PLANES, 9, 9), torch.randn(2, arch.GLOBALS))
+    (logits.sum() + value.sum() + score.sum()).backward()
+    missing = [name for name, p in net.named_parameters() if p.grad is None]
+    assert not missing, f"no gradient: {missing}"
+
+
+def test_globals_reach_the_trunk_and_not_only_the_heads():
+    net = small().eval()
+    x = torch.zeros(2, arch.PLANES, 9, 9)
+    with torch.no_grad():
+        first = net.trunk_features(x, torch.zeros(2, arch.GLOBALS))
+        second = net.trunk_features(x, torch.ones(2, arch.GLOBALS) * 3)
+    assert not torch.allclose(first, second)
+
+
+def test_fixed_scale_init_keeps_the_trunk_off_the_rails():
+    """Without BatchNorm this is the only thing holding the activation scale.
+
+    Too small and the six residual branches sum to noise; too large and Mish
+    saturates.  A factor-of-ten band is loose enough not to be a tuning knob
+    and tight enough to catch an init that was silently skipped.
+    """
+def test_fixed_scale_init_keeps_the_trunk_off_the_rails():
+    """Without BatchNorm this is the only thing holding the activation scale.
+
+    Too small and the residual branches sum to noise; too large and Mish
+    saturates.  A factor-of-ten band is loose enough not to be a tuning knob
+    and tight enough to catch an init that was silently skipped.
+
+    Train mode on purpose: the two head BNs start with running_mean=0,
+    running_var=1, so in eval mode they are the identity on a vector whose
+    real scale is whatever the trunk produced.  What has to be right at step 0
+    is the state the trainer starts in, and that is the batch-statistic path.
+    """
+    net = arch.fixed_scale_init(arch.NbtftNet())
+    x = torch.randn(8, arch.PLANES, 9, 9)
+    g = torch.randn(8, arch.GLOBALS)
+    h = net.trunk_features(x, g)
+    with torch.no_grad():
+        logits, value, score = net(x, g)
+    assert torch.isfinite(h).all() and torch.isfinite(logits).all()
+    std = float(h.std())
+    assert 0.5 < std < 3.0, f"trunk activation std {std}"
+    # A fresh net knows nothing: value near 0.5, policy near uniform, no score.
+    assert torch.all((value > 0.35) & (value < 0.65)), value
+    assert float(logits.std()) < 1.0, "fresh policy is not near uniform"
+    assert float(score.abs().mean()) < 0.3, score
