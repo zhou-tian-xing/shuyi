@@ -1,0 +1,180 @@
+#!/bin/bash
+# 无人值守的代际循环：自对弈 -> 训练 -> 与上一代对局 -> 按胜负决定是否晋级。
+#
+# 为什么要有这个脚本：一次代际 = 自对弈 82 分钟 + 训练 7 分钟 + 对局 26 分钟，
+# 而人只在两端。中途断掉（本机休眠、SSH 断开）会让链条停在半路，所以整个循环
+# 必须在服务器上自己跑完，产物落在 runs/ 的规范布局里（见 runs/README.md）。
+#
+# 用法（服务器上）：
+#   RUN=runs/training/tf2-b4c128nbt-nopass-20261203 \
+#   START_MODEL=runs/.../gen_002/models/tf2-b4c128nbt-s051872-d1481662.bin \
+#   DEADLINE="2026-12-03 10:11" nohup bash training/chain_v5.sh >> /root/logs/chain.log 2>&1 &
+#
+# 每一代的产物：
+#   gen_XXX/selfplay/shard_000.bin     这一代自对弈出的语料
+#   gen_XXX/selfplay.log               自对弈的参数与目标统计
+#   gen_XXX/train.log                  训练日志
+#   gen_XXX/train_metrics.csv          每 epoch 的指标
+#   gen_XXX/models/<prefix>-s<steps>-d<data>.bin   规范命名的模型
+#   gen_XXX/arena_vs_parent.log        与上一代的对局原始输出
+#   gen_XXX/result.json                晋级判定
+# 当前最优模型的指针：<run>/current.txt
+set -u
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO" || exit 1
+
+RUN="${RUN:?set RUN to the run directory, e.g. runs/training/tf2-b4c128nbt-nopass-20261203}"
+BIN="${BIN:-./build/shuyi_selfplay_gpu}"
+PY="${PY:-python}"
+GAMES="${GAMES:-1520}"          # 每代自对弈局数
+VISITS="${VISITS:-1024}"        # 自对弈每步访问数
+BATCH_GAMES="${BATCH_GAMES:-128}"
+GROUPS="${GROUPS:-8}"
+ARENA_GAMES="${ARENA_GAMES:-400}"
+ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
+ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
+EPOCHS="${EPOCHS:-8}"
+LR="${LR:-2e-5}"
+MIN_LR="${MIN_LR:-2e-6}"
+PROMOTE="${PROMOTE:-0.50}"       # 候选代至少赢到这个分数才替换当前模型
+KOMI="${KOMI:-0.5}"
+RULESET="${RULESET:-nopass}"
+DEADLINE="${DEADLINE:-}"         # "YYYY-MM-DD HH:MM"；空 = 不限（只跑 GEN_LIMIT 代）
+GEN_LIMIT="${GEN_LIMIT:-0}"      # 0 = 不限
+COST="${COST:-7800}"             # 一代预计秒数，留给截止时间的余量判断
+GPU_PATTERN="${GPU_PATTERN:-shuyi_selfplay_gpu}"
+
+mkdir -p "$RUN"
+LOG="$RUN/chain.log"
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
+
+# ---------- 起始模型 ----------
+CURRENT="${START_MODEL:-}"
+if [ -z "$CURRENT" ] && [ -f "$RUN/current.txt" ]; then
+    CURRENT="$(cat "$RUN/current.txt")"
+fi
+if [ -z "$CURRENT" ]; then
+    CURRENT="$(ls -t "$RUN"/gen_*/models/*.bin 2>/dev/null | head -1)"
+fi
+[ -n "$CURRENT" ] && [ -f "$CURRENT" ] || { log "no start model under $RUN"; exit 1; }
+echo "$CURRENT" > "$RUN/current.txt"
+log "start from $CURRENT"
+
+deadline_ts=0
+if [ -n "$DEADLINE" ]; then
+    deadline_ts=$(date -d "$DEADLINE" +%s) || { log "bad DEADLINE: $DEADLINE"; exit 1; }
+fi
+
+# 序号从已有的最大 gen_XXX 往后接
+next_index() {
+    local last
+    last=$(ls -d "$RUN"/gen_[0-9][0-9][0-9] 2>/dev/null | sed 's|.*/gen_||' | sort -n | tail -1)
+    if [ -z "$last" ]; then echo 0; else echo $((10#$last + 1)); fi
+}
+
+# 名字里的累计计数：s<steps>-d<data>
+parse_s() { basename "$1" | sed -n 's/.*-s\([0-9]*\)-d[0-9]*\.bin/\1/p'; }
+parse_d() { basename "$1" | sed -n 's/.*-d\([0-9]*\)\.bin/\1/p'; }
+parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
+
+# 等 GPU 空出来（上一段可能还在跑对局）
+while pgrep -f "$GPU_PATTERN" >/dev/null 2>&1; do
+    log "gpu busy, waiting"
+    sleep 60
+done
+
+source .venv/bin/activate 2>/dev/null || true
+
+index=$(next_index)
+made=0
+while :; do
+    if [ "$GEN_LIMIT" -gt 0 ] && [ "$made" -ge "$GEN_LIMIT" ]; then
+        log "reached GEN_LIMIT=$GEN_LIMIT"; break
+    fi
+    if [ "$deadline_ts" -gt 0 ]; then
+        now=$(date +%s)
+        if [ $((now + COST)) -ge "$deadline_ts" ]; then
+            log "deadline: a new generation would end after $DEADLINE"
+            break
+        fi
+    fi
+
+    gen=$(printf 'gen_%03d' "$index")
+    dir="$RUN/$gen"
+    mkdir -p "$dir/selfplay" "$dir/models"
+    log "=== $gen begins, parent $(basename "$CURRENT")"
+
+    # 1. 自对弈
+    if ! "$BIN" --mode selfplay --model "$CURRENT" \
+        --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$GROUPS" --stats \
+        --ruleset "$RULESET" --opening 2 --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
+        --visits "$VISITS" --root-k 32 --top-k 16 --noise 0.25 --dirichlet 0.3 \
+        --surprise-weight 0.5 --chunk 1024 --seed "$((20261203 + index))" \
+        --out "$dir/selfplay/shard_000.bin" > "$dir/selfplay.log" 2>&1; then
+        log "$gen self-play failed, see $dir/selfplay.log"; exit 1
+    fi
+    if [ ! -s "$dir/selfplay/shard_000.bin" ]; then
+        log "$gen produced no shard"; exit 1
+    fi
+    rows=$(( ($(stat -c %s "$dir/selfplay/shard_000.bin") - 64) / 3112 ))
+    log "$gen self-play done: $rows positions"
+
+    # 2. 训练：上一代 + 这一代的语料（replay 两代），热启动并冻结折叠的 BN
+    prev_dir=$(dirname "$(dirname "$CURRENT")")
+    prev_shard="$prev_dir/selfplay/shard_000.bin"
+    data=( "$dir/selfplay/shard_000.bin" )
+    if [ -f "$prev_shard" ]; then data=( "$prev_shard" "${data[@]}" ); fi
+    if ! "$PY" training/train_resnet.py \
+        --data "${data[@]}" --init-model "$CURRENT" --freeze-bn \
+        --arch nbtft --channels 256 --mid 128 --heads-nbt 8 --trunk nbt,tf,nbt,nbt,tf,nbt \
+        --input-planes 37 --ruleset "$RULESET" --epochs "$EPOCHS" --batch 512 \
+        --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
+        --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
+        --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
+        --a-values "$KOMI,1.5,-0.5" --amp \
+        --out "$dir/candidate.bin" --checkpoint "$dir/candidate_last.pt" \
+        --log-csv "$dir/train_metrics.csv" > "$dir/train.log" 2>&1; then
+        log "$gen training failed, see $dir/train.log"; exit 1
+    fi
+
+    # 3. 规范命名（累计 s/d）
+    per=$(grep -o 'step [0-9]*/[0-9]*' "$dir/train.log" | head -1 | sed 's|.*/||')
+    samples=$(head -1 "$dir/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+    prev_s=$(parse_s "$CURRENT"); prev_d=$(parse_d "$CURRENT"); prefix=$(parse_prefix "$CURRENT")
+    [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$gen cannot derive s/d"; exit 1; }
+    new_s=$((prev_s + EPOCHS * per))
+    new_d=$((prev_d + samples))
+    name=$(printf '%s-s%06d-d%06d.bin' "$prefix" "$new_s" "$new_d")
+    mv -f "$dir/candidate.bin" "$dir/models/$name"
+    log "$gen trained: $name (val $(grep -o 'val=[0-9.]*' "$dir/train.log" | tail -1))"
+
+    # 4. 与上一代对局（512 visits，排行榜口径）
+    if ! "$BIN" --mode match --model "$dir/models/$name" --model-b "$CURRENT" \
+        --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
+        --ruleset "$RULESET" --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 \
+        > "$dir/arena_vs_parent.log" 2>&1; then
+        log "$gen arena failed, see $dir/arena_vs_parent.log"; exit 1
+    fi
+    score=$(sed -n 's/.*"score_a": \([0-9.]*\).*/\1/p' "$dir/arena_vs_parent.log" | tail -1)
+    [ -n "$score" ] || { log "$gen no score in arena log"; exit 1; }
+
+    # 5. 晋级判定
+    parent_name=$(basename "$CURRENT")
+    promoted=false
+    if awk -v s="$score" -v p="$PROMOTE" 'BEGIN { exit !(s >= p) }'; then
+        promoted=true
+        CURRENT="$dir/models/$name"
+        echo "$CURRENT" > "$RUN/current.txt"
+    fi
+    printf '{"gen": "%s", "model": "%s", "parent": "%s", "score_a": %s, "promoted": %s, "rows": %s, "games": %s, "visits": %s, "arena_visits": %s, "time": "%s"}\n' \
+        "$gen" "$name" "$parent_name" \
+        "$score" "$promoted" "$rows" "$GAMES" "$VISITS" "$ARENA_VISITS" "$(date '+%F %T')" \
+        >> "$RUN/generations.jsonl"
+    log "$gen result: score_a=$score promoted=$promoted"
+
+    made=$((made + 1))
+    index=$((index + 1))
+done
+
+log "chain finished after $made generation(s); current model: $CURRENT"

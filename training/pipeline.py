@@ -413,6 +413,12 @@ def train(args, gen_dir, gen, shards, init_model):
         cmd.append("--no-amp")
     if init_model is not None and Path(init_model).exists() and not args.train_from_scratch:
         cmd += ["--init-model", str(init_model)]
+        # A v5 file carries BatchNorm folded into (weight, bias); model.train()
+        # would normalise by batch statistics on top of that and overwrite the
+        # stats that encode the fold.  Every generation warm starts, so every
+        # generation has to keep the fold.
+        if args.arch == "nbtft":
+            cmd.append("--freeze-bn")
     if args.resume and checkpoint.exists():
         cmd += ["--resume", str(checkpoint)]
     run_command(cmd, gen_dir / "logs" / "train.log", args.dry_run)

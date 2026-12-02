@@ -683,6 +683,21 @@ def lr_at(step, total_steps, base_lr, min_lr, warmup_steps):
     return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
+def keep_bn_folded(model):
+    """Undo model.train() for BatchNorm after a warm start.
+
+    load_v5 folds BatchNorm into (weight, bias) and resets the running stats to
+    (0, 1-eps).  In eval mode that reproduces the parent exactly.  In train mode
+    the layer would normalise by batch statistics *and* divide by the sigma that
+    is already inside weight, then overwrite the running stats with statistics of
+    that broken forward.  Putting the BN layers back in eval mode keeps the
+    parent's affine intact while the surrounding weights keep training.
+    """
+    for module in model.modules():
+        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+            module.eval()
+
+
 @torch.no_grad()
 def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight):
     model.eval()
@@ -734,6 +749,18 @@ def main(argv=None):
     parser.add_argument("--summary", default="", help="final metrics .json")
     parser.add_argument("--log-csv", default="", help="per-epoch metrics .csv")
     parser.add_argument("--init-model", default="", help="warm start from .bin")
+    # A folded v5 file stores BatchNorm as a single affine: weight holds
+    # gamma/sqrt(var+eps), bias holds beta - mean*weight, and the running stats
+    # are set to (0, 1-eps) so that eval mode reproduces exactly that affine.
+    # model.train() then throws the affine away: it normalises by the *batch*
+    # statistics on top of the already-divided weight, and it overwrites the
+    # (0, 1-eps) running stats in the very same step.  The measured symptom is
+    # a first-batch loss of 5.9-12.3 where the parent should sit at ~3.0, and a
+    # one-epoch no-op run (lr 1e-9) that lands at 5.4 where the parent was 3.04.
+    # Keeping BatchNorm in eval mode makes the training forward identical to the
+    # deployed one, which is what a warm start means.
+    parser.add_argument("--freeze-bn", action="store_true",
+                        help="warm start: keep BatchNorm folded (eval mode, no stat updates)")
     parser.add_argument("--resume", default="", help="resume from .pt")
     parser.add_argument("--channels", type=int, default=32)
     parser.add_argument("--blocks", type=int, default=4)
@@ -898,6 +925,9 @@ def main(argv=None):
         else:
             load_bin(model, args.init_model)
         print(f"warm start: {args.init_model}", flush=True)
+    if args.freeze_bn and not args.init_model:
+        raise SystemExit("--freeze-bn only makes sense with --init-model: there is "
+                         "no folded BatchNorm to keep before a warm start")
     optimizer = torch.optim.Adam(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
     )
@@ -978,6 +1008,8 @@ def main(argv=None):
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
+        if args.freeze_bn:
+            keep_bn_folded(model)
         draw_a(epoch)
         order = train_idx[torch.randperm(len(train_idx), generator=torch.Generator().manual_seed(args.seed + epoch))]
         total_loss = 0.0
