@@ -301,6 +301,50 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 
 ## 6. 改进记录
 
+### 2026-12-03 · 热启动会毁掉折叠的 BatchNorm（这一条让每代少涨约 100 ELO）
+
+v5 文件把 BN 折进 `(weight, bias)`，running stats 写成 `(0, 1-eps)`；`load_v5` 原样还原，
+**eval 模式**下正好复现父模型。问题出在训练：`train_resnet.py` 每 epoch 调 `model.train()`，
+
+1. BN 改用 batch 统计再归一化一次，而 `weight` 里已经含 1/σ —— **除了两次 σ**，前向当场崩；
+2. 同一步里这些崩掉的统计量**覆盖**了 running stats —— 而那正是"折叠"本身。
+
+症状与证据（都是实测，不是推断）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 导出文件 vs `.pt` 检查点 | state 差 0，logits 差 1e-5（导出没坏） |
+| save→load 往返 | state 差 0.0，输出差 0.0（读写没坏） |
+| 载入 bootstrap 模型、在**它自己训练过的数据**上评估 | policy CE 11.53 / top1 9.2%（比随机 6.59 还差） |
+| 载入 g1 在 bootstrap+gen1 上（训练时 val 3.04） | val 5.44 |
+| 探针：lr=1e-9（不更新权重），跑 1 epoch | val 5.44 —— 权重没动精度自己掉了 |
+| 热启动后第一个 batch 的 loss | 5.9–12.3（父模型应在 ~3.0） |
+
+修法是 `--freeze-bn`：`model.train()` 之后把 BN 模块放回 eval（只用载入的仿射、不更新统计）。
+同一代、同一份数据、同一个父模型，只差这个开关：**0.4075 → 0.7025**（400 局 @512 visits）。
+
+**连带作废的旧结论**：`run_session.sh` 里"lr 2e-4 热启动掉 53 ELO、所以只能用 2e-5"那条实测，
+测的是一个 BN 已经崩掉的网络 —— 高 lr 只是让它崩得更快。学习率需要重测，别再把 2e-5 当铁律。
+
+### 2026-12-03 · 无人值守的代际循环：`training/chain_v5.sh`
+
+一次代际 = 自对弈 82 分钟 + 训练 7 分钟 + 对局 26 分钟，人只在两端；机器比会话活得久，所以循环
+放在服务器上自己跑：
+
+```
+RUN=runs/training/<arch>-<ruleset>-<date> DEADLINE="2026-12-03 10:11" \
+  nohup bash training/chain_v5.sh >> /root/logs/chain_run.log 2>&1 &
+```
+
+每代做四件事，产物按 `runs/README.md` 落盘：自对弈（`gen_XXX/selfplay/shard_000.bin`）→
+热启动训练（`--freeze-bn`，数据 = 上一代 + 这一代）→ 与上一代对局（**512 visits**，400 局，
+进排行榜口径）→ 候选代 `score_a >= 0.50` 才替换 `current.txt`。累计 `s`/`d` 从**父模型文件名**
+里读出来再相加，所以名字始终是链的累计值，不需要额外的账本。每代一行写进
+`<run>/generations.jsonl`，人回来后只看这个文件就知道夜里涨了多少。
+
+截止时间是硬约束：`COST` 默认 7,800 秒，若"现在 + 一代"会超过 `DEADLINE` 就不再开新的一代，
+宁可少跑一代也不跑半代。
+
 ### 2026-12-02 · 下一代架构 v5：nbt + attention，以及两条被推翻的旧结论
 
 规格见 [docs/reports/ARCH_V5_SPEC.zh-CN.md](../docs/reports/ARCH_V5_SPEC.zh-CN.md)，网络在
