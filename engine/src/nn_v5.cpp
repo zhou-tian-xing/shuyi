@@ -360,9 +360,52 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     return true;
 }
 
-NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const {
-    NbtftOutput out;
-    if (!loaded_) return out;
+NbtftWeights NbtftNet::weights() const {
+    NbtftWeights out;
+    out.stemW = stemW_;
+    out.stemScale = stemScale_;
+    out.stemBias = stemBias_;
+    out.stemGlobalW = stemGlobalW_;
+    out.stemGlobalB = stemGlobalB_;
+    for (const NbtBlock& block : nbt_) {
+        NbtftWeights::Nbt copy;
+        copy.downW = block.downW; copy.downB = block.downB;
+        copy.conv1W = block.conv1W; copy.conv1B = block.conv1B;
+        copy.conv2W = block.conv2W; copy.conv2B = block.conv2B;
+        copy.upW = block.upW; copy.upB = block.upB;
+        out.nbt.push_back(std::move(copy));
+    }
+    for (const AttentionBlock& block : attn_) {
+        NbtftWeights::Attn copy;
+        copy.globW = block.globProjW; copy.globB = block.globProjB;
+        copy.ln1G = block.ln1Gamma; copy.ln1B = block.ln1Beta;
+        copy.ln2G = block.ln2Gamma; copy.ln2B = block.ln2Beta;
+        copy.qW = block.qW; copy.qB = block.qB;
+        copy.kW = block.kW; copy.kB = block.kB;
+        copy.vW = block.vW; copy.vB = block.vB;
+        copy.outW = block.outW; copy.outB = block.outB;
+        copy.ff1W = block.ff1W; copy.ff1B = block.ff1B;
+        copy.ff2W = block.ff2W; copy.ff2B = block.ff2B;
+        copy.relBias = block.relBias;
+        out.attn.push_back(std::move(copy));
+    }
+    out.polScale = policyScale_; out.polBias = policyBias_;
+    out.polCellW = policyCellW_; out.polCellB = policyCellB_;
+    out.polGlobW = policyGlobInW_; out.polGlobB = policyGlobInB_;
+    out.polMixScale = policyMixScale_; out.polMixBias = policyMixBias_;
+    out.polOutW = policyOutW_; out.polOutB = policyOutB_;
+    out.polDigitW = policyDigitW_; out.polDigitB = policyDigitB_;
+    out.valScale = valueScale_; out.valBias = valueBias_;
+    out.valConvW = valueConvW_; out.valConvB = valueConvB_;
+    out.valZnScale = valueZnScale_; out.valZnBias = valueZnBias_;
+    out.valFc1W = valueFc1W_; out.valFc1B = valueFc1B_;
+    out.valOutW = valueOutW_; out.valOutB = valueOutB_;
+    out.valScoreW = valueScoreW_; out.valScoreB = valueScoreB_;
+    return out;
+}
+
+void NbtftNet::trunkFeatures(const float* planes, const float* globals, float* out) const {
+    if (!loaded_) return;
     Scratch& s = scratch();
     const int C = channels_;
     const int M = mid_;
@@ -534,6 +577,18 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
             }
         }
     }
+    std::copy(s.a.begin(), s.a.begin() + static_cast<std::size_t>(C) * kPlane, out);
+}
+
+NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const {
+    NbtftOutput out;
+    if (!loaded_) return out;
+    Scratch& s = scratch();
+    const int C = channels_;
+    thread_local std::vector<float> trunk;
+    trunk.resize(static_cast<std::size_t>(C) * kPlane);
+    trunkFeatures(planes, globals, trunk.data());
+    std::copy(trunk.begin(), trunk.end(), s.a.begin());
 
     // ---- policy head -------------------------------------------------------
     s.b.resize(static_cast<std::size_t>(C) * kPlane);

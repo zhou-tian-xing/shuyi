@@ -226,6 +226,43 @@ CPU 参考实现 `engine/src/nn.cpp` 现在只有：`conv3x3`(带 bias)、`conv1
 无法折进任何东西，必须实现。CPU 与 CUDA 的数值必须一致，用 `selfplay --mode parity` 比对
 logits/value/score。
 
+### 5.2 CUDA 后端（已实现，2026-12-02）
+
+`engine/src/nn_cuda_v5.cu`：stem 5×5 走 im2col+cuBLAS，nbt 块同理，注意力用三个按 token 的
+GEMM 加两个按 (batch, head) 的批量 GEMM，其余是小 kernel。权重由 `NbtftNet::weights()` 一次性
+上传，之后每次前向只做一次 host→device 和三次 device→host 拷贝。
+
+**逐值对齐**（3080，同一份 `SHUYINN5` 文件，CPU 参考 vs CUDA）：
+
+| batch | policy | value | score(点) |
+|---:|---:|---:|---:|
+| 16 | 2.15e-3 | 3.98e-4 | 3.21e-2 |
+| 64 | 3.25e-3 | 4.50e-4 | 4.10e-2 |
+| 128 | 3.21e-3 | 5.02e-4 | 4.02e-2 |
+
+单块模型是 6e-5，六个块累积到 3e-3 —— 这是 TF32（10 位尾数）的量级，不是逻辑错误。工具
+`tools/research/nn_v5_bench.cpp` 同时给出吞吐，并把阈值写死成上面这些量级。
+
+**吞吐**（同一张 3080，GPU 空闲时）：
+
+| batch | CUDA 引擎 evals/s | torch 前向 evals/s | 比值 |
+|---:|---:|---:|---:|
+| 16 | 8,899 | 3,220 | **2.8× 快** |
+| 64 | 11,755 | 13,108 | 0.90× |
+| 128 | 12,709 | 15,716 | 0.81× |
+
+小 batch 反而更快是因为 torch 那条路每次调用有固定开销。按 b6c96 自对弈实测 47k evals/s 折算，
+v5 一代 1,520 局约 **100 分钟**（原估计 77 分钟，偏乐观）。
+
+**过程中修掉的 8 个真 bug**，都是"能跑、数值不对"：GEMM 操作数顺序（cuBLAS 报参数 10 非法）、
+im2col 布局与操作数不匹配、注意力的 Q/K 顺序（列主序下要让一个 query 的 81 个 key 连续）、
+漏掉 1/√unit 缩放（softmax 变尖，看起来像"网络差"而不是 bug）、`attended` 的转置、
+attention 块的残差被当成增量叠加（trunk 正好 2 倍）、value MLP 的 hidden 布局、
+trunk 被头的原地归一化覆盖、以及 `blockSum` 缺一个 `__syncthreads`。
+
+**还没做**：`selfplay_gpu` 只认 `CudaPolicyValueNet`，所以 v5 还不能自己产数据。要接的是
+`ModelEvaluator` 那一层——把 `CudaNbtftNet` 包成同样的批量接口，`--model` 按魔数分派。
+
 ## 6. 工作顺序
 
 | # | 内容 | 需要卡吗 |

@@ -41,6 +41,28 @@ struct NnOverride;
 // as (scale, bias) -- the folded affine -- so the forward pass here applies one
 // multiply-add and never looks at running statistics.
 
+// The weights, copied out of a loaded NbtftNet in the order they are stored.
+// The CUDA backend uploads from this; keeping it as named fields rather than a
+// flat array is what lets the file order and the kernel order be checked
+// separately.
+struct NbtftWeights {
+    std::vector<float> stemW, stemScale, stemBias, stemGlobalW, stemGlobalB;
+    struct Nbt {
+        std::vector<float> downW, downB, conv1W, conv1B, conv2W, conv2B, upW, upB;
+    };
+    struct Attn {
+        std::vector<float> globW, globB, ln1G, ln1B, ln2G, ln2B;
+        std::vector<float> qW, qB, kW, kB, vW, vB, outW, outB, ff1W, ff1B, ff2W, ff2B;
+        std::vector<float> relBias;
+    };
+    std::vector<Nbt> nbt;
+    std::vector<Attn> attn;
+    std::vector<float> polScale, polBias, polCellW, polCellB, polGlobW, polGlobB;
+    std::vector<float> polMixScale, polMixBias, polOutW, polOutB, polDigitW, polDigitB;
+    std::vector<float> valScale, valBias, valConvW, valConvB, valZnScale, valZnBias;
+    std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
+};
+
 constexpr int kNbtftPolicy = kCells * 9;
 
 struct NbtftOutput {
@@ -52,8 +74,11 @@ struct NbtftOutput {
     float expectedScore = 0.0f;
 };
 
+class CudaNbtftNet;   // nn_cuda_v5.h: uploads these weights once
+
 class NbtftNet {
 public:
+    friend class CudaNbtftNet;   // reads the weights straight out of the members
     struct NbtBlock {
         std::vector<float> downW, downB;    // 1x1 channels -> mid
         std::vector<float> conv1W, conv1B;  // 3x3 mid -> mid
@@ -79,12 +104,25 @@ public:
     int blockCount() const { return static_cast<int>(kinds_.size()); }
     int attentionCount() const { return attention_; }
     int heads() const { return heads_; }
+    int stemKernel() const { return stemKernel_; }
     Ruleset ruleset() const { return ruleset_; }
+    const std::vector<std::uint8_t>& blockKinds() const { return kinds_; }
+    std::size_t nbtCount() const { return nbt_.size(); }
+    std::size_t attnCount() const { return attn_.size(); }
+    // A copy of every weight, for the CUDA backend.  The alternative -- a friend
+    // reaching into twenty vectors -- is how a backend and a loader drift apart.
+    NbtftWeights weights() const;
 
     // `planes` holds inputPlanes() * kCells floats (channel-major, the same
     // layout PolicyValueNet::buildFeaturePlanes writes), `globals` holds
     // globalFeatures() floats.
     NbtftOutput evaluate(const float* planes, const float* globals) const;
+
+    // Trunk only, for parity debugging against the CUDA backend: `out` holds
+    // channels() * kCells floats in channel-major order.  A stage that disagrees
+    // here cannot be a head bug, and finding that out by comparing final logits
+    // is guesswork.
+    void trunkFeatures(const float* planes, const float* globals, float* out) const;
 
     // Same contract as PolicyValueNet::evaluate: builds the features itself and
     // returns the search's NnOutput.  This is what the MCTS sees.

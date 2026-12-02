@@ -335,6 +335,12 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
   96.8 MB/批，预计 1.9 小时共约 31 万局面。
 - **v5 自己产数据被 CUDA 挡住**：`selfplay_gpu` 只认 `CudaPolicyValueNet`，v5 在 GPU 上没有
   前向；CPU 前向 172 evals/s，一代要几十小时。所以 `nn_cuda_v5` 是 bootstrap 之后的第一优先。
+- **v5 的 CUDA 后端**（`engine/src/nn_cuda_v5.cu`）：逐值对齐 CPU 到 TF32 量级
+  （batch 128：policy 3.2e-3 / value 5.0e-4 / 分数 4.0e-2 点），吞吐 12,709 evals/s @128、
+  11,755 @64、8,899 @16 —— 比 torch 前向在 batch 16 快 2.8×，在 128 慢 19%。修掉 8 个"能跑但
+  数值不对"的 bug（GEMM 操作数次序、im2col 布局、Q/K 顺序、漏掉 1/√unit、残差当增量、
+  hidden 布局、trunk 被覆盖、缺 __syncthreads）。还没接 `selfplay_gpu`，所以 v5 暂时不能
+  自己产数据。
 - **2026-12-02 服务器验收**（3080）：`v5_parity` 在卡上 8.0e-7 / 9.0e-8 / 1.2e-5；`selfplay_gpu`
   用 b6c96 下 8 局写出 SYSELF6（413 行、3,112 B/行、终局平均 53.8 个非空格）；`train_resnet
   --arch nbtft --channels 256 --input-planes 37 --ownership-weight 0.1` 训练 3 epoch 并写出

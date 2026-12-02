@@ -39,6 +39,8 @@ shuyi_tool(shuyi_tournament selfplay/tournament.cpp)
 shuyi_tool(shuyi_match selfplay/match.cpp)
 
 if(SHUYI_CUDA AND TARGET shuyi_cuda)
+    add_executable(shuyi_nn_v5_bench research/nn_v5_bench.cpp)
+    target_link_libraries(shuyi_nn_v5_bench PRIVATE shuyi_cuda shuyi_search)
     add_executable(shuyi_selfplay_gpu selfplay/selfplay_gpu.cpp)
     target_link_libraries(shuyi_selfplay_gpu PRIVATE shuyi_cuda shuyi_search)
     if(MSVC)

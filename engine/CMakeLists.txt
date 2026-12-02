@@ -122,7 +122,25 @@ if(SHUYI_CUDA)
                 ${CMAKE_CURRENT_SOURCE_DIR}/../core/include/shuyi/position.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/../core/include/shuyi/rules.h
         VERBATIM)
-    add_library(shuyi_cuda STATIC ${SHUYI_CUDA_OBJ})
+    # The v5 backend is a second translation unit: it needs its own nvcc pass and
+    # its own object, but it links against the same cuBLAS and the same library.
+    set(SHUYI_CUDA_V5_OBJ ${CMAKE_BINARY_DIR}/nn_cuda_v5${CMAKE_CXX_OUTPUT_EXTENSION})
+    add_custom_command(
+        OUTPUT ${SHUYI_CUDA_V5_OBJ}
+        COMMAND ${CUDAToolkit_NVCC_EXECUTABLE}
+                -std=c++17 -O3
+                ${SHUYI_NVCC_FLAGS}
+                ${SHUYI_NVCC_ARCH_FLAGS}
+                -I${SHUYI_ENGINE_INCLUDE}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/src/nn_cuda_v5.cu
+                -o ${SHUYI_CUDA_V5_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/nn_cuda_v5.cu
+                ${SHUYI_ENGINE_INCLUDE}/shuyi/nn_cuda_v5.h
+                ${SHUYI_ENGINE_INCLUDE}/shuyi/nn_v5.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/../core/include/shuyi/position.h
+        VERBATIM)
+    add_library(shuyi_cuda STATIC ${SHUYI_CUDA_OBJ} ${SHUYI_CUDA_V5_OBJ})
     target_link_libraries(shuyi_cuda PUBLIC shuyi_search CUDA::cudart CUDA::cublas)
     if(TARGET shuyi_engine)
         target_link_libraries(shuyi_engine PRIVATE shuyi_cuda)
