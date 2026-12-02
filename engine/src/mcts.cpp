@@ -2,6 +2,7 @@
 #include "shuyi/engine.h"
 #include "shuyi/format.h"
 #include "shuyi/nn.h"
+#include "shuyi/nn_v5.h"
 
 #include <algorithm>
 #include <chrono>
@@ -57,6 +58,12 @@ class MctsEngine final : public Engine {
 public:
     MctsEngine(const EngineOptions& options, bool useNn) : options_(options), useNn_(useNn), rng_(options.seed) {
         if (useNn_ && !options_.nnModelPath.empty()) {
+            // A v5 file has no PolicyValueNet behind it: it plugs into the same
+            // NnOverride seam the CUDA backend uses, and PolicyValueNet::load
+            // failing on its magic is expected, not an error.
+            if (!options_.nnOverride) {
+                options_.nnOverride = nbtftOverride(options_.nnModelPath, nullptr);
+            }
             nn_.load(options_.nnModelPath, &loadError_);
         }
         useFasterNn_ = useNn_ && options_.nnOverride && options_.nnOverride->evaluate;
@@ -79,13 +86,36 @@ public:
             }
             return false;
         }
+        if (options_.scoreSearch) {
+            const bool hasScore =
+                (gpu && options_.nnOverride->hasScoreHead)
+                    ? options_.nnOverride->hasScoreHead()
+                    : (nn_.loaded() && nn_.hasScoreHead());
+            if (!hasScore) {
+                if (error) *error = "score search needs a model with a score head";
+                return false;
+            }
+        }
         if (error) error->clear();
         return true;
     }
 
     std::string modelName() const override {
         if (!useNn_) return {};
+        if (useFasterNn_ && options_.nnOverride->modelName) {
+            return options_.nnOverride->modelName();
+        }
         return nn_.loaded() ? nn_.modelName() : std::string("none");
+    }
+
+    // The rule set the *active* weights were trained under.  A v5 model has no
+    // PolicyValueNet behind it, so reading it off `nn_` would silently report
+    // the default and let an incompatible model be used.
+    Ruleset activeRuleset() const {
+        if (useFasterNn_ && options_.nnOverride->ruleset) {
+            return options_.nnOverride->ruleset();
+        }
+        return nn_.ruleset();
     }
 
     std::vector<PolicyVisit> rootPolicy() const override {
@@ -386,7 +416,7 @@ private:
         // model and the search silently ran without it, which reads as "the
         // network got much worse" instead of "the network was not used".
         if (useNn_ && (nn_.loaded() || useFasterNn_) && !forcedPass &&
-            rulesetCompatible(nn_.ruleset(), position.ruleset())) {
+            rulesetCompatible(activeRuleset(), position.ruleset())) {
             const NnOutput output = (useFasterNn_ && options_.nnOverride->evaluate)
                                         ? options_.nnOverride->evaluate(position, options_.aValue)
                                         : nn_.evaluate(position, options_.aValue);
@@ -678,10 +708,14 @@ private:
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
             if (!edge.searchable || edge.child < 0 || edge.visits == 0) continue;
-            const double mean = edge.valueSum / edge.visits;
+            const double mean =
+                options_.scoreSearch && edge.scoreVisits > 0
+                    ? (edge.scoreSum / static_cast<double>(edge.scoreVisits)) / options_.scoreScale
+                    : (edge.valueSum / edge.visits);
             double exploration;
             if (useNn_) {
-                exploration = options_.mctsPuct * edge.prior * std::sqrt(static_cast<double>(visits_[node]) + 1.0) /
+                const double puct = options_.scoreSearch ? options_.scorePuct : options_.mctsPuct;
+                exploration = puct * edge.prior * std::sqrt(static_cast<double>(visits_[node]) + 1.0) /
                               (1.0 + edge.visits);
             } else {
                 exploration = options_.mctsC * std::sqrt(logVisits / edge.visits);
@@ -944,10 +978,15 @@ private:
                 // Inside a solved tree the ordered visits no longer mean anything:
                 // follow the proven best line instead.
                 const bool solved = provenValue_[node] >= 0.0;
-                const double rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
-                                           : (edgeProven(edge)
-                                                  ? 2.0 + edgeValue(edge)
-                                                  : winRateLowerBound(edgeValue(edge), edge.visits));
+                double rank;
+                if (options_.scoreSearch) {
+                    rank = edgeProven(edge) ? 1e6 + edgeScore(edge) : edgeSearchValue(edge);
+                } else {
+                    rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
+                                  : (edgeProven(edge)
+                                         ? 2.0 + edgeValue(edge)
+                                         : winRateLowerBound(edgeValue(edge), edge.visits));
+                }
                 if (best < 0 || rank > bestRank + 1e-12 ||
                     (rank > bestRank - 1e-12 && edge.visits > bestVisits)) {
                     best = e;
@@ -997,6 +1036,19 @@ private:
         // lower bound that looks like a result.
         if (edgeProven(edge)) return edgeScoreExact(edge) ? -provenScore_[edge.child] : 0.0;
         return edge.scoreVisits ? edge.scoreSum / static_cast<double>(edge.scoreVisits) : 0.0;
+    }
+    // Ranking value for the experimental score search: points for the side to
+    // move at the parent.  A proven exact margin outranks a sample; an estimated
+    // margin is the visit average.  For the normal search this is the win rate.
+    double edgeSearchValue(const Edge& edge) const {
+        if (!options_.scoreSearch) return edgeValue(edge);
+        if (edgeProven(edge)) {
+            if (edgeScoreExact(edge)) return edgeScore(edge);
+            const double sampled = edgeSampledScore(edge);
+            return std::isfinite(sampled) ? sampled : edgeScore(edge);
+        }
+        return edge.scoreVisits ? edge.scoreSum / static_cast<double>(edge.scoreVisits)
+                                : -std::numeric_limits<double>::infinity();
     }
 
     // The exact answer for the last few plies, in the same shape as a search
@@ -1077,9 +1129,24 @@ private:
             }
             const Edge& best = edges_[bestEdge];
             // A proven result outranks any sampled average: never play a ~99%
-            // guess over a forced win.  Among solutions prefer the best score,
-            // among estimates the most visited move.
-            if (edgeProven(edge) != edgeProven(best)) {
+            // guess over a forced win.  The normal search ranks estimates by
+            // visits; the score search ranks them by expected margin.
+            if (options_.scoreSearch) {
+                const bool proven = edgeProven(edge);
+                const bool bestProven = edgeProven(best);
+                if (proven != bestProven) {
+                    if (proven) bestEdge = e;
+                } else if (proven) {
+                    if (edgeScore(edge) > edgeScore(best) + 1e-9) bestEdge = e;
+                } else {
+                    const double value = edgeSearchValue(edge);
+                    const double bestValue = edgeSearchValue(best);
+                    if (value > bestValue + 1e-9 ||
+                        (std::fabs(value - bestValue) <= 1e-9 && edge.visits > best.visits)) {
+                        bestEdge = e;
+                    }
+                }
+            } else if (edgeProven(edge) != edgeProven(best)) {
                 if (edgeProven(edge)) bestEdge = e;
             } else if (edgeProven(edge)) {
                 if (edgeValue(edge) > edgeValue(best) + 1e-9 ||
@@ -1130,6 +1197,11 @@ private:
             } else {
                 analysis.averageScore = edgeScore(edges_[bestEdge]);
             }
+        } else if (options_.scoreSearch) {
+            // The score search plays the best estimated margin, so publish that
+            // line's margin rather than an average over moves it rejects.
+            analysis.hasScore = edgeHasScore(edges_[bestEdge]);
+            analysis.averageScore = analysis.hasScore ? edgeScore(edges_[bestEdge]) : 0.0;
         } else {
             // A score is reported only when some visits carried a real one: an
             // exact terminal result or a trained score head.  Otherwise the third
@@ -1160,6 +1232,16 @@ private:
             const bool provenA = edgeProven(edges_[a]);
             const bool provenB = edgeProven(edges_[b]);
             if (provenA != provenB) return provenA;
+            if (options_.scoreSearch) {
+                if (provenA) return edgeScore(edges_[a]) > edgeScore(edges_[b]);
+                const double valueA = edgeSearchValue(edges_[a]);
+                const double valueB = edgeSearchValue(edges_[b]);
+                if (std::fabs(valueA - valueB) > 1e-9) return valueA > valueB;
+                if (edges_[a].visits != edges_[b].visits) {
+                    return edges_[a].visits > edges_[b].visits;
+                }
+                return edgeValue(edges_[a]) > edgeValue(edges_[b]);
+            }
             if (provenA) return edgeValue(edges_[a]) > edgeValue(edges_[b]);
             if (edges_[a].visits != edges_[b].visits) return edges_[a].visits > edges_[b].visits;
             return edges_[a].valueSum > edges_[b].valueSum;

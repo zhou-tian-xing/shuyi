@@ -157,6 +157,12 @@ if(SHUYI_ENGINE_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/../training/v5_parity.py
                     --runner $<TARGET_FILE:shuyi_nn_v5_dump>)
+        if(TARGET shuyi_engine)
+            add_test(NAME shuyi_nn_v5_engine
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/../training/v5_engine_smoke.py
+                        --engine $<TARGET_FILE:shuyi_engine>)
+        endif()
     endif()
     if(Python3_Interpreter_FOUND AND TARGET shuyi_engine)
         # Protocol conformance: drives any engine binary, so it also checks an

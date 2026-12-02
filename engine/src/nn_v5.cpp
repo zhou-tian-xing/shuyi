@@ -1,7 +1,8 @@
 #include "shuyi/nn_v5.h"
 
+#include "shuyi/engine.h"   // NnOverride
 #include "shuyi/io.h"
-#include "shuyi/nn.h"   // kScoreScale: the two architectures share the score convention
+#include "shuyi/nn.h"       // kScoreScale: the two architectures share the score convention
 
 #include <algorithm>
 #include <cmath>
@@ -596,6 +597,55 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
     out.value = 1.0f / (1.0f + std::exp(-v));
     out.expectedScore = std::tanh(sc) * kScoreScale;
     return out;
+}
+
+NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
+    NnOutput out;
+    if (!loaded_) return out;
+    std::array<std::int8_t, kCells> board{};
+    for (int cell = 0; cell < kCells; ++cell) {
+        board[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
+    }
+    thread_local std::vector<float> planes;
+    thread_local std::vector<float> globals;
+    planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
+    buildFeaturePlanes(board, position.ply(), inputPlanes_, planes.data());
+    globals.resize(static_cast<std::size_t>(globals_));
+    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, globals.data());
+    const NbtftOutput result = evaluate(planes.data(), globals.data());
+    out.policy = result.policy;
+    out.value = result.value;
+    out.expectedScore = result.expectedScore;
+    return out;
+}
+
+std::shared_ptr<NnOverride> nbtftOverride(const std::string& path, std::string* error) {
+    // Peek at the magic before loading: "this file is not v5" is not an error,
+    // it just means the caller keeps using PolicyValueNet.
+    {
+        std::ifstream in = openInUtf8(path);
+        if (!in) return nullptr;
+        char magic[8]{};
+        in.read(magic, sizeof(magic));
+        if (!in || !std::equal(std::begin(kMagicV5), std::end(kMagicV5), magic)) return nullptr;
+    }
+    auto net = std::make_shared<NbtftNet>();
+    std::string message;
+    if (!net->load(path, &message)) {
+        if (error) *error = message;
+        return nullptr;
+    }
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [net](const Position& position, double aValue) {
+        return net->evaluate(position, aValue);
+    };
+    // v5 always carries a score head, and it reads A: the two flags the search
+    // asks about are constants for this architecture, not load-dependent.
+    hook->hasScoreHead = [] { return true; };
+    hook->aInput = [] { return true; };
+    hook->ruleset = [net] { return net->ruleset(); };
+    hook->modelName = [net] { return net->modelName(); };
+    return hook;
 }
 
 } // namespace shuyi

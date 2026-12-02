@@ -26,6 +26,12 @@ struct NnOverride {
     std::function<NnOutput(const Position&, double aValue)> evaluate;
     std::function<bool()> hasScoreHead;
     std::function<bool()> aInput;
+    // The v5 trunk loads without a PolicyValueNet behind it, so the two facts
+    // the search used to read off that object have to come from the hook.
+    // Optional: the CUDA backend leaves them empty and keeps using the loaded
+    // PolicyValueNet, which is where it got them before.
+    std::function<Ruleset()> ruleset;
+    std::function<std::string()> modelName;
 };
 
 struct EngineOptions {
@@ -94,6 +100,14 @@ struct EngineOptions {
     // the only stop conditions are the budget, the clock and `stop`.
     double mctsC = 1.2;
     double mctsPuct = 1.7;
+    // Score-based search experimental switch.  When set, MCTS selects on the
+    // score head's expected margin (in points/scoreScale units) instead of the
+    // win-probability head, and the root move is ranked by score.  The model
+    // must have a score head; `ready()` refuses otherwise.  `scorePuct` is in
+    // score/10 units, so 0.25 is the ONNX-route starting point.
+    bool scoreSearch = false;
+    double scorePuct = 0.25;
+    double scoreScale = 10.0;
     double nnPriorBlend = 0.5; // 1 = pure policy, 0 = uniform
     double nnValueBlend = 1.0; // 1 = pure value head, 0 = rollout
     double rootDirichletAlpha = 0.0; // >0 enables Dirichlet noise at the root

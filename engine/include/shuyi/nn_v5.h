@@ -1,13 +1,17 @@
 #pragma once
 
+#include "shuyi/nn.h"       // NnOutput, and the shared feature encoder
 #include "shuyi/position.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace shuyi {
+
+struct NnOverride;
 
 // The v5 network: nested bottleneck convolutions interleaved with attention.
 //
@@ -81,6 +85,10 @@ public:
     // globalFeatures() floats.
     NbtftOutput evaluate(const float* planes, const float* globals) const;
 
+    // Same contract as PolicyValueNet::evaluate: builds the features itself and
+    // returns the search's NnOutput.  This is what the MCTS sees.
+    NnOutput evaluate(const Position& position, double aValue) const;
+
 private:
     bool loadHeader(std::string* error);
     void clear();
@@ -114,5 +122,11 @@ private:
     std::string modelName_;
     Ruleset ruleset_ = kDefaultRuleset;
 };
+
+// If `path` is a SHUYINN5 file, load it and return the hook that puts it behind
+// the search's existing `NnOverride` seam; returns nullptr for any other model
+// (the caller then keeps using PolicyValueNet).  `error` is only written when
+// the file claims to be v5 and fails to load -- a plain "not v5" is not an error.
+std::shared_ptr<NnOverride> nbtftOverride(const std::string& path, std::string* error);
 
 } // namespace shuyi

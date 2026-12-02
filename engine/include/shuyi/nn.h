@@ -54,6 +54,17 @@ struct NnOutput {
     float value = 0.5f;
 };
 
+// Feature construction, free functions because every architecture reads the same
+// encoding: PolicyValueNet, the v5 trunk and the shard writer must never grow
+// separate copies of it (they did once, and the side-to-move plane ended up at
+// index 36 on top of Black's count-of-9 plane).
+//   `out` holds planes * kCells floats  (fixed layout, see buildFeaturePlanes)
+//   `out` holds globals floats          (22-wide ignores A; 24-wide reads it)
+void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
+                        float* out);
+void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
+                  int globals, float* out);
+
 class PolicyValueNet {
 public:
     struct Block {

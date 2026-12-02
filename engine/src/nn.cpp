@@ -371,9 +371,8 @@ bool PolicyValueNet::load(const std::string& path, std::string* error) {
     return true;
 }
 
-void PolicyValueNet::buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply,
-                                       float* out) const {
-    const int planes = inputPlanes_;
+void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
+                        float* out) {
     std::fill(out, out + static_cast<std::size_t>(planes) * kCells, 0.0f);
     std::array<std::array<int, 10>, 2> counts{};
     for (int cell = 0; cell < kCells; ++cell) {
@@ -405,8 +404,8 @@ void PolicyValueNet::buildFeaturePlanes(const std::array<std::int8_t, kCells>& b
     }
 }
 
-void PolicyValueNet::buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw,
-                                  double aValue, float* out) const {
+void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw,
+                  double aValue, int globals, float* out) {
     std::array<std::array<int, 10>, 2> counts{};
     int empty = 0;
     for (int cell = 0; cell < kCells; ++cell) {
@@ -432,7 +431,7 @@ void PolicyValueNet::buildGlobals(const std::array<std::int8_t, kCells>& board, 
     out[19] = static_cast<float>(raw) / 81.0f;
     out[20] = static_cast<float>(cappedPly) / 54.0f;
     out[21] = static_cast<float>(empty) / 81.0f;
-    if (globals_ >= kResGlobalFeatures) {
+    if (globals >= kResGlobalFeatures) {
         // The A value itself and its magnitude.  The second term lets the head
         // treat "Red must win by more" differently from "Red may win by less"
         // without relying on a ReLU to recover |A| from a linear term.
@@ -440,6 +439,19 @@ void PolicyValueNet::buildGlobals(const std::array<std::int8_t, kCells>& board, 
         out[22] = std::clamp(scaled, -2.0f, 2.0f);
         out[23] = std::clamp(std::fabs(scaled), 0.0f, 2.0f);
     }
+}
+
+// The member versions forward: the encoder is the same for every architecture
+// and for both backends, and having two copies of it is how the CPU and the
+// shard writer drifted apart before.
+void PolicyValueNet::buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply,
+                                       float* out) const {
+    shuyi::buildFeaturePlanes(board, ply, inputPlanes_, out);
+}
+
+void PolicyValueNet::buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw,
+                                  double aValue, float* out) const {
+    shuyi::buildGlobals(board, ply, raw, aValue, globals_, out);
 }
 
 NnOutput PolicyValueNet::evaluate(const Position& position, double aValue) const {

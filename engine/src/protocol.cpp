@@ -2,6 +2,7 @@
 
 #include "shuyi/io.h"
 #include "shuyi/nn.h"
+#include "shuyi/nn_v5.h"
 #include "shuyi/protocol_json.h"
 
 #ifdef SHUYI_CUDA_ENGINE
@@ -255,7 +256,8 @@ void ProtocolSession::handle(const std::string& raw) {
         return respond(true,
                        "protocol_version name version list_commands capabilities boardsize "
                        "ruleset clear_board play genmove analyze stop set_engine set_backend "
-                       "set_model set_visits set_time set_a bench selfplay quit");
+                       "set_model set_visits set_time set_a set_score_search set_score_puct "
+                       "bench selfplay quit");
     }
     if (command == "capabilities") return cmdCapabilities();
     if (command == "quit") {
@@ -349,17 +351,29 @@ void ProtocolSession::handle(const std::string& raw) {
         {
             PolicyValueNet probe;
             std::string reason;
-            if (!probe.load(path, &reason)) {
-                return respond(false, reason.empty() ? "cannot load model: " + path : reason);
+            if (probe.load(path, &reason)) {
+                modelSeesA = probe.aInput();
+                modelRuleset = probe.ruleset();
+            } else {
+                // A v5 trunk has no PolicyValueNet behind it; probe it with its
+                // own reader and report the same two facts.  Falling through to
+                // "cannot load model" here is what made every v5 model look
+                // corrupt to the front end.
+                NbtftNet v5;
+                std::string why;
+                if (!v5.load(path, &why)) {
+                    const std::string message = reason.empty() ? "cannot load model: " + path : reason;
+                    return respond(false, message);
+                }
+                modelSeesA = v5.globalFeatures() >= kResGlobalFeatures;
+                modelRuleset = v5.ruleset();
             }
-            if (!rulesetCompatible(probe.ruleset(), position_.ruleset())) {
+            if (!rulesetCompatible(modelRuleset, position_.ruleset())) {
                 return respond(false, "model is for the " +
-                                          std::string(rulesetName(probe.ruleset())) +
+                                          std::string(rulesetName(modelRuleset)) +
                                           " ruleset, but the position is " +
                                           rulesetName(position_.ruleset()));
             }
-            modelSeesA = probe.aInput();
-            modelRuleset = probe.ruleset();
         }
         stopAndJoin();
         const std::string previous = options_.nnModelPath;
@@ -410,6 +424,28 @@ void ProtocolSession::handle(const std::string& raw) {
         std::string error;
         if (!rebuild(kind_, &error, false)) return respond(false, error);
         // 1.26 rather than 1.260000: the reply is echoed by front ends.
+        std::ostringstream formatted;
+        formatted << value;
+        return respond(true, formatted.str());
+    }
+    if (command == "set_score_search") {
+        int enabled = 0;
+        if (!(input >> enabled)) return respond(false, "usage: set_score_search <0|1>");
+        stopAndJoin();
+        options_.scoreSearch = enabled != 0;
+        std::string error;
+        if (!rebuild(kind_, &error, false)) return respond(false, error);
+        return respond(true, options_.scoreSearch ? "1" : "0");
+    }
+    if (command == "set_score_puct") {
+        double value = 0.0;
+        if (!(input >> value) || !std::isfinite(value) || value < 0.0) {
+            return respond(false, "usage: set_score_puct <value >= 0>");
+        }
+        stopAndJoin();
+        options_.scorePuct = value;
+        std::string error;
+        if (!rebuild(kind_, &error, false)) return respond(false, error);
         std::ostringstream formatted;
         formatted << value;
         return respond(true, formatted.str());
@@ -520,7 +556,9 @@ void ProtocolSession::cmdCapabilities() {
     std::ostringstream out;
     out << "engine=shuyi_engine proto=" << kProtocolVersion << " cuda=" << (cuda ? 1 : 0)
         << " backend=" << backendUsed_ << " rulesets=classic,blocking,nopass visits=1 stream=1 json=1"
-        << " model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0);
+        << " model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0)
+        << " score_search=" << (options_.scoreSearch ? 1 : 0)
+        << " score_puct=" << options_.scorePuct;
     respond(true, out.str());
 }
 
