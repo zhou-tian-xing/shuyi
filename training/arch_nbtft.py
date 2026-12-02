@@ -43,9 +43,17 @@ TRUNK = ("nbt", "tf", "nbt", "nbt", "tf", "nbt")
 CHANNELS = 256
 MID = 128
 HEADS = 8
-POLICY_CHANNELS = 32
-VALUE_CHANNELS = 96
-VALUE_HIDDEN = 96
+# Head widths, set against the Go models rather than by taste.  KataGo's b6c96
+# uses a 32-channel policy head on a 96-channel trunk and a 96-wide value outlet
+# (3 pools of 32); we were at 32 on a 256-channel trunk and 312 wide, i.e. a
+# 12% policy funnel where Go has 33%.  The external 18.6M model is wider still.
+POLICY_CHANNELS = 64
+VALUE_CHANNELS = 128
+VALUE_HIDDEN = 128
+# mean / max / min / std / policy-weighted.  Go's value head pools mean,
+# mean*area and max; min and std cost nothing on 81 cells and describe the
+# dispersion that "is this board settled" actually depends on.
+VALUE_POOLS = 5
 
 
 class NbtBlock(nn.Module):
@@ -113,13 +121,19 @@ class AttentionBlock(nn.Module):
         self.ff1 = nn.Linear(channels, channels * ffn)
         self.ff2 = nn.Linear(channels * ffn, channels)
         self.bias = nn.Parameter(torch.zeros(self.heads, 17, 17))
+        # Go's models re-inject the global vector at every pooling block, not only
+        # at the stem: the hand constraint is not a one-time context, it is what
+        # every later layer is conditioned on.
+        self.glob_proj = nn.Linear(GLOBALS, channels)
         index_r, index_c = relative_bias_index(9, 9)
         self.register_buffer("index_r", index_r)
         self.register_buffer("index_c", index_c)
 
-    def forward(self, x):
+    def forward(self, x, global_features=None):
         b, c, h, w = x.shape
         n = h * w
+        if global_features is not None:
+            x = x + self.glob_proj(global_features)[:, :, None, None]
         tokens = x.flatten(2).transpose(1, 2)                 # [B, 81, C]
         normed = self.ln1(tokens)
         q = self.q(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
@@ -134,52 +148,63 @@ class AttentionBlock(nn.Module):
 
 
 class PolicyHead(nn.Module):
-    """Cell feature 256 -> 32 -> 9, plus a pooled 32-vector from the globals.
+    """Cell features 256 -> 64, pooled globals 24 -> 64, combine, norm, act, 9.
 
     `conv1x1(concat(cell, pooled))` is exactly `conv1x1(cell) + conv1x1(pooled)`,
-    so the head is two 1x1 convolutions: the engine already owns "different
-    in/out channels" 1x1, and the sum saves a concat tensor.  It also returns
-    the per-cell mass, because the value head pools with it and recomputing the
-    policy branch for that was 3 extra layers per evaluation.
+    so the two branches are summed instead of concatenated: the engine already
+    owns "different in/out channels" 1x1 and the sum saves a concat tensor.
+
+    The difference from the first draft is the `mix` BatchNorm.  Adding the
+    pooled vector straight onto the output logits makes the global context a
+    constant offset per digit -- it can never change *which cell* is preferred.
+    Go's policy head normalises and activates after combining the two, and that
+    non-linearity is the interaction.  The head also returns the per-cell mass,
+    because the value head pools with it.
     """
 
     def __init__(self, channels, globals_=GLOBALS):
         super().__init__()
         self.bn = nn.BatchNorm2d(channels)
         self.cell = nn.Conv2d(channels, POLICY_CHANNELS, 1, bias=True)
-        self.cell_out = nn.Conv2d(POLICY_CHANNELS, DIGITS, 1, bias=True)
         self.glob_in = nn.Linear(globals_, POLICY_CHANNELS)
-        self.glob_out = nn.Linear(POLICY_CHANNELS, DIGITS)
+        self.mix = nn.BatchNorm2d(POLICY_CHANNELS)
+        self.cell_out = nn.Conv2d(POLICY_CHANNELS, DIGITS, 1, bias=True)
         self.digit_bias = nn.Linear(globals_, DIGITS)
 
     def forward(self, h, global_features):
-        y = F.mish(self.cell(F.mish(self.bn(h))))
-        per_cell = self.cell_out(y)                            # [B,9,9,9]
-        mass = F.mish(self.glob_in(global_features))
-        # The digit bias and the pooled branch are the same on every cell.
-        out = per_cell.permute(0, 2, 3, 1)
-        out = out + self.glob_out(mass)[:, None, None, :]
-        out = out + self.digit_bias(global_features)[:, None, None, :]
+        y = F.mish(self.cell(F.mish(self.bn(h))))               # [B,64,9,9]
+        pooled = self.glob_in(global_features)[:, :, None, None]
+        z = F.mish(self.mix(y + pooled))
+        per_cell = self.cell_out(z)                             # [B,9,9,9]
+        # The digit bias is the same on every cell; it is what lets A move the
+        # digit preference without moving the cell preference.
+        out = per_cell.permute(0, 2, 3, 1) + self.digit_bias(global_features)[:, None, None, :]
         return out.reshape(out.shape[0], POLICY), per_cell.sum(dim=1).flatten(1)
 
 
 class ValueHead(nn.Module):
-    """Three pools of a 96-channel map, not the average of one channel.
+    """Five pools of a 128-channel map, not the average of one channel.
 
-    mean / max / policy-weighted.  The third is the interesting one: it weights
-    cells by where the policy intends to play, the cheapest way to let the
-    network express "this cell matters more" without an attention pool.
+    mean / max / min / std / policy-weighted.  Go's head pools mean, mean*area
+    and max on 32 channels (96 wide); ours is 664 wide on a 256-channel trunk,
+    which is wider than b6c96 and in the same league as the external model's
+    2880 without paying for 15 pools on a 9x9 board.
+
+    The last one is the interesting add: it weights cells by where the policy
+    intends to play, the cheapest way to let the network express "this cell
+    matters more" without an attention pool.
     """
 
     def __init__(self, channels, globals_=GLOBALS, value_channels=VALUE_CHANNELS):
         super().__init__()
         self.bn = nn.BatchNorm2d(channels)
         self.conv = nn.Conv2d(channels, value_channels, 1, bias=True)
-        # The pooled vector mixes a mean, a max and a policy-weighted mean, whose
-        # scales differ by an order of magnitude.  Without this the fresh net
-        # starts at sigmoid(-7) and the head has no gradient to climb out with.
-        self.zn = nn.BatchNorm1d(3 * value_channels + globals_)
-        self.fc1 = nn.Linear(3 * value_channels + globals_, VALUE_HIDDEN)
+        width = VALUE_POOLS * value_channels + globals_
+        # The pools have wildly different scales (a max over 81 cells versus a
+        # mean).  Without this the fresh net starts at sigmoid(-7) and the head
+        # has no gradient to climb out with.
+        self.zn = nn.BatchNorm1d(width)
+        self.fc1 = nn.Linear(width, VALUE_HIDDEN)
         self.out = nn.Linear(VALUE_HIDDEN, 1)
         self.score = nn.Linear(VALUE_HIDDEN, 1)
 
@@ -188,9 +213,11 @@ class ValueHead(nn.Module):
         flat = v.flatten(2)
         mean = flat.mean(dim=2)
         peak = flat.max(dim=2).values
+        trough = flat.min(dim=2).values
+        spread = flat.std(dim=2, unbiased=False)
         weights = torch.softmax(cell_mass, dim=1)              # [B,81]
         weighted = torch.bmm(flat, weights.unsqueeze(2)).squeeze(2)
-        z = torch.cat([mean, peak, weighted, global_features], dim=1)
+        z = torch.cat([mean, peak, trough, spread, weighted, global_features], dim=1)
         z = F.mish(self.fc1(self.zn(z)))
         return torch.sigmoid(self.out(z)).squeeze(1), torch.tanh(self.score(z)).squeeze(1)
 
@@ -210,7 +237,11 @@ class NbtftNet(nn.Module):
         self.mid = int(mid)
         self.trunk = tuple(trunk)
         self.heads = int(heads)
-        self.stem_conv = nn.Conv2d(input_planes, channels, 1, bias=False)
+        # 5x5 stem, like Go's models: the first layer sees a 5x5 neighbourhood
+        # instead of one cell.  It costs 236k parameters here against 85k for a
+        # 3x3, which is 9% of the model, and it buys a receptive field at layer 0
+        # that a 3x3 stem only reaches after two more convolutions.
+        self.stem_conv = nn.Conv2d(input_planes, channels, 5, padding=2, bias=False)
         self.stem_bn = nn.BatchNorm2d(channels)
         # Global features enter the trunk at layer 0, not only at the heads: the
         # hand constraint is what every cell's value depends on.
@@ -231,7 +262,7 @@ class NbtftNet(nn.Module):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
         h = h + self.stem_global(global_features)[:, :, None, None]
         for block in self.blocks:
-            h = block(h)
+            h = block(h, global_features) if isinstance(block, AttentionBlock) else block(h)
         return h
 
     def forward(self, x, global_features):
@@ -278,7 +309,6 @@ def fixed_scale_init(model):
         # gradient on the first step (a zeroed output layer leaves the whole
         # value branch with zero grad until its weights move).
         model.policy_head.cell_out.weight.mul_(0.1)
-        model.policy_head.glob_out.weight.mul_(0.1)
         model.policy_head.digit_bias.weight.mul_(0.1)
         model.value_head.out.weight.mul_(0.1)
         model.value_head.score.weight.mul_(0.1)
@@ -323,12 +353,15 @@ def macs_per_eval(model):
 #   magic[8] "SHUYINN5"
 #   u32 version, input_planes, globals, channels, mid, blocks, attention
 #   u32 kind_bits   two bits per block, low block first: 0 = nbt, 2 = attention
-#   u32 flags       bit 0 = score head
-#   u8  ruleset, u8 feature_version, u16 reserved
+#   u32 flags       bit 0 = score head, bits 8..15 = stem kernel size
+#   u8  ruleset, u8 feature_version, u16 heads
 #
-# then the tensors, in the order `_v5_tensors` yields them.  Every convolution is
+# then the tensors, in the order `v5_tensors` yields them.  Every convolution is
 # stored as PyTorch does it (out, in, ky, kx, row-major) and every Linear as
-# (out, in), so the reader can copy floats and never transposes anything.
+# (out, in), so the reader can copy floats and never transposes anything.  The
+# stem kernel size is in the header because it changes the first tensor's length
+# from C*planes to C*planes*k*k, and a reader that guessed wrong would read the
+# rest of the file at the wrong offset.
 #
 # BatchNorm is written folded: (scale, bias) with scale = gamma / sqrt(var + eps)
 # and bias = beta - mean * scale, computed from the running statistics.  That is
@@ -340,6 +373,7 @@ KIND_NBT = 0
 KIND_ATTENTION = 2
 FLAG_SCORE = 1
 FEATURE_VERSION = 1
+STEM_KERNEL = 5
 
 
 def _affine(module):
@@ -367,6 +401,8 @@ def v5_tensors(model):
                 yield f"blocks.{index}.{name}", _flat(getattr(block, name).weight)
                 yield f"blocks.{index}.{name}.bias", _flat(getattr(block, name).bias)
         else:
+            yield f"blocks.{index}.glob_proj", _flat(block.glob_proj.weight)
+            yield f"blocks.{index}.glob_proj.bias", _flat(block.glob_proj.bias)
             for name in ("ln1", "ln2"):
                 norm = getattr(block, name)
                 yield f"blocks.{index}.{name}.gamma", _flat(norm.weight)
@@ -382,12 +418,13 @@ def v5_tensors(model):
     yield "policy.bn.bias", _flat(bias)
     yield "policy.cell", _flat(head.cell.weight)
     yield "policy.cell.bias", _flat(head.cell.bias)
-    yield "policy.cell_out", _flat(head.cell_out.weight)
-    yield "policy.cell_out.bias", _flat(head.cell_out.bias)
     yield "policy.glob_in", _flat(head.glob_in.weight)
     yield "policy.glob_in.bias", _flat(head.glob_in.bias)
-    yield "policy.glob_out", _flat(head.glob_out.weight)
-    yield "policy.glob_out.bias", _flat(head.glob_out.bias)
+    scale, bias = _affine(head.mix)
+    yield "policy.mix.scale", _flat(scale)
+    yield "policy.mix.bias", _flat(bias)
+    yield "policy.cell_out", _flat(head.cell_out.weight)
+    yield "policy.cell_out.bias", _flat(head.cell_out.bias)
     yield "policy.digit_bias", _flat(head.digit_bias.weight)
     yield "policy.digit_bias.bias", _flat(head.digit_bias.bias)
     value = model.value_head
@@ -421,10 +458,13 @@ def save_v5(model, path, ruleset=2):
     for index, block in enumerate(model.blocks):
         kind = KIND_ATTENTION if isinstance(block, AttentionBlock) else KIND_NBT
         kinds |= kind << (2 * index)
+    # bit 0 is the score head (always on in v5); bits 8..15 carry the stem kernel
+    # size, which changes the length of the first tensor.
+    flags = FLAG_SCORE | (STEM_KERNEL << 8)
     header = b"SHUYINN5" + struct.pack(
         "<IIIIIIII", VERSION, PLANES, GLOBALS, model.channels, model.mid,
         blocks, attention, kinds)
-    header += struct.pack("<I", FLAG_SCORE)
+    header += struct.pack("<I", flags)
     # The u16 is the head count, not reserved: it decides the size of the
     # relative-bias table, so a reader cannot derive it from the other fields.
     header += struct.pack("<BBH", ruleset, FEATURE_VERSION, model.heads)
@@ -490,6 +530,8 @@ def load_v5(path, model=None):
                     put(layer.weight)
                     put(layer.bias)
             else:
+                put(block.glob_proj.weight)
+                put(block.glob_proj.bias)
                 for name in ("ln1", "ln2"):
                     norm = getattr(block, name)
                     put(norm.weight)
@@ -503,12 +545,11 @@ def load_v5(path, model=None):
         unfold_bn(head.bn)
         put(head.cell.weight)
         put(head.cell.bias)
-        put(head.cell_out.weight)
-        put(head.cell_out.bias)
         put(head.glob_in.weight)
         put(head.glob_in.bias)
-        put(head.glob_out.weight)
-        put(head.glob_out.bias)
+        unfold_bn(head.mix)
+        put(head.cell_out.weight)
+        put(head.cell_out.bias)
         put(head.digit_bias.weight)
         put(head.digit_bias.bias)
         value = model.value_head

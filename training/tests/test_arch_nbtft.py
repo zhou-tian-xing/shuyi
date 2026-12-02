@@ -26,13 +26,13 @@ def small():
 def test_production_shape_costs_what_was_budgeted():
     net = arch.NbtftNet()
     params = sum(p.numel() for p in net.parameters())
-    assert 2.4e6 < params < 2.8e6, f"{params} parameters, the arm was sized at 2.59M"
-    # 46 against 21 for the shipping trunk, which is the ~2.4x throughput
-    # assumption.  The budget is 50; a block added without re-running the
-    # bench is how a window quietly halves its generations.
-    assert arch.layer_count(net) <= 50, arch.layer_count(net)
+    assert 2.7e6 < params < 3.1e6, f"{params} parameters, the shape was sized at 2.90M"
+    # 49 against 21 for the shipping trunk, which is the ~2.4x throughput
+    # assumption.  The budget is 52; a block added without re-running the bench
+    # is how a window quietly halves its generations.
+    assert arch.layer_count(net) <= 52, arch.layer_count(net)
     macs = arch.macs_per_eval(net)
-    assert 150e6 < macs < 260e6, f"{macs} MAC per evaluation"
+    assert 200e6 < macs < 280e6, f"{macs} MAC per evaluation"
 
 
 def test_forward_matches_the_trainer_contract():
@@ -48,7 +48,9 @@ def test_forward_matches_the_trainer_contract():
 def test_the_score_head_rides_on_the_shared_value_hidden_layer():
     net = small()
     assert net.value_head.out.in_features == net.value_head.score.in_features
-    assert net.value_head.fc1.in_features == 3 * arch.VALUE_CHANNELS + arch.GLOBALS
+    # mean / max / min / std / policy-weighted, then the globals.
+    assert net.value_head.fc1.in_features == \
+        arch.VALUE_POOLS * arch.VALUE_CHANNELS + arch.GLOBALS
 
 
 def test_relative_bias_indexes_row_and_column_offsets():

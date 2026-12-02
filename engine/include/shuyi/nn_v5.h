@@ -62,6 +62,7 @@ public:
     };
 
     struct AttentionBlock {
+        std::vector<float> globProjW, globProjB;   // globals -> channels, re-injected
         std::vector<float> ln1Gamma, ln1Beta, ln2Gamma, ln2Beta;
         std::vector<float> qW, qB, kW, kB, vW, vB, outW, outB;
         std::vector<float> ff1W, ff1B, ff2W, ff2B;
@@ -99,8 +100,9 @@ private:
     int globals_ = 24;
     int heads_ = 8;
     int attention_ = 0;
+    int stemKernel_ = 5;
     std::vector<std::uint8_t> kinds_;   // 0 = nbt, 2 = attention
-    std::vector<float> stemW_;          // [channels][planes]
+    std::vector<float> stemW_;          // [channels][planes][k][k]
     std::vector<float> stemScale_, stemBias_;
     std::vector<float> stemGlobalW_, stemGlobalB_;
     std::vector<NbtBlock> nbt_;
@@ -108,9 +110,9 @@ private:
     std::vector<int> nbtIndex_, attnIndex_;   // block order -> index in the vectors above
     std::vector<float> policyScale_, policyBias_;
     std::vector<float> policyCellW_, policyCellB_;
-    std::vector<float> policyOutW_, policyOutB_;
     std::vector<float> policyGlobInW_, policyGlobInB_;
-    std::vector<float> policyGlobOutW_, policyGlobOutB_;
+    std::vector<float> policyMixScale_, policyMixBias_;
+    std::vector<float> policyOutW_, policyOutB_;
     std::vector<float> policyDigitW_, policyDigitB_;
     std::vector<float> valueScale_, valueBias_;
     std::vector<float> valueConvW_, valueConvB_;

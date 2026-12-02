@@ -1,14 +1,15 @@
 # 下一代架构 v5：nbt + attention 规格
 
 2026-12-02。一句话：主干换成 **4 个瓶颈卷积块 + 2 个注意力块交替、主通道 256 / 瓶颈 128**，
-价值出口从"1 通道平均"换成 **96 通道 × 3 路池化**，全局量在**第 0 层**就进主干；推理路径约
-**45 层**（现役 21 层），预估每步代价 **2.4–2.6×**。路径上**没有 BN**（两个头的 BN 在加载时折进
-下一层），只有注意力块里 4 个 LayerNorm 无法折。文件按 `tfA-bMcNnbt-sX-dY.bin` 命名，
-这一代是 **`tf2-b4c128nbt-sX-dY.bin`**（与外部参照 `tf3-b7c192nbt` 同一记法）。
+价值出口从"1 通道平均"换成 **128 通道 × 5 路池化**，全局量在**第 0 层**和**每个注意力块**都
+进主干；**5×5 输入层**；policy 头合并后加一次 norm+act。推理路径约 **47 层**（现役 21 层），
+预估每步代价 **2.4–2.6×**。路径上**没有 BN**（头的 BN 在加载时折进下一层），只有注意力块里
+4 个 LayerNorm 无法折。文件按 `tfA-bMcNnbt-sX-dY.bin` 命名，这一代是
+**`tf2-b4c128nbt-sX-dY.bin`**（与外部参照 `tf3-b7c192nbt` 同一记法）。
 
-网络代码已经落在 [training/arch_nbtft.py](../../training/arch_nbtft.py)，形状、参数量、层数由
-[training/tests/test_arch_nbtft.py](../../training/tests/test_arch_nbtft.py) 钉住；`.bin` 格式与引擎
-读者**还没有**写，见 §4、§6。本文替代
+网络代码在 [training/arch_nbtft.py](../../training/arch_nbtft.py)（2.90 M 参数 / 49 层 / 225 M
+MAC），形状与不变量由 [training/tests/test_arch_nbtft.py](../../training/tests/test_arch_nbtft.py)
+钉住；格式与引擎读者已实现并逐值对齐（§5.1）。本文替代
 [NETWORK_ARCH_GAP.zh-CN.md](NETWORK_ARCH_GAP.zh-CN.md) §5 里"阶段 E/F 看情况"的那个排期。
 
 ---
@@ -107,16 +108,16 @@ python training/bench_arch.py --device cuda --shapes \
 
 | 模块 | 内容 | 参数 | 层数 | MAC |
 |---|---|---:|---:|---:|
-| stem | `1x1 37→256` + BN + Mish，`Linear(24→256)` 广播加 | 16,384 | 3 | 0.8 M |
+| stem | `5x5 37→256` + BN + Mish，`Linear(24→256)` 广播加 | 243,712 | 3 | 19.2 M |
 | block0 | nbt | 361,088 | 4 | 29.2 M |
-| block1 | attention（8 头） | 529,416 | 8 | 42.5 M |
+| block1 | attention（8 头，入口再注入全局量） | 535,816 | 9 | 42.5 M |
 | block2 | nbt | 361,088 | 4 | 29.2 M |
 | block3 | nbt | 361,088 | 4 | 29.2 M |
-| block4 | attention（8 头） | 529,416 | 8 | 42.5 M |
+| block4 | attention（8 头，入口再注入全局量） | 535,816 | 9 | 42.5 M |
 | block5 | nbt | 361,088 | 4 | 29.2 M |
-| policy 头 | `1x1 256→32` → `1x1 32→9` + 全局池化支路 + 数字偏置 | 10,355 | 6 | 0.7 M |
-| value 头 | `1x1 256→96` → mean/max/policy 加权 3 路池化 → 312 → MLP 96 | 56,050 | 6 | 2.0 M |
-| **合计** | | **2,585,973** | **47** | **205.2 M** |
+| policy 头 | `1x1 256→64`，与 `Linear(24→64)` 合并 → BN+Mish → `1x1 64→9` + 数字偏置 | 19,498 | 6 | 1.4 M |
+| value 头 | `1x1 256→128` → mean/max/min/std/policy 加权 5 路池化 → 664 → MLP 128 | 120,114 | 6 | 2.7 M |
+| **合计** | | **2,899,308** | **49** | **225.0 M** |
 
 三个和现役不同的选择，每个都有具体原因：
 
@@ -127,42 +128,64 @@ python training/bench_arch.py --device cuda --shapes \
 - **注意力只花在 81 个 token 上。** 9×9 的全局注意力是 6,561 个 pair、一个 `81×81×32` 的批量
   矩阵乘；位置偏置用 17×17 的静态表（每头 289 个参数），不用 smolgen（它要多一个 384 维 MLP 去
   动态生成同一张表）。数弈的估值依赖全局手牌约束，这是"每格都要看全局"最便宜的实现。
-- **价值出口 3 路池化**：mean / max / **policy 加权 mean**。第三个是新增的表达力：按策略打算下
-  哪里给格子加权，比 1 通道等权平均多两个数量级的信息（288+24 维 vs 25 维）。
+- **价值出口 5 路池化**：mean / max / min / std / **policy 加权 mean**，5×128 + 24 = 664 维。
+  最后一个按策略打算下哪里给格子加权；min 与 std 描述"这盘棋定没定型"，在 81 格上成本可以
+  忽略。对照：b6c96 是 32×3 = 96 维，外部模型是 192×15 = 2880 维。
+
+### 2.1 带宽审计：对照围棋是怎么做的
+
+2026-12-02 的决定是"信息带宽不能低于 b6c96，也不能低于外部 ONNX 模型"。对照的是**围棋模型
+为什么这么设计**，不是照抄 KataGo 的参数：
+
+| 围棋里的信息通路 | 为什么围棋需要 | 数弈的对应物 | v5 的做法 |
+|---|---|---|---|
+| 5×5 输入层 | 一层就看到局部棋形，不用堆两个 3×3 | 相邻同数、阻挡关系都在邻域 | **5×5 stem**（参数 243,712，MAC 0.8M→19.2M） |
+| stem 注入全局量 | 手数/规则是全局约束 | 剩余手牌、A、轮次 | 第 0 层 `Linear(24→256)` 加进每一格 |
+| 每个池化块再注入一次 | 全局上下文不是一次性上下文 | 手牌约束贯穿全局 | **每个 attention 块入口再注入一次** |
+| policy 头在合并后 norm+act | 格特征与全局特征要有非线性交互 | "哪个数字"受手牌约束，又受格子约束 | **合并后 BN + Mish 再过 1×1** |
+| 32 通道 policy 头 | 729 个输出的隐藏层不够宽会塌 | 同样 | **64 通道**（256 通道主干的 25%，KataGo 是 33%） |
+| 32×3 池化价值出口 | 每格 1 个数会丢掉空间信息 | 同上 | **128×5 + 24 = 664 维**（b6c96 的 6.9 倍） |
+| ownership 逐格监督 | 稠密的逐格梯度，直接指向终局 | 终局每格的数字决定得分 | **未做**，需要 shard 存终局棋盘，见 §9 |
+
+逐项算下来，v5 现在是 **2.90 M 参数 / 49 层 / 225 M MAC**（改之前是 2.59 M / 47 层 / 205 M），
+比 b6c96（1.03 M / 21 层 / 83 M）在每个输出口上都宽，比外部模型的 87 层便宜 3.5 倍。
 
 ## 3. 与两个参照的对照
 
 | | 现役 b6c96 | **v5** | 外部 `tf3-b7c192nbt` |
 |---|---:|---:|---:|
-| 参数 | 1.03 M | 2.59 M | 18.6 M |
-| 层数 | 21 | 47 | 87 |
-| MAC/次 | 83 M | 205 M | ~495 M（我们的同构版本） |
-| 价值出口 | 1 维 | 288+24 维 | 2880 维 |
+| 参数 | 1.03 M | **2.90 M** | 18.6 M |
+| 层数 | 21 | **49** | 87 |
+| MAC/次 | 83 M | **225 M** | ~495 M（我们的同构版本） |
+| 输入层 | 5×5 | **5×5** | token 嵌入 |
+| 价值出口 | 96 维 | **664 维** | 2880 维 |
+| policy 头 | 32 通道 + 池化 | **64 通道 + 池化 + norm/act** | 384 通道 |
 | 主干归一化 | 无 | 无（固定缩放） | BN + LN |
-| 全局量进主干 | 否，只在头里 | **是，第 0 层** | 是，token 相加 |
+| 全局量进主干 | 否，只在头里 | **第 0 层 + 每个 attention 块** | 是，token 相加 |
 | 主干块 | 6 个普通残差 | 4 nbt + 2 attn | 7 nbt + 3 attn |
 
 规模上是"抄结构、不抄大小"：把 384/192 缩到 256/128，块数 10 缩到 6，让它在 8 vCPU + 3080
 上每代还能压进 1.2 小时。
 
-## 4. 模型格式 v5（提案，未实现）
+## 4. 模型格式 v5（已实现）
 
-`SHUYINN5`。原则沿用 `nn.h:31`：旧版本必须仍然能加载。
+`SHUYINN5`，48 字节定长头。原则沿用 `nn.h`：旧版本必须仍然能加载。
 
 ```
 magic[8] = "SHUYINN5"
-u32 version (=5), u32 input_planes, u32 globals, u32 channels, u32 mid,
-u32 n_blocks, u32 n_attention, u8 block_kinds[n_blocks]   # 0=plain,1=nbt,2=attention
-u32 flags   # bit0 score head, bit1 attention present
-f32 tensors，按固定顺序，全部 little-endian、逐层权重的原始布局
+u32 version(=5), input_planes, globals, channels, mid, n_blocks, n_attention, kind_bits
+u32 flags        # bit0 score head, bit8..15 stem kernel size
+u8 ruleset, u8 feature_version, u16 heads
+f32 tensors，按固定顺序，little-endian
 ```
 
-顺序：stem_conv, stem_bn(scale,bias,mean,var), stem_global, 每个块按种类
-（nbt: down/bias, conv1, conv2, up；attention: ln1, q,k,v,out, ln2, ff1,ff2, bias 17×17）,
-policy（bn, cell, cell_out, glob_in, glob_out, digit_bias）, value（bn, conv, zn, fc1, out, score）。
+`kind_bits` 每块 2 bit（0=nbt，2=attention），低块在前。stem kernel 写在 flags 里，因为它
+决定第一个张量的长度（C×planes×k×k），读端猜错就会错位。张量顺序由
+`training/arch_nbtft.py: v5_tensors` 定义，`engine/src/nn_v5.cpp` 的 reader 逐项镜像；BatchNorm
+一律存折叠后的 (scale, bias)，注意力块里的 LayerNorm 原样存。
 
-**写这个格式必须和 `engine/src/nn.cpp` 的 reader 同一次提交**，否则就是又一个
-"SYSELF5 读成 0 条"（那次代价是一整个自对弈代白跑，见 [RUN_3080_TRIAL](RUN_3080_TRIAL.zh-CN.md) §4）。
+**格式以字节为准**：写端和读端必须同一次提交，否则就是又一个"SYSELF5 读成 0 条"
+（那次代价是一整个自对弈代白跑，见 [RUN_3080_TRIAL](RUN_3080_TRIAL.zh-CN.md) §4）。
 
 ## 5. 引擎改动
 
@@ -226,7 +249,7 @@ logits/value/score。
   50%，问题在 bootstrap 或引擎 parity，不在架构——先修那个，不要急着看第 3 代。
 - 判定窗口 10–20 代（12–24 小时），不是一小时：b6c96 那条链已经练了几千代，v5 前几代追不上
   是正常的，追得上才是 bootstrap 出了奇迹。
-- 证伪条件写在前面：45 层实测 **<12k evals/s** ⇒ "层数驱动"假设错，形状重选；新链 20 代后
+- 证伪条件写在前面：47 层实测 **<12k evals/s** ⇒ "层数驱动"假设错，形状重选；新链 20 代后
   **Elo/小时没有提升** ⇒ "小模型容量到头"假设错，那时该回头看目标函数（分数分布头 / A 移出网络）
   而不是继续加宽。
 
@@ -237,3 +260,20 @@ logits/value/score。
 - 历史着法平面：数弈规则只看棋盘，优先级最低。
 - `pipeline.py` 仍然导出**末代**而不是最优 epoch（预检两次指出最好 epoch 在 3/8）：这个话题
   独立于架构，仍未修。
+
+## 9. 还差一项：ownership（逐格监督）+ SYSELF6
+
+围棋模型的 ownership 头给主干的是**稠密逐格梯度**，而且直接指向终局。数弈的对应物更直接：
+终局每格的数字决定得分，所以"预测终局每格的数字"（0..9，含空格）既是 ownership 又是分数的
+分解。v5 现在没有这一项，这是 §2.1 表里唯一还没补的带宽。
+
+为什么这次没一起做：它需要 **shard 里存终局棋盘**，而 `SYSELF5` 只有 `score`。所以要：
+
+1. `SYSELF6`：每行加 82 字节（终局 81 格 signed byte + 1 字节预留），行宽 2,943 → 3,025 B；
+   `tools/selfplay/selfplay_gpu.cpp` 写、`training/train_resnet.py` 读，两处同一次提交。
+2. 网络：`1x1 256→10`（空 + 数字 1..9）→ 810 个 logits，+2,570 参数、1 层；训练用交叉熵，
+   推理时**丢弃**（引擎不需要它，KataGo 也是这么处理辅助头的）。
+3. 格式：多一个可选张量，flags 加一位表示存在；引擎读到它之后跳过。
+
+成本：+1 层、约 2.5k 参数；数据侧要重新产语料——而 bootstrap 本来就要重产（§0.2），所以
+**这两件事应该在同一个窗口做掉，且都在 bootstrap 之前**。在那之前不要开始训练 v5。

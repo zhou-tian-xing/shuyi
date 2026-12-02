@@ -32,10 +32,16 @@ constexpr int kHeaderSize = 48;
 constexpr int kMaxChannelsV5 = 512;
 constexpr int kMaxBlocksV5 = 16;
 constexpr int kRelWidth = 17;   // 9 rows + 9 rows - 1
+// Head widths.  They are constants here rather than header fields because the
+// file already pins them by length: a mismatch shows up as "truncated weights"
+// or "trailing bytes", and the parity test names the layer.
+constexpr int kPolicyChannelsV5 = 64;
+constexpr int kValueChannelsV5 = 128;
+constexpr int kValueHiddenV5 = 128;
+constexpr int kValuePoolsV5 = 5;
+constexpr int kStemKernelMax = 9;
 
 constexpr int kPlane = kCells;
-constexpr int kPadSize = kSize + 2;
-constexpr int kPadPlane = kPadSize * kPadSize;
 
 inline float mish(float x) {
     // x * tanh(softplus(x)).  For x > 20 the softplus saturates at x and exp(x)
@@ -79,34 +85,40 @@ void conv1x1(const float* input, int inChannels, int outChannels, const float* w
     }
 }
 
-void conv3x3(const float* input, int inChannels, int outChannels, const float* weights,
-             const float* bias, float* output) {
+// Square convolution of any odd kernel size.  The stem is 5x5 (Go's models open
+// with a 5x5 for the same reason: one layer of local pattern, not one cell) and
+// the bottleneck blocks are 3x3, so the kernel is a parameter rather than a
+// second copy of this loop.
+void convKxK(const float* input, int inChannels, int outChannels, int kernel,
+             const float* weights, const float* bias, float* output) {
     Scratch& s = scratch();
-    s.padded.assign(static_cast<std::size_t>(inChannels) * kPadPlane, 0.0f);
+    const int pad = kSize + kernel - 1;
+    const int offset = (kernel - 1) / 2;
+    s.padded.assign(static_cast<std::size_t>(inChannels) * pad * pad, 0.0f);
     for (int ic = 0; ic < inChannels; ++ic) {
         const float* src = input + static_cast<std::size_t>(ic) * kPlane;
-        float* dst = s.padded.data() + static_cast<std::size_t>(ic) * kPadPlane;
+        float* dst = s.padded.data() + static_cast<std::size_t>(ic) * pad * pad;
         for (int y = 0; y < kSize; ++y) {
             const float* row = src + y * kSize;
-            float* out = dst + (y + 1) * kPadSize + 1;
+            float* out = dst + (y + offset) * pad + offset;
             for (int x = 0; x < kSize; ++x) out[x] = row[x];
         }
     }
     const float* padded = s.padded.data();
     for (int oc = 0; oc < outChannels; ++oc) {
         float* SHUYI_RESTRICT out = output + static_cast<std::size_t>(oc) * kPlane;
-        const float base = bias[oc];
+        const float base = bias ? bias[oc] : 0.0f;
         for (int i = 0; i < kPlane; ++i) out[i] = base;
-        const float* w = weights + static_cast<std::size_t>(oc) * inChannels * 9;
+        const float* w = weights + static_cast<std::size_t>(oc) * inChannels * kernel * kernel;
         for (int ic = 0; ic < inChannels; ++ic) {
-            const float* SHUYI_RESTRICT in = padded + static_cast<std::size_t>(ic) * kPadPlane;
-            const float* SHUYI_RESTRICT tap = w + ic * 9;
-            for (int ky = 0; ky < 3; ++ky) {
-                for (int kx = 0; kx < 3; ++kx) {
-                    const float weight = tap[ky * 3 + kx];
-                    const float* SHUYI_RESTRICT src = in + ky * kPadSize + kx;
+            const float* SHUYI_RESTRICT in = padded + static_cast<std::size_t>(ic) * pad * pad;
+            const float* SHUYI_RESTRICT tap = w + ic * kernel * kernel;
+            for (int ky = 0; ky < kernel; ++ky) {
+                for (int kx = 0; kx < kernel; ++kx) {
+                    const float weight = tap[ky * kernel + kx];
+                    const float* SHUYI_RESTRICT src = in + ky * pad + kx;
                     for (int y = 0; y < kSize; ++y) {
-                        const float* SHUYI_RESTRICT srcRow = src + y * kPadSize;
+                        const float* SHUYI_RESTRICT srcRow = src + y * pad;
                         float* SHUYI_RESTRICT dstRow = out + y * kSize;
                         for (int x = 0; x < kSize; ++x) dstRow[x] += weight * srcRow[x];
                     }
@@ -213,7 +225,14 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     heads_ = static_cast<int>(heads);
     attention_ = static_cast<int>(attention);
     ruleset_ = static_cast<Ruleset>(ruleset);
-    (void)flags;   // the score head is always present in v5
+    // bit 0 is the score head (always present in v5); bits 8..15 carry the stem
+    // kernel size, which changes the length of the first tensor.
+    stemKernel_ = static_cast<int>((flags >> 8) & 0xFFu);
+    if (stemKernel_ < 1 || stemKernel_ > kStemKernelMax || stemKernel_ % 2 == 0) {
+        if (error) *error = "bad v5 stem kernel size " + std::to_string(stemKernel_) + ": " + path;
+        clear();
+        return false;
+    }
     const int C = channels_;
     const int M = mid_;
 
@@ -244,7 +263,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         ok = static_cast<bool>(in);
     };
 
-    readFloats(stemW_, static_cast<std::size_t>(C) * inputPlanes_);
+    readFloats(stemW_, static_cast<std::size_t>(C) * inputPlanes_ * stemKernel_ * stemKernel_);
     readFloats(stemScale_, C);
     readFloats(stemBias_, C);
     readFloats(stemGlobalW_, static_cast<std::size_t>(C) * globals_);
@@ -262,6 +281,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
             readFloats(block.upB, C);
         } else {
             AttentionBlock& block = attn_[attnIndex_[index]];
+            readFloats(block.globProjW, static_cast<std::size_t>(C) * globals_);
+            readFloats(block.globProjB, C);
             readFloats(block.ln1Gamma, C);
             readFloats(block.ln1Beta, C);
             readFloats(block.ln2Gamma, C);
@@ -281,29 +302,33 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
             readFloats(block.relBias, static_cast<std::size_t>(heads_) * kRelWidth * kRelWidth);
         }
     }
+    const int P = kPolicyChannelsV5;
+    const int V = kValueChannelsV5;
+    const int H = kValueHiddenV5;
+    const int poolWidth = kValuePoolsV5 * V + globals_;
     readFloats(policyScale_, C);
     readFloats(policyBias_, C);
-    readFloats(policyCellW_, static_cast<std::size_t>(32) * C);
-    readFloats(policyCellB_, 32);
-    readFloats(policyOutW_, static_cast<std::size_t>(9) * 32);
+    readFloats(policyCellW_, static_cast<std::size_t>(P) * C);
+    readFloats(policyCellB_, P);
+    readFloats(policyGlobInW_, static_cast<std::size_t>(P) * globals_);
+    readFloats(policyGlobInB_, P);
+    readFloats(policyMixScale_, P);
+    readFloats(policyMixBias_, P);
+    readFloats(policyOutW_, static_cast<std::size_t>(9) * P);
     readFloats(policyOutB_, 9);
-    readFloats(policyGlobInW_, static_cast<std::size_t>(32) * globals_);
-    readFloats(policyGlobInB_, 32);
-    readFloats(policyGlobOutW_, static_cast<std::size_t>(9) * 32);
-    readFloats(policyGlobOutB_, 9);
     readFloats(policyDigitW_, static_cast<std::size_t>(9) * globals_);
     readFloats(policyDigitB_, 9);
     readFloats(valueScale_, C);
     readFloats(valueBias_, C);
-    readFloats(valueConvW_, static_cast<std::size_t>(96) * C);
-    readFloats(valueConvB_, 96);
-    readFloats(valueZnScale_, 3 * 96 + globals_);
-    readFloats(valueZnBias_, 3 * 96 + globals_);
-    readFloats(valueFc1W_, static_cast<std::size_t>(96) * (3 * 96 + globals_));
-    readFloats(valueFc1B_, 96);
-    readFloats(valueOutW_, 96);
+    readFloats(valueConvW_, static_cast<std::size_t>(V) * C);
+    readFloats(valueConvB_, V);
+    readFloats(valueZnScale_, poolWidth);
+    readFloats(valueZnBias_, poolWidth);
+    readFloats(valueFc1W_, static_cast<std::size_t>(H) * poolWidth);
+    readFloats(valueFc1B_, H);
+    readFloats(valueOutW_, H);
     readFloats(valueOutB_, 1);
-    readFloats(valueScoreW_, 96);
+    readFloats(valueScoreW_, H);
     readFloats(valueScoreB_, 1);
     if (!ok) {
         clear();
@@ -335,10 +360,10 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
     s.b.resize(static_cast<std::size_t>(C) * kPlane);
     s.tokens.resize(static_cast<std::size_t>(C) * kPlane);
 
-    // Stem: 1x1 conv, folded BatchNorm, Mish, then the globals as an additive
+    // Stem: 5x5 conv, folded BatchNorm, Mish, then the globals as an additive
     // per-channel term.  The globals reach the trunk at layer 0, not only at the
     // heads -- that was the point of the change.
-    conv1x1(planes, inputPlanes_, C, stemW_.data(), nullptr, s.a.data());
+    convKxK(planes, inputPlanes_, C, stemKernel_, stemW_.data(), nullptr, s.a.data());
     for (int c = 0; c < C; ++c) {
         const float* w = stemGlobalW_.data() + static_cast<std::size_t>(c) * globals_;
         float g = stemGlobalB_[c];
@@ -358,14 +383,23 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
             conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), s.head.data());
             for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
             s.c.resize(static_cast<std::size_t>(M) * kPlane);
-            conv3x3(s.head.data(), M, M, block.conv1W.data(), block.conv1B.data(), s.c.data());
+            convKxK(s.head.data(), M, M, 3, block.conv1W.data(), block.conv1B.data(), s.c.data());
             for (int i = 0; i < M * kPlane; ++i) s.c[i] = mish(s.c[i]);
-            conv3x3(s.c.data(), M, M, block.conv2W.data(), block.conv2B.data(), s.head.data());
+            convKxK(s.c.data(), M, M, 3, block.conv2W.data(), block.conv2B.data(), s.head.data());
             for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
             conv1x1(s.head.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
             for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
         } else {
             const AttentionBlock& block = attn_[attnIndex_[index]];
+            // Re-inject the globals here, the way Go's pooling blocks do: the
+            // hand constraint is not a one-time context.
+            for (int c = 0; c < C; ++c) {
+                float g = block.globProjB[c];
+                const float* w = block.globProjW.data() + static_cast<std::size_t>(c) * globals_;
+                for (int i = 0; i < globals_; ++i) g += w[i] * globals[i];
+                float* row = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+                for (int t = 0; t < kPlane; ++t) row[t] += g;
+            }
             // Channel-major -> token-major, so each cell is one contiguous row.
             for (int c = 0; c < C; ++c) {
                 const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
@@ -497,29 +531,33 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
         const float scale = policyScale_[c], bias = policyBias_[c];
         for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
     }
-    constexpr int kPolicyChannels = 32;
+    constexpr int kPolicyChannels = kPolicyChannelsV5;
     std::vector<float> cell(static_cast<std::size_t>(kPolicyChannels) * kPlane);
     conv1x1(s.b.data(), C, kPolicyChannels, policyCellW_.data(), policyCellB_.data(), cell.data());
     for (int i = 0; i < kPolicyChannels * kPlane; ++i) cell[i] = mish(cell[i]);
-    std::vector<float> perCell(static_cast<std::size_t>(9) * kPlane);
-    conv1x1(cell.data(), kPolicyChannels, 9, policyOutW_.data(), policyOutB_.data(), perCell.data());
 
-    std::array<float, kPolicyChannels> pooled{};
+    // Combine the pooled globals into the cell features, then normalise and
+    // activate: adding them straight to the logits would make the global context
+    // a constant offset per digit that can never change the cell preference.
+    std::vector<float> pooled(static_cast<std::size_t>(kPolicyChannels));
     for (int o = 0; o < kPolicyChannels; ++o) {
         float sum = policyGlobInB_[o];
         for (int g = 0; g < globals_; ++g) {
             sum += policyGlobInW_[static_cast<std::size_t>(o) * globals_ + g] * globals[g];
         }
-        pooled[o] = mish(sum);
+        pooled[o] = sum;
     }
-    std::array<float, 9> pooledOut{};
+    for (int o = 0; o < kPolicyChannels; ++o) {
+        float* row = cell.data() + static_cast<std::size_t>(o) * kPlane;
+        const float add = pooled[o];
+        const float scale = policyMixScale_[o], bias = policyMixBias_[o];
+        for (int t = 0; t < kPlane; ++t) row[t] = mish((row[t] + add) * scale + bias);
+    }
+    std::vector<float> perCell(static_cast<std::size_t>(9) * kPlane);
+    conv1x1(cell.data(), kPolicyChannels, 9, policyOutW_.data(), policyOutB_.data(), perCell.data());
+
     std::array<float, 9> digit{};
     for (int d = 0; d < 9; ++d) {
-        float sum = policyGlobOutB_[d];
-        for (int i = 0; i < kPolicyChannels; ++i) {
-            sum += policyGlobOutW_[static_cast<std::size_t>(d) * kPolicyChannels + i] * pooled[i];
-        }
-        pooledOut[d] = sum;
         float bias = policyDigitB_[d];
         for (int g = 0; g < globals_; ++g) {
             bias += policyDigitW_[static_cast<std::size_t>(d) * globals_ + g] * globals[g];
@@ -531,13 +569,13 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
     for (int d = 0; d < 9; ++d) {
         const float* row = perCell.data() + static_cast<std::size_t>(d) * kPlane;
         for (int c = 0; c < kPlane; ++c) {
-            out.policy[c * 9 + d] = row[c] + pooledOut[d] + digit[d];
+            out.policy[c * 9 + d] = row[c] + digit[d];
             s.cellMass[c] += row[c];
         }
     }
 
     // ---- value head --------------------------------------------------------
-    constexpr int kValueChannels = 96;
+    constexpr int kValueChannels = kValueChannelsV5;
     s.valueMap.resize(static_cast<std::size_t>(kValueChannels) * kPlane);
     for (int c = 0; c < C; ++c) {
         const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
@@ -550,6 +588,8 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
 
     std::array<float, kValueChannels> mean{};
     std::array<float, kValueChannels> peak{};
+    std::array<float, kValueChannels> trough{};
+    std::array<float, kValueChannels> spread{};
     std::array<float, kValueChannels> weighted{};
     float massPeak = s.cellMass[0];
     for (int c = 1; c < kPlane; ++c) massPeak = std::max(massPeak, s.cellMass[c]);
@@ -561,36 +601,46 @@ NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const 
     for (int c = 0; c < kPlane; ++c) s.cellMass[c] /= massTotal;
     for (int oc = 0; oc < kValueChannels; ++oc) {
         const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
-        float sum = 0.0f, big = row[0], acc = 0.0f;
+        float sum = 0.0f, big = row[0], small = row[0], acc = 0.0f;
         for (int i = 0; i < kPlane; ++i) {
             sum += row[i];
             big = std::max(big, row[i]);
+            small = std::min(small, row[i]);
             acc += s.cellMass[i] * row[i];
         }
-        mean[oc] = sum / static_cast<float>(kPlane);
+        const float average = sum / static_cast<float>(kPlane);
+        float variance = 0.0f;
+        for (int i = 0; i < kPlane; ++i) {
+            const float d = row[i] - average;
+            variance += d * d;
+        }
+        mean[oc] = average;
         peak[oc] = big;
+        trough[oc] = small;
+        spread[oc] = std::sqrt(variance / static_cast<float>(kPlane));
         weighted[oc] = acc;
     }
-    // Fixed-size: the widest pool vector is 3*96 + 24, and a compile-time bound
-    // keeps the compiler from inventing an overflow warning out of a runtime one.
-    const int zn = 3 * kValueChannels + globals_;
-    std::array<float, 3 * kValueChannels + kResGlobalFeatures> z{};
+    // mean / max / min / std, then the policy-weighted mean, then the globals.
+    const int zn = kValuePoolsV5 * kValueChannels + globals_;
+    std::array<float, kValuePoolsV5 * kValueChannelsV5 + kResGlobalFeatures> z{};
     for (int i = 0; i < kValueChannels; ++i) {
         z[i] = mean[i];
         z[kValueChannels + i] = peak[i];
-        z[2 * kValueChannels + i] = weighted[i];
+        z[2 * kValueChannels + i] = trough[i];
+        z[3 * kValueChannels + i] = spread[i];
+        z[4 * kValueChannels + i] = weighted[i];
     }
-    for (int g = 0; g < globals_; ++g) z[3 * kValueChannels + g] = globals[g];
+    for (int g = 0; g < globals_; ++g) z[5 * kValueChannels + g] = globals[g];
     for (int i = 0; i < zn; ++i) z[i] = z[i] * valueZnScale_[i] + valueZnBias_[i];
-    std::array<float, 96> hidden{};
-    for (int h = 0; h < 96; ++h) {
+    std::array<float, kValueHiddenV5> hidden{};
+    for (int h = 0; h < kValueHiddenV5; ++h) {
         float sum = valueFc1B_[h];
         for (int i = 0; i < zn; ++i) sum += valueFc1W_[static_cast<std::size_t>(h) * zn + i] * z[i];
         hidden[h] = mish(sum);
     }
     float v = valueOutB_[0];
     float sc = valueScoreB_[0];
-    for (int h = 0; h < 96; ++h) {
+    for (int h = 0; h < kValueHiddenV5; ++h) {
         v += valueOutW_[h] * hidden[h];
         sc += valueScoreW_[h] * hidden[h];
     }

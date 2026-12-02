@@ -319,6 +319,10 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 - **更正二**：热启动能做。Net2Net 只适合同族形状，v5 走**蒸馏 bootstrap**（旧模型当老师）。
   历史语料已随租用机器丢失（最后一代累计 4.79M 局面），bootstrap 语料要重新产：30 万局面约
   1.8 小时自对弈 + 1.5–3 小时蒸馏。
+- **带宽按围棋的模型补齐**（2026-12-02，训练前）：5×5 输入层、每个 attention 块再注入一次全局量、
+  policy 头合并后 norm+act、policy 头 32→64 通道、价值出口 3 路 96 → **5 路 128（664 维）**。
+  改完 2.90 M 参数 / 49 层 / 225 M MAC（原来 2.59 M / 47 / 205），代价约 +10%。
+  逐项对照与理由见规格 §2.1；唯一还没补的是 ownership 逐格监督，它要 SYSELF6 存终局棋盘。
 - **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
   `--attention-blocks` 非零时自动切换，旧的 `b6c96-...` 不变（历史模型按名字索引）。
 - **格式 v5 与 CPU 引擎已打通**（没有用 GPU）：`arch_nbtft.save_v5/load_v5` ↔ `nn_v5.cpp`，
