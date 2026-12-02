@@ -301,6 +301,27 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 
 ## 6. 改进记录
 
+### 2026-12-02 · 下一代架构 v5：nbt + attention，以及两条被推翻的旧结论
+
+规格见 [docs/reports/ARCH_V5_SPEC.zh-CN.md](../docs/reports/ARCH_V5_SPEC.zh-CN.md)，网络在
+`training/arch_nbtft.py`（2.59M 参数、47 层、205M MAC），形状/层数/初始化由
+`training/tests/test_arch_nbtft.py` 钉住。
+
+- **形状按层数定，不按参数量定。** 3080 上实测：b6c96 21 层 54,977 evals/s；nbt 10×192 与
+  nbtft 7nbt+3tf 都是 87 层，MAC 差 22% 而吞吐只差 2.6%。每个额外层约 5%，所以外部模型那
+  个 87 层的形状是 5.4×、一代 4.4 小时，窗口装不下。
+- **主干不设 BatchNorm**：12 个 norm 层占 20% 运行时间，且 pre-activation 的 BN 折不进残差和。
+  改固定缩放初始化；两个头的 BN 加载时折进后面的 conv。
+- **价值出口 1 维 → 96×3 池化**，全局量在第 0 层进主干（shard 格式不变）。
+- **更正一**：b10c128"容量没变强"不能当证据。那三次 run 的 lr 是 1e-4（从未预检）、起点是
+  Net2Net 长出来的（gen 0 与父代逐位相同）、判定是 300 局（95% 约 ±40 Elo），更早那次还是
+  目标里没有位置信息。旧结论与"4.9M 局面"这个数字一并作废。
+- **更正二**：热启动能做。Net2Net 只适合同族形状，v5 走**蒸馏 bootstrap**（旧模型当老师）。
+  历史语料已随租用机器丢失（最后一代累计 4.79M 局面），bootstrap 语料要重新产：30 万局面约
+  1.8 小时自对弈 + 1.5–3 小时蒸馏。
+- **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
+  `--attention-blocks` 非零时自动切换，旧的 `b6c96-...` 不变（历史模型按名字索引）。
+
 ### 2026-11-24 · 第三套规则：无过手（nopass），并设为默认
 
 规则：落子限制与阻挡完全相同，但**没有过手**——轮到一方而它无处可落，棋局立刻终局计分。

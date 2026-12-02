@@ -51,6 +51,22 @@ DEFAULT_SELFPLAY_GPU = REPO / "build" / "shuyi_selfplay_gpu"
 DEFAULT_TRAINER = REPO / "training" / "train_resnet.py"
 TOTAL_PLIES = 54
 MOVES = 729
+# KataGo's convention, with the architecture family spelled out: the external
+# model we measured against is `tf3-b7c192nbt` -- 3 attention blocks, 7
+# bottleneck blocks, 128-wide bottleneck (192 there, 2x that in the trunk).
+# A trunk with attention blocks puts the count in front and marks itself `nbt`,
+# so a v5 model reads `tf2-b4c128nbt-s12000-d600000.bin`.
+NAME_TEMPLATE_RESNET = "b{blocks}c{channels}-s{steps}-d{data}"
+NAME_TEMPLATE_NBT = "tf{tf}-b{blocks}c{channels}nbt-s{steps}-d{data}"
+
+
+def default_name_template(attention_blocks=0):
+    return NAME_TEMPLATE_NBT if attention_blocks else NAME_TEMPLATE_RESNET
+
+
+def model_filename(template, blocks, channels, steps, data, attention_blocks=0):
+    return template.format(blocks=blocks, channels=channels, steps=steps,
+                           data=data, tf=attention_blocks)
 
 
 def now():
@@ -679,17 +695,24 @@ def main(argv=None):
     # cumulative optimizer steps, data the cumulative self-play positions.  The
     # rule set is NOT in the file name: it is a byte in the model header and the
     # run directory already separates the two rule sets.
-    parser.add_argument("--name-template",
-                        default="b{blocks}c{channels}-s{steps}-d{data}")
+    parser.add_argument("--attention-blocks", type=int, default=0,
+                        help="attention blocks in the trunk; >0 switches to the nbt name form")
+    parser.add_argument("--name-template", default=None,
+                        help=f"default: {NAME_TEMPLATE_RESNET}, or {NAME_TEMPLATE_NBT} "
+                             f"when --attention-blocks is set")
     args = parser.parse_args(argv)
+    if args.name_template is None:
+        args.name_template = default_name_template(args.attention_blocks)
     args.selfplay_gpu = str(resolve_binary(args.selfplay_gpu))
     args.trainer = str(resolve_binary(args.trainer))
     if not args.run_name:
-        # One directory per run, always named the same way: b4c32-nopass-20261124.
+        # One directory per run, always named the same way: b4c32-nopass-20261124,
+        # or tf2-b4c128-nopass-20261202 once the trunk has attention blocks.
         # The architecture and rule set say what the run *is*; the date keeps two
         # runs of the same shape apart.  Nothing else belongs in the name.
-        args.run_name = (f"b{args.blocks}c{args.channels}-{args.ruleset}-"
-                         f"{time.strftime('%Y%m%d')}")
+        prefix = (f"tf{args.attention_blocks}-b{args.blocks}c{args.channels}"
+                  if args.attention_blocks else f"b{args.blocks}c{args.channels}")
+        args.run_name = f"{prefix}-{args.ruleset}-{time.strftime('%Y%m%d')}"
     if args.komi is None:
         # Measured, not guessed.  classic -0.5 (Red 52% at 0 on the 3080 run).
         # blocking +1.26 (avalue.py: A* = +1.26, SE 0.22, 192 visits).
@@ -970,12 +993,12 @@ def main(argv=None):
                 f"the chain advances anyway (sequential training), but this generation "
                 f"is a regression on its own data")
         record["continues_training_chain"] = True
-        model_name = args.name_template.format(
-            blocks=args.blocks, channels=args.channels,
-            steps=cumulative_steps, data=cumulative_data,
-        )
-        record["model_name"] = model_name
-        final_model = models_dir / f"{model_name}.bin"
+        # `model_filename` rather than a shadowing local: the record key stays
+        # `model_name`, which is what every manifest reader looks for.
+        name = model_filename(args.name_template, args.blocks, args.channels,
+                              cumulative_steps, cumulative_data, args.attention_blocks)
+        record["model_name"] = name
+        final_model = models_dir / f"{name}.bin"
         record["final_model"] = str(final_model)
         if not args.dry_run:
             # Move, not copy: one model file per generation, under the name that
