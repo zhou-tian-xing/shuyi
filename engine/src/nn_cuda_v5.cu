@@ -493,6 +493,10 @@ struct CudaNbtftNet::Impl {
     bool allocateFor(int batch, std::string* error);
     void gemm(int m, int n_, int k, const float* a, int lda, const float* b, int ldb, float* c,
               int ldc);
+    // Same product without the A transpose, for callers whose left operand is
+    // already (m x k) in memory.
+    void gemmNoTranspose(int m, int n_, int k, const float* a, int lda, const float* b, int ldb,
+                         float* c, int ldc);
     void conv(const float* x, int cin, int cout, int k, const float* wgt, const float* bias,
               float* y, int act);
     void runBlockNbt(const DNbt& block);
@@ -691,15 +695,38 @@ void CudaNbtftNet::Impl::gemm(int m, int n_, int k, const float* a, int lda, con
     }
 }
 
+void CudaNbtftNet::Impl::gemmNoTranspose(int m, int n_, int k, const float* a, int lda,
+                                         const float* b, int ldb, float* c, int ldc) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasStatus_t status =
+        cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n_, k, &alpha, a, lda, b, ldb, &beta, c,
+                    ldc);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "cublasSgemmN %d: m=%d n=%d k=%d lda=%d ldb=%d ldc=%d\n",
+                     static_cast<int>(status), m, n_, k, lda, ldb, ldc);
+    }
+}
+
 // y[cout][n] = W . x + bias, optionally followed by mish.  W is [cout][cin*k*k].
 void CudaNbtftNet::Impl::conv(const float* x, int cin, int cout, int k, const float* wgt,
                               const float* bias, float* y, int act) {
     const int kk = k * k;
-    const long long work = static_cast<long long>(cin) * kk * n;
-    im2colKernel<<<static_cast<int>(std::min<long long>((work + kBlock - 1) / kBlock, 4096)), kBlock,
-                   0, stream>>>(x, dCol, cin, static_cast<int>(n), k);
-    gemm(static_cast<int>(n), cout, cin * kk, dCol, cin * kk, wgt, cin * kk, y,
-         static_cast<int>(n));
+    if (k == 1) {
+        // A 1x1 convolution is a plain GEMM on the activation buffer.  x is
+        // [cin][n], which as a column-major matrix is (n x cin) with ld = n --
+        // already the (m x k) the product needs, so the im2col copy would only
+        // duplicate several megabytes.  Eleven of the fifteen convolutions per
+        // evaluation are 1x1, and the copy was measurable.
+        gemmNoTranspose(static_cast<int>(n), cout, cin, x, static_cast<int>(n), wgt, cin, y,
+                        static_cast<int>(n));
+    } else {
+        const long long work = static_cast<long long>(cin) * kk * n;
+        im2colKernel<<<static_cast<int>(std::min<long long>((work + kBlock - 1) / kBlock, 4096)),
+                       kBlock, 0, stream>>>(x, dCol, cin, static_cast<int>(n), k);
+        gemm(static_cast<int>(n), cout, cin * kk, dCol, cin * kk, wgt, cin * kk, y,
+             static_cast<int>(n));
+    }
     if (bias || act) {
         const long long total = static_cast<long long>(cout) * n;
         biasActKernel<<<static_cast<int>((total + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
