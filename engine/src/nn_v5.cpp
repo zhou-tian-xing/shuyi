@@ -24,6 +24,7 @@ namespace {
 constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
 constexpr std::uint32_t kVersion5 = 5;
 constexpr std::uint32_t kFlagScoreHead = 1u << 0;
+constexpr std::uint32_t kFlagOwnership = 1u << 1;
 constexpr std::uint8_t kKindNbt = 0;
 constexpr std::uint8_t kKindAttention = 2;
 constexpr std::uint8_t kFeatureVersion = 1;
@@ -39,6 +40,7 @@ constexpr int kPolicyChannelsV5 = 64;
 constexpr int kValueChannelsV5 = 128;
 constexpr int kValueHiddenV5 = 128;
 constexpr int kValuePoolsV5 = 5;
+constexpr int kOwnClassesV5 = 19;
 constexpr int kStemKernelMax = 9;
 
 constexpr int kPlane = kCells;
@@ -330,6 +332,16 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(valueOutB_, 1);
     readFloats(valueScoreW_, H);
     readFloats(valueScoreB_, 1);
+    if (flags & kFlagOwnership) {
+        // Training-only head: read it so every later offset stays honest, then
+        // drop it.  The search never evaluates it -- the dense per-cell gradient
+        // is a training signal, not an output the engine has any use for.
+        std::vector<float> discard;
+        readFloats(discard, C);                  // folded BatchNorm scale
+        readFloats(discard, C);                  // folded BatchNorm bias
+        readFloats(discard, static_cast<std::size_t>(kOwnClassesV5) * C);
+        readFloats(discard, kOwnClassesV5);
+    }
     if (!ok) {
         clear();
         if (error) *error = "truncated weights: " + path;

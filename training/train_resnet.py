@@ -32,6 +32,8 @@ import time
 from pathlib import Path
 
 import numpy as np
+
+import arch_nbtft
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -48,11 +50,14 @@ GLOBAL_V3 = 22
 A_SCALE = 10.0
 POLICY = 729
 VALUE_HIDDEN = 32
+# 0 = empty, 1..9 = the mover's stone with that number, 10..18 = the opponent's.
+OWN_CLASSES = 19
 MAGIC1 = b"SYSELF1\x00"
 MAGIC2 = b"SYSELF2\x00"
 MAGIC3 = b"SYSELF3\x00"
 MAGIC4 = b"SYSELF4\x00"
 MAGIC5 = b"SYSELF5\x00"
+MAGIC6 = b"SYSELF6\x00"
 RULESET_NAMES = {0: "classic", 1: "blocking", 2: "nopass"}
 RULESET_CODES = {name: code for code, name in RULESET_NAMES.items()}
 
@@ -92,6 +97,26 @@ V5_DTYPE = np.dtype(
         ("ply", "u1"),
         ("score", "i1"),
         ("rootValue", "<f4"),
+    ],
+    align=False,
+)
+
+# v6 appends the board the game ended on: 81 signed cells plus a spare byte.
+# It is the target of the per-cell ownership head, and in this game it is also
+# the score decomposed -- the final number on a cell is what that cell is worth.
+V6_DTYPE = np.dtype(
+    [
+        ("side", "u1"),
+        ("board", "i1", (CELLS,)),
+        ("hand", "u1", (18,)),
+        ("policy", "<f4", (POLICY,)),
+        ("value", "<f4"),
+        ("game", "<u4"),
+        ("ply", "u1"),
+        ("score", "i1"),
+        ("rootValue", "<f4"),
+        ("finalBoard", "i1", (CELLS,)),
+        ("spare", "i1"),
     ],
     align=False,
 )
@@ -174,6 +199,15 @@ class ResNet(nn.Module):
 def _read_shard(path):
     with open(path, "rb") as f:
         magic = f.read(8)
+        if magic == MAGIC6:
+            version, count = struct.unpack("<II", f.read(8))
+            ruleset = struct.unpack("<B", f.read(1))[0]
+            f.read(3)
+            dtype = V6_DTYPE
+            data = np.fromfile(f, dtype=dtype, count=count)
+            if len(data) != count:
+                raise ValueError(f"truncated dataset {path}: {len(data)}/{count}")
+            return data, version, ruleset
         if magic == MAGIC5:
             version, count = struct.unpack("<II", f.read(8))
             ruleset = struct.unpack("<B", f.read(1))[0]
@@ -560,6 +594,38 @@ def save_bin(model, path):
     os.replace(tmp, path)
 
 
+def save_model(model, args):
+    """Write the model in whatever format its architecture uses.
+
+    One entry point on purpose: the pipeline, the checkpointer and the
+    export-all-paths all call this, and a second `if args.arch` at each site is
+    how a run ends up writing a ResNet-shaped file for a v5 net.
+    """
+    if args.arch == "nbtft":
+        arch_nbtft.save_v5(model, args.out, ruleset=RULESET_CODES[args.ruleset])
+    else:
+        save_bin(model, args.out)
+
+
+def build_model(args, globals_width):
+    """Construct the trunk named by --arch.
+
+    The two architectures do not share a weight layout, so this is the only
+    place that decides which class a run trains.
+    """
+    ruleset_code = RULESET_CODES[args.ruleset]
+    if args.arch == "nbtft":
+        trunk = tuple(args.trunk.split(",")) if args.trunk else arch_nbtft.TRUNK
+        model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
+                                    heads=args.heads_nbt, input_planes=args.input_planes,
+                                    globals_=globals_width)
+        model.use_score_head = True
+        return model
+    model = ResNet(args.channels, args.blocks, args.input_planes, ruleset_code, globals_width)
+    model.use_score_head = args.score_weight > 0
+    return model
+
+
 def augment_batch(x, policy, mask, generator=None):
     """Apply one random dihedral transform to a whole batch (on GPU)."""
     k = int(torch.randint(0, 4, (1,), device=x.device, generator=generator).item())
@@ -574,6 +640,26 @@ def augment_batch(x, policy, mask, generator=None):
         p = torch.flip(p, dims=(2,))
         m = torch.flip(m, dims=(2,))
     return x, p.reshape(-1, POLICY), m.reshape(-1, POLICY)
+
+
+def ownership_targets(data):
+    """Per-cell classes from the final board, in the mover's frame.
+
+    Go's ownership head answers "who ends up owning this point"; in this game the
+    stronger question is "what number ends up on this cell", because the final
+    board *is* the score decomposed.  Class 0 is an empty cell, 1..9 a stone of
+    the side to move with that number, 10..18 the opponent's.  Mover-relative so
+    the target agrees with the value and score heads, which are also relative.
+    """
+    board = data["finalBoard"].astype(np.int32)
+    sign = np.where(data["side"] == 0, 1, -1).astype(np.int32)[:, None]
+    relative = board * sign
+    classes = np.zeros_like(relative)
+    mine = relative > 0
+    theirs = relative < 0
+    classes[mine] = relative[mine]
+    classes[theirs] = 9 + (-relative[theirs])
+    return torch.from_numpy(classes)
 
 
 def split_by_game(data, val_fraction, seed):
@@ -658,6 +744,14 @@ def main(argv=None):
     parser.add_argument("--min-lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--value-weight", type=float, default=0.5)
+    parser.add_argument("--arch", choices=("resnet", "nbtft"), default="resnet",
+                        help="trunk architecture; nbtft writes SHUYINN5 (weights + format together)")
+    parser.add_argument("--trunk", default=None,
+                        help="nbtft block sequence, e.g. nbt,tf,nbt,nbt,tf,nbt")
+    parser.add_argument("--mid", type=int, default=128, help="nbtft bottleneck width")
+    parser.add_argument("--heads-nbt", type=int, default=8, help="nbtft attention heads")
+    parser.add_argument("--ownership-weight", type=float, default=0.0,
+                        help=">0 trains the per-cell ownership head (needs SYSELF6 data)")
     parser.add_argument("--score-weight", type=float, default=0.0,
                         help=">0 enables the score head (needs SYSELF4 data with a score field)")
     parser.add_argument("--label-smoothing", type=float, default=0.02)
@@ -766,6 +860,14 @@ def main(argv=None):
         if "score" not in data.dtype.names:
             raise SystemExit("--score-weight needs SYSELF4 data (with a score field)")
         score = torch.from_numpy(data["score"].astype(np.float32) / 30.0)
+    ownership = None
+    if args.ownership_weight > 0:
+        if "finalBoard" not in data.dtype.names:
+            raise SystemExit(
+                "--ownership-weight needs SYSELF6 data (with the final board); older shards "
+                "cannot say what the game ended on. Pass --ownership-weight 0 to train without it."
+            )
+        ownership = ownership_targets(data)
     legal = make_legal_mask(data, RULESET_CODES[args.ruleset])
     train_idx = torch.from_numpy(np.flatnonzero(train_mask))
     val_idx = torch.from_numpy(np.flatnonzero(val_mask))
@@ -781,11 +883,17 @@ def main(argv=None):
     )
 
     ruleset_code = RULESET_CODES[args.ruleset]
-    model = ResNet(args.channels, args.blocks, args.input_planes, ruleset_code,
-                   globals_width).to(device)
-    model.use_score_head = args.score_weight > 0
+    model = build_model(args, globals_width)
+    if args.arch == "nbtft" and not args.init_model:
+        # No normalisation layers in the trunk, so the initialisation is what
+        # holds the activation scale; a warm start already carries its own.
+        arch_nbtft.fixed_scale_init(model)
+    model = model.to(device)
     if args.init_model:
-        load_bin(model, args.init_model)
+        if args.arch == "nbtft":
+            arch_nbtft.load_v5(args.init_model, model)
+        else:
+            load_bin(model, args.init_model)
         print(f"warm start: {args.init_model}", flush=True)
     optimizer = torch.optim.Adam(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
@@ -905,10 +1013,15 @@ def main(argv=None):
                 policy_loss = -(bp * logp).sum(dim=1).mean()
                 value_loss = F.mse_loss(pred_value, bv)
                 loss = policy_loss + args.value_weight * value_loss
-                if score is not None and len(outputs) == 3:
+                if score is not None and len(outputs) >= 3:
                     bs = score[idx].to(device, non_blocking=True)
                     score_loss = F.smooth_l1_loss(outputs[2], bs)
                     loss = loss + args.score_weight * score_loss
+                if ownership is not None and len(outputs) >= 4:
+                    bo = ownership[idx].to(device, non_blocking=True)
+                    own_logits = outputs[3].reshape(outputs[3].shape[0], OWN_CLASSES, -1)
+                    ownership_loss = F.cross_entropy(own_logits, bo)
+                    loss = loss + args.ownership_weight * ownership_loss
 
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
@@ -993,9 +1106,9 @@ def main(argv=None):
                 torch.save(checkpoint, best_path)
 
         if args.save_every and (epoch + 1) % args.save_every == 0:
-            save_bin(model, args.out)
+            save_model(model, args)
 
-    save_bin(model, args.out)
+    save_model(model, args)
     if not math.isfinite(best_score) and history:
         best_score = min(float(row.get("val_loss", 1e9)) for row in history)
     summary = {

@@ -54,6 +54,8 @@ VALUE_HIDDEN = 128
 # mean*area and max; min and std cost nothing on 81 cells and describe the
 # dispersion that "is this board settled" actually depends on.
 VALUE_POOLS = 5
+# 0 = empty, 1..9 = the mover's stone with that number, 10..18 = the opponent's.
+OWN_CLASSES = 19
 
 
 class NbtBlock(nn.Module):
@@ -222,6 +224,28 @@ class ValueHead(nn.Module):
         return torch.sigmoid(self.out(z)).squeeze(1), torch.tanh(self.score(z)).squeeze(1)
 
 
+class OwnershipHead(nn.Module):
+    """Predicts the game's final board, one of 19 classes per cell.
+
+    Go's ownership head answers "who owns this point at the end", and its job in
+    the training signal is the same here: a dense per-cell gradient that points
+    straight at the thing the value head has to summarise.  It goes one step
+    further because in this game the number on a cell is what that cell is worth,
+    so the head is the score decomposed rather than a proxy for it.
+
+    Training only.  The engine reads the weights and never runs them (KataGo
+    ships auxiliary heads the search ignores, for the same reason).
+    """
+
+    def __init__(self, channels):
+        super().__init__()
+        self.bn = nn.BatchNorm2d(channels)
+        self.conv = nn.Conv2d(channels, OWN_CLASSES, 1, bias=True)
+
+    def forward(self, h):
+        return self.conv(F.mish(self.bn(h)))          # [B, 19, 9, 9]
+
+
 class NbtftNet(nn.Module):
     """Stem -> alternating nbt/attention -> two heads, same contract as ResNet.
 
@@ -257,6 +281,7 @@ class NbtftNet(nn.Module):
         self.blocks = nn.ModuleList(blocks)
         self.policy_head = PolicyHead(channels, globals_)
         self.value_head = ValueHead(channels, globals_)
+        self.ownership_head = OwnershipHead(channels)
 
     def trunk_features(self, x, global_features):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
@@ -269,7 +294,7 @@ class NbtftNet(nn.Module):
         h = self.trunk_features(x, global_features)
         logits, cell_mass = self.policy_head(h, global_features)
         value, score = self.value_head(h, global_features, cell_mass)
-        return logits, value, score
+        return logits, value, score, self.ownership_head(h)
 
 
 def fixed_scale_init(model):
@@ -372,6 +397,7 @@ VERSION = 5
 KIND_NBT = 0
 KIND_ATTENTION = 2
 FLAG_SCORE = 1
+FLAG_OWNERSHIP = 1 << 1
 FEATURE_VERSION = 1
 STEM_KERNEL = 5
 
@@ -442,6 +468,12 @@ def v5_tensors(model):
     yield "value.out.bias", _flat(value.out.bias)
     yield "value.score", _flat(value.score.weight)
     yield "value.score.bias", _flat(value.score.bias)
+    own = model.ownership_head
+    scale, bias = _affine(own.bn)
+    yield "own.bn.scale", _flat(scale)
+    yield "own.bn.bias", _flat(bias)
+    yield "own.conv", _flat(own.conv.weight)
+    yield "own.conv.bias", _flat(own.conv.bias)
 
 
 def save_v5(model, path, ruleset=2):
@@ -460,7 +492,7 @@ def save_v5(model, path, ruleset=2):
         kinds |= kind << (2 * index)
     # bit 0 is the score head (always on in v5); bits 8..15 carry the stem kernel
     # size, which changes the length of the first tensor.
-    flags = FLAG_SCORE | (STEM_KERNEL << 8)
+    flags = FLAG_SCORE | FLAG_OWNERSHIP | (STEM_KERNEL << 8)
     header = b"SHUYINN5" + struct.pack(
         "<IIIIIIII", VERSION, PLANES, GLOBALS, model.channels, model.mid,
         blocks, attention, kinds)
@@ -563,6 +595,10 @@ def load_v5(path, model=None):
         put(value.out.bias)
         put(value.score.weight)
         put(value.score.bias)
+        own = model.ownership_head
+        unfold_bn(own.bn)
+        put(own.conv.weight)
+        put(own.conv.bias)
     if offset[0] != len(raw):
         raise ValueError(f"{len(raw) - offset[0]} trailing bytes in {path}")
     # Eval mode is part of what the file means: the BatchNorms were written as

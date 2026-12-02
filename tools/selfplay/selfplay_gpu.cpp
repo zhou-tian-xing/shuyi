@@ -62,8 +62,8 @@ namespace {
 // at the moment the move was chosen: it is what lets the trainer build KataGo's
 // short-horizon value targets (the exponentially weighted average of the next
 // turns' search values), which the final outcome alone cannot provide.
-constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '5', '\0'};
-constexpr std::uint32_t kVersion = 5;
+constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '6', '\0'};
+constexpr std::uint32_t kVersion = 6;
 constexpr int kMaxPlies = 54;
 constexpr int kNumbers = 9;
 constexpr int kMoves = kCells * kNumbers; // 729
@@ -550,6 +550,11 @@ struct Sample {
     // The search's root value at this position, from the mover's perspective.
     // v5 only: v4 shards simply have no such field.
     float rootValue = 0.5f;
+    // v6: the board the game actually ended on.  It is the target of the
+    // per-cell ownership head, and in this game it is also the score
+    // decomposed: the final number on a cell is what that cell is worth.
+    // 81 bytes, signed like `board` (positive = Red).
+    std::array<std::int8_t, kCells> finalBoard{};
     // KL(target || root prior) at this position.  Used to decide how many times
     // the row is written, never what it says.
     float surprise = 0.0f;
@@ -586,6 +591,11 @@ bool writeShard(const std::string& path, const std::vector<Sample>& samples, Rul
         out.write(reinterpret_cast<const char*>(&s.ply), sizeof(s.ply));
         out.write(reinterpret_cast<const char*>(&s.finalScore), sizeof(s.finalScore));
         out.write(reinterpret_cast<const char*>(&s.rootValue), sizeof(s.rootValue));
+        out.write(reinterpret_cast<const char*>(s.finalBoard.data()), s.finalBoard.size());
+        // One spare byte keeps the row an even 3,026 and leaves room for a
+        // seventh field without another format bump.
+        const std::uint8_t spare = 0;
+        out.write(reinterpret_cast<const char*>(&spare), sizeof(spare));
     }
     return static_cast<bool>(out);
 }
@@ -1108,6 +1118,7 @@ int runRandom(const Options& o) {
                 sample.value = static_cast<float>(sample.side == 0 ? red : 1.0 - red);
                 const int rawScore = static_cast<int>(final.raw);
                 sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
+                sample.finalBoard = final.board;
                 all.push_back(sample);
             }
         }
@@ -1185,6 +1196,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
             sample.game = static_cast<std::uint32_t>(start + g);
             const int rawScore = static_cast<int>(final.raw);
             sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
+            sample.finalBoard = final.board;
         }
         // Redistribute this game's write budget: (1-w) uniform, w by surprise.  The
         // weights sum to the number of positions, so the shard keeps its size, and
@@ -1478,6 +1490,7 @@ int runOneply(Evaluator& evaluator, const Options& o) {
                 sample.value = static_cast<float>(sample.side == 0 ? red : 1.0 - red);
                 const int rawScore = static_cast<int>(final.raw);
                 sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
+                sample.finalBoard = final.board;
                 all.push_back(sample);
             }
         }

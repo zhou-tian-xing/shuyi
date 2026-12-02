@@ -322,7 +322,10 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 - **带宽按围棋的模型补齐**（2026-12-02，训练前）：5×5 输入层、每个 attention 块再注入一次全局量、
   policy 头合并后 norm+act、policy 头 32→64 通道、价值出口 3 路 96 → **5 路 128（664 维）**。
   改完 2.90 M 参数 / 49 层 / 225 M MAC（原来 2.59 M / 47 / 205），代价约 +10%。
-  逐项对照与理由见规格 §2.1；唯一还没补的是 ownership 逐格监督，它要 SYSELF6 存终局棋盘。
+  逐项对照与理由见规格 §2.1。
+- **ownership 逐格监督 + SYSELF6**：`1x1 256→19`，目标是行棋方视角下的终局棋盘（0 空、
+  1..9 我方、10..18 对方），交叉熵、`--ownership-weight`。shard 每行 +82 字节
+  （3,030 → 3,112 B），写端 `selfplay_gpu.cpp`、读端 `V6_DTYPE`；引擎消费掉这个头但不求值。
 - **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
   `--attention-blocks` 非零时自动切换，旧的 `b6c96-...` 不变（历史模型按名字索引）。
 - **格式 v5 与 CPU 引擎已打通**（没有用 GPU）：`arch_nbtft.save_v5/load_v5` ↔ `nn_v5.cpp`，
