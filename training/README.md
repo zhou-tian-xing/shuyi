@@ -328,6 +328,13 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
   （3,030 → 3,112 B），写端 `selfplay_gpu.cpp`、读端 `V6_DTYPE`；引擎消费掉这个头但不求值。
   注意终局棋盘**不是**得分的加总（计分是每格"邻域最大红数−最大黑数"之和），它只是完全
   决定得分；早期注释写成"分解"是错的，已改。
+- **2026-12-02 形状定案 + bootstrap**（3080）：`bench_arch --shapes v5 ...` 实测 v5 在
+  batch 64 是 13,108 evals/s、b6c96 是 35,622（比值 0.37），落在预先写好的 12–18k 区间 ⇒
+  形状锁定 `tf2-b4c128nbt`，一代 1,520 局按 **77 分钟**排（现在 29 分钟）。bootstrap 语料由
+  旧模型产：1,024 visits / 6,000 局 / 10 批，实测 **0.91 局/秒**、每 600 局 31,120 局面、
+  96.8 MB/批，预计 1.9 小时共约 31 万局面。
+- **v5 自己产数据被 CUDA 挡住**：`selfplay_gpu` 只认 `CudaPolicyValueNet`，v5 在 GPU 上没有
+  前向；CPU 前向 172 evals/s，一代要几十小时。所以 `nn_cuda_v5` 是 bootstrap 之后的第一优先。
 - **2026-12-02 服务器验收**（3080）：`v5_parity` 在卡上 8.0e-7 / 9.0e-8 / 1.2e-5；`selfplay_gpu`
   用 b6c96 下 8 局写出 SYSELF6（413 行、3,112 B/行、终局平均 53.8 个非空格）；`train_resnet
   --arch nbtft --channels 256 --input-planes 37 --ownership-weight 0.1` 训练 3 epoch 并写出
