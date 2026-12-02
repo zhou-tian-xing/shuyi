@@ -27,6 +27,8 @@
 #include "shuyi/engine.h"
 #include "shuyi/nn.h"
 #include "shuyi/nn_cuda.h"
+#include "shuyi/nn_cuda_v5.h"
+#include "shuyi/nn_v5.h"
 #include "shuyi/io.h"
 
 #include <algorithm>
@@ -452,57 +454,130 @@ void legalMoves(const Node& node, std::vector<Move>& out, Ruleset ruleset) {
 
 // ------------------------------------------------------------ evaluation ---
 
+// One model, whichever architecture it is.  Only one of `cpu`/`cpuV5` is set:
+// a v5 file has no PolicyValueNet behind it, and its CPU reference is an
+// NbtftNet.  Metadata is copied out at load time so callers never have to know
+// which kind they hold.
+struct ModelSlot {
+    std::unique_ptr<PolicyValueNet> cpu;
+    std::unique_ptr<NbtftNet> cpuV5;
+    std::unique_ptr<CudaPolicyValueNet> gpu;
+    std::unique_ptr<CudaNbtftNet> gpuV5;
+    std::string name;
+    int planes = 37;
+    int globals = 24;
+    int channels = 96;
+    int blocks = 6;
+    Ruleset ruleset = kDefaultRuleset;
+    bool aInput = true;
+    bool scoreHead = true;
+    bool v5 = false;
+};
+
 class Evaluator {
 public:
     bool init(const std::vector<std::string>& paths, int chunk, std::string* error) {
         chunk_ = std::max(64, chunk);
         for (const std::string& path : paths) {
-            auto cpu = std::make_unique<PolicyValueNet>();
+            ModelSlot slot;
+            slot.name = path;
             std::string err;
-            if (!cpu->load(path, &err)) {
-                if (error) *error = path + ": " + err;
-                return false;
+            // The architecture is a header byte, not a guess: SHUYINN5 has no
+            // PolicyValueNet reader and every other version has no v5 reader, so
+            // dispatching on the magic is the only thing that can work.
+            char magic[8]{};
+            {
+                std::ifstream probe = openInUtf8(path);
+                if (probe) probe.read(magic, sizeof(magic));
             }
-            // Models may use different feature layouts (19-plane legacy vs
-            // 37-plane hand planes) or different widths; each one builds its own
-            // planes.  Refusing to mix them would make a single rating pool
-            // impossible.
-            auto gpu = std::make_unique<CudaPolicyValueNet>();
-            if (!gpu->load(*cpu, &err)) {
-                if (error) *error = path + ": " + err;
-                return false;
+            slot.v5 = std::equal(std::begin(magic), std::end(magic), "SHUYINN5");
+            if (slot.v5) {
+                auto cpu = std::make_unique<NbtftNet>();
+                if (!cpu->load(path, &err)) {
+                    if (error) *error = path + ": " + err;
+                    return false;
+                }
+                auto gpu = std::make_unique<CudaNbtftNet>();
+                if (!gpu->load(path, &err)) {
+                    if (error) *error = path + ": " + err;
+                    return false;
+                }
+                slot.planes = cpu->inputPlanes();
+                slot.globals = cpu->globalFeatures();
+                slot.channels = cpu->channels();
+                slot.blocks = cpu->blockCount();
+                slot.ruleset = cpu->ruleset();
+                slot.aInput = true;    // v5 always reads A
+                slot.scoreHead = true; // and always carries a score head
+                slot.cpuV5 = std::move(cpu);
+                slot.gpuV5 = std::move(gpu);
+            } else {
+                auto cpu = std::make_unique<PolicyValueNet>();
+                if (!cpu->load(path, &err)) {
+                    if (error) *error = path + ": " + err;
+                    return false;
+                }
+                // Models may use different feature layouts (19-plane legacy vs
+                // 37-plane hand planes) or different widths; each one builds its
+                // own planes.  Refusing to mix them would make a single rating
+                // pool impossible.
+                auto gpu = std::make_unique<CudaPolicyValueNet>();
+                if (!gpu->load(*cpu, &err)) {
+                    if (error) *error = path + ": " + err;
+                    return false;
+                }
+                slot.planes = cpu->modelInputPlanes();
+                slot.globals = cpu->globalFeatures();
+                slot.channels = cpu->channels();
+                slot.blocks = cpu->blocks();
+                slot.ruleset = cpu->ruleset();
+                slot.aInput = cpu->aInput();
+                slot.scoreHead = cpu->hasScoreHead();
+                slot.cpu = std::move(cpu);
+                slot.gpu = std::move(gpu);
             }
-            cpus_.push_back(std::move(cpu));
-            gpus_.push_back(std::move(gpu));
-            names_.push_back(path);
+            slots_.push_back(std::move(slot));
         }
         return true;
     }
 
-    int count() const { return static_cast<int>(gpus_.size()); }
-    int planes() const { return cpus_[0]->modelInputPlanes(); }
-    const PolicyValueNet& cpu(int index) const { return *cpus_[index]; }
-    const std::string& name(int index) const { return names_[index]; }
-    int channels() const { return cpus_[0]->channels(); }
-    Ruleset rulesetOf(int index) const { return cpus_[index]->ruleset(); }
-    int blocks() const { return cpus_[0]->blocks(); }
-    const std::string& device() const { return gpus_[0]->deviceName(); }
-    int globals(int index) const { return cpus_[index]->globalFeatures(); }
+    int count() const { return static_cast<int>(slots_.size()); }
+    int planes() const { return slots_[0].planes; }
+    const std::string& name(int index) const { return slots_[index].name; }
+    int channels() const { return slots_[0].channels; }
+    Ruleset rulesetOf(int index) const { return slots_[index].ruleset; }
+    int blocks() const { return slots_[0].blocks; }
+    const std::string& device() const {
+        static const std::string empty;
+        return slots_.empty() ? empty : (slots_[0].v5 ? slots_[0].gpuV5->deviceName()
+                                                       : slots_[0].gpu->deviceName());
+    }
+    int globals(int index) const { return slots_[index].globals; }
     // The A value the network is asked about.  v4 models consume it; v3 models
     // ignore it (their `aInput()` is false), so a mixed pool is still coherent.
     void setA(double a) { a_ = a; }
     double a() const { return a_; }
-    bool aInput() const { return cpus_[0]->aInput(); }
+    bool aInput() const { return slots_[0].aInput; }
+    bool hasScoreHead(int index) const { return slots_[index].scoreHead; }
+    bool isV5(int index) const { return slots_[index].v5; }
 
-    int planes(int index) const { return cpus_[index]->modelInputPlanes(); }
+    int planes(int index) const { return slots_[index].planes; }
+
+    // CPU reference for the parity and export paths.  v5 goes through its own
+    // reader; the shape of the answer is the same, so the callers do not branch.
+    NnOutput reference(int index, const Position& position) const {
+        if (slots_[index].v5) return slots_[index].cpuV5->evaluate(position, a_);
+        return slots_[index].cpu->evaluate(position, a_);
+    }
 
     // Evaluates nodes[0..count) with net `index`.  logits: [count][kNnPolicy].
     // scores is optional and only filled for models with a score head.
     void eval(int index, const Node* nodes, int count, float* logits, float* values,
               float* scores = nullptr) {
         if (count <= 0) return;
-        const int planes = cpus_[index]->modelInputPlanes();
-        const int width = globals(index);
+        ModelSlot& slot = slots_[index];
+        const int planes = slot.planes;
+        const int width = slot.globals;
         const int chunk = std::min<int>(chunk_, count);
         features_.resize(static_cast<std::size_t>(chunk) * planes * kCells);
         globals_.resize(static_cast<std::size_t>(chunk) * width);
@@ -510,29 +585,37 @@ public:
             const int m = std::min(chunk, count - base);
             for (int i = 0; i < m; ++i) {
                 const Node& node = nodes[base + i];
-                cpus_[index]->buildFeaturePlanes(
-                    node.board, node.ply,
-                    features_.data() + static_cast<std::size_t>(i) * planes * kCells);
-                cpus_[index]->buildGlobals(
-                    node.board, node.ply, node.raw, a_,
-                    globals_.data() + static_cast<std::size_t>(i) * width);
+                float* featureRow = features_.data() + static_cast<std::size_t>(i) * planes * kCells;
+                float* globalRow = globals_.data() + static_cast<std::size_t>(i) * width;
+                if (slot.v5) {
+                    // Same encoding, free function: a v5 file has no
+                    // PolicyValueNet to ask.
+                    buildFeaturePlanes(node.board, node.ply, planes, featureRow);
+                    buildGlobals(node.board, node.ply, node.raw, a_, width, globalRow);
+                } else {
+                    slot.cpu->buildFeaturePlanes(node.board, node.ply, featureRow);
+                    slot.cpu->buildGlobals(node.board, node.ply, node.raw, a_, globalRow);
+                }
             }
-            gpus_[index]->evaluate(features_.data(), globals_.data(), m,
-                                   logits + static_cast<std::size_t>(base) * kNnPolicy,
-                                   values + base, scores ? scores + base : nullptr);
+            float* logitsOut = logits + static_cast<std::size_t>(base) * kNnPolicy;
+            float* scoreOut = scores ? scores + base : nullptr;
+            if (slot.v5) {
+                slot.gpuV5->evaluate(features_.data(), globals_.data(), m, logitsOut, values + base,
+                                     scoreOut);
+            } else {
+                slot.gpu->evaluate(features_.data(), globals_.data(), m, logitsOut, values + base,
+                                   scoreOut);
+            }
         }
     }
 
 private:
-    std::vector<std::unique_ptr<PolicyValueNet>> cpus_;
-    std::vector<std::unique_ptr<CudaPolicyValueNet>> gpus_;
-    std::vector<std::string> names_;
+    std::vector<ModelSlot> slots_;
     std::vector<float> features_;
     std::vector<float> globals_;
     int chunk_ = 1024;
     double a_ = 1.0;
 };
-
 // --------------------------------------------------------------- samples ---
 
 struct Sample {
@@ -1870,7 +1953,7 @@ int runCheck(Evaluator& evaluator, const Options& o) {
     std::vector<float> logits(nodes.size() * kNnPolicy);
     std::vector<float> values(nodes.size());
     std::vector<float> scores(nodes.size(), 0.0f);
-    const bool scoreHead = evaluator.cpu(0).hasScoreHead();
+    const bool scoreHead = evaluator.hasScoreHead(0);
     evaluator.eval(0, nodes.data(), static_cast<int>(nodes.size()), logits.data(), values.data(),
                    scoreHead ? scores.data() : nullptr);
     double maxLogit = 0.0;
@@ -1879,7 +1962,7 @@ int runCheck(Evaluator& evaluator, const Options& o) {
     // Sample both ends of the batch for the CPU reference.
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         if (i >= 32 && i < nodes.size() - 32) continue;
-        const NnOutput reference = evaluator.cpu(0).evaluate(positions[i], evaluator.a());
+        const NnOutput reference = evaluator.reference(0, positions[i]);
         for (int k = 0; k < kNnPolicy; ++k) {
             maxLogit = std::max(maxLogit, std::fabs(static_cast<double>(
                                               logits[i * kNnPolicy + k] - reference.policy[k])));
@@ -1899,7 +1982,7 @@ int runCheck(Evaluator& evaluator, const Options& o) {
         // zero padding of the convolution is wrong; a uniform spread means the
         // GEMM indexes are.
         std::vector<std::pair<double, int>> diffs;
-        const NnOutput reference = evaluator.cpu(0).evaluate(positions[0], evaluator.a());
+        const NnOutput reference = evaluator.reference(0, positions[0]);
         for (int k = 0; k < kNnPolicy; ++k) {
             diffs.push_back({std::fabs(static_cast<double>(logits[k] - reference.policy[k])), k});
         }
@@ -1935,10 +2018,10 @@ int runCheck(Evaluator& evaluator, const Options& o) {
             std::fwrite(&ply, sizeof(ply), 1, f);
             std::fwrite(node.board.data(), node.board.size(), 1, f);
             std::fwrite(node.rem.data(), node.rem.size(), 1, f);
-            evaluator.cpu(0).buildFeaturePlanes(node.board, node.ply, features.data());
+            buildFeaturePlanes(node.board, node.ply, evaluator.planes(0), features.data());
             std::fwrite(features.data(), sizeof(float), features.size(), f);
-            evaluator.cpu(0).buildGlobals(node.board, node.ply, node.raw, evaluator.a(),
-                                          globals.data());
+            buildGlobals(node.board, node.ply, node.raw, evaluator.a(),
+                         static_cast<int>(globalCount), globals.data());
             std::fwrite(globals.data(), sizeof(float), globals.size(), f);
         }
         std::fclose(f);
