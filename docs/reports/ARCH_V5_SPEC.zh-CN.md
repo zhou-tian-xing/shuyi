@@ -187,16 +187,36 @@ logits/value/score。
 
 | # | 内容 | 需要卡吗 |
 |---|---|---|
-| 1 | ✅ 网络定义 + 形状/层数/初始化的测试（`arch_nbtft.py`，49 个测试全过） | 否 |
-| 2 | `.bin` 写入器 + `nn.cpp` 读者 + CPU 前向，与 torch 逐层 parity | 否（本机可做） |
+| 1 | ✅ 网络定义 + 形状/层数/初始化的测试（`arch_nbtft.py`，51 个测试全过） | 否 |
+| 2 | ✅ `SHUYINN5` 写入器 + `nn.cpp` 读者 + CPU 前向 + parity（见 §6.1） | 否（本机完成） |
 | 3 | `nn_cuda.cu` 移植 + parity | 是 |
 | 4 | **bootstrap**：30 万局面（随机走子 + 低 visits 自对弈）→ 旧模型当老师蒸馏 200 epochs | 是 |
 | 5 | bench 定形状（§1 的决策规则）、preflight（`--lr 0` 冻结基线 + 候选 lr）、一代真实自对弈 | 是 |
 | 6 | 10–20 代，与旧链同池比较 Elo/小时 | 是 |
 
-第 2 步是下一步，而且**不需要租机器**：随机权重写出去，CPU 引擎读回来，逐层对 torch 的
-数值。这一步做完，第 3 步才值得开机。第 4 步是新加的（§0.2）：没有它，第 6 步的竞技场
-量的是 bootstrap 而不是架构。
+第 2 步已经做完，而且**没有经过任何 GPU**：随机权重写出去，CPU 引擎读回来，逐值对 torch。
+第 3 步（CUDA）才值得开机。第 4 步是 §0.2 加的：没有它，第 6 步的竞技场量的是 bootstrap
+而不是架构。
+
+### 6.1 第 2 步的结果
+
+`training/v5_parity.py` 生成随机权重 → 引擎 dump 程序读同一个文件 → 逐值比较。47 层全模型、
+4 个随机局面：策略 logits 最大差 **6.3e-7**、value **6.0e-8**、分数（点）**5.2e-6**；容差 2e-4
+是 float32 求和顺序的预算，不是质量线。已注册成 CTest（`shuyi_nn_v5_parity`），每次构建重算，
+不是一个需要手工生成的 fixture。
+
+过程中修掉三个「跑通但数值不对」的 bug：
+
+1. 注意力块按**旧版**的 post-LN 实现，而代码是 pre-LN（`x += out(attn(ln1(x)))`、
+   `x += ff2(mish(ff1(ln2(x))))`）。我照着 docstring 写 C++，而 docstring 是错的。
+2. 归一化把残差原地覆盖了：`s.tokens` 被 LayerNorm 就地改写，再往上加 attention 输出，
+   加的是错的基数。
+3. 文件头没存 head 数，而 `heads` 决定 17×17 偏置表的大小，读端无法从别的字段推出来。
+
+另外发现三个 CTest 脚本（`test_budget`、`test_roundrobin`、`test_rankstats`）的 `check()` 只
+打印不抛异常，所以**它们在 pytest 下永远不会失败**；其中 `test_budget` 的步数下限已经比实际
+计划高 2%（3,000 vs 2,948）却一直是绿的。现在 `check()` 抛 `AssertionError`，那个下限改成
+有实测依据的 1,200 步（79k 局面 / 8 遍 / batch 512 ≈ 1,163 步、+17 Elo 的那次）。
 
 ## 7. 验收与证伪
 

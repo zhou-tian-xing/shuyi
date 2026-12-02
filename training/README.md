@@ -321,6 +321,13 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
   1.8 小时自对弈 + 1.5–3 小时蒸馏。
 - **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
   `--attention-blocks` 非零时自动切换，旧的 `b6c96-...` 不变（历史模型按名字索引）。
+- **格式 v5 与 CPU 引擎已打通**（没有用 GPU）：`arch_nbtft.save_v5/load_v5` ↔ `nn_v5.cpp`，
+  `training/v5_parity.py` 逐值对齐，最大差 logits 6.3e-7 / value 6.0e-8 / 分数 5.2e-6，
+  已注册成 CTest `shuyi_nn_v5_parity`。引擎侧是新类 `NbtftNet`（`engine/src/nn_v5.cpp`），
+  没有动 `PolicyValueNet` 和 `mcts.cpp`。
+- **三个 CTest 脚本的 `check()` 曾经只打印不抛异常**，在 pytest 下永远不会失败；`test_budget`
+  的步数下限比实际计划高 2% 一直是绿的。现在统一抛 `AssertionError`，下限改成 1,200 步
+  （79k 局面 / 8 遍 / batch 512 ≈ 1,163 步、+17 Elo 的那次）。
 
 ### 2026-11-24 · 第三套规则：无过手（nopass），并设为默认
 

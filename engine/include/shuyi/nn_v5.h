@@ -1,0 +1,118 @@
+#pragma once
+
+#include "shuyi/position.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace shuyi {
+
+// The v5 network: nested bottleneck convolutions interleaved with attention.
+//
+// It is a separate class from `PolicyValueNet` on purpose.  That class encodes
+// one architecture in its member layout (two 3x3 convolutions per block, one
+// number per value exit) and the CUDA backend, the MCTS and the tests all reach
+// into that layout through weight accessors; growing a second architecture out
+// of it would mean rewriting all of them at once.  This class owns its own
+// forward pass, and the two will meet behind a small interface when the search
+// side is ready to use it.
+//
+// Layout (see training/arch_nbtft.py, which writes the file):
+//
+//   stem   1x1 conv planes -> C, BatchNorm, Mish, then + Linear(globals -> C)
+//   blocks a sequence of, per block, either
+//             nbt : Mish -> 1x1 C->mid -> Mish -> 3x3 -> Mish -> 3x3 -> 1x1 mid->C,
+//                   added to the residual, or
+//             attn: LayerNorm -> 8-head self attention over the 81 cells with a
+//                   learned 17x17 relative bias -> residual -> LayerNorm -> FFN
+//                   (2x) -> residual
+//   policy  1x1 C->32, Mish, 1x1 32->9 per cell, plus a pooled branch and a
+//           per-digit bias built from the globals
+//   value   1x1 C->96, then mean / max / policy-weighted pools, the 24 globals,
+//           an affine, a 96-wide MLP, and two outputs (win, score)
+//
+// BatchNorm appears only in the stem and the two heads, and the file stores is
+// as (scale, bias) -- the folded affine -- so the forward pass here applies one
+// multiply-add and never looks at running statistics.
+
+constexpr int kNbtftPolicy = kCells * 9;
+
+struct NbtftOutput {
+    std::array<float, kNbtftPolicy> policy{};
+    // Probability that the side to move wins, in [0, 1].
+    float value = 0.5f;
+    // Expected terminal raw score from the side to move, in points.  Same
+    // convention as NnOutput::expectedScore: the head predicts tanh(s/kScoreScale).
+    float expectedScore = 0.0f;
+};
+
+class NbtftNet {
+public:
+    struct NbtBlock {
+        std::vector<float> downW, downB;    // 1x1 channels -> mid
+        std::vector<float> conv1W, conv1B;  // 3x3 mid -> mid
+        std::vector<float> conv2W, conv2B;  // 3x3 mid -> mid
+        std::vector<float> upW, upB;        // 1x1 mid -> channels
+    };
+
+    struct AttentionBlock {
+        std::vector<float> ln1Gamma, ln1Beta, ln2Gamma, ln2Beta;
+        std::vector<float> qW, qB, kW, kB, vW, vB, outW, outB;
+        std::vector<float> ff1W, ff1B, ff2W, ff2B;
+        std::vector<float> relBias;         // heads * 17 * 17, indexed (dr+8, dc+8)
+    };
+
+    bool load(const std::string& path, std::string* error = nullptr);
+    bool loaded() const { return loaded_; }
+    const std::string& modelName() const { return modelName_; }
+    int inputPlanes() const { return inputPlanes_; }
+    int globalFeatures() const { return globals_; }
+    int channels() const { return channels_; }
+    int middle() const { return mid_; }
+    int blockCount() const { return static_cast<int>(kinds_.size()); }
+    int attentionCount() const { return attention_; }
+    int heads() const { return heads_; }
+    Ruleset ruleset() const { return ruleset_; }
+
+    // `planes` holds inputPlanes() * kCells floats (channel-major, the same
+    // layout PolicyValueNet::buildFeaturePlanes writes), `globals` holds
+    // globalFeatures() floats.
+    NbtftOutput evaluate(const float* planes, const float* globals) const;
+
+private:
+    bool loadHeader(std::string* error);
+    void clear();
+
+    int channels_ = 256;
+    int mid_ = 128;
+    int inputPlanes_ = 37;
+    int globals_ = 24;
+    int heads_ = 8;
+    int attention_ = 0;
+    std::vector<std::uint8_t> kinds_;   // 0 = nbt, 2 = attention
+    std::vector<float> stemW_;          // [channels][planes]
+    std::vector<float> stemScale_, stemBias_;
+    std::vector<float> stemGlobalW_, stemGlobalB_;
+    std::vector<NbtBlock> nbt_;
+    std::vector<AttentionBlock> attn_;
+    std::vector<int> nbtIndex_, attnIndex_;   // block order -> index in the vectors above
+    std::vector<float> policyScale_, policyBias_;
+    std::vector<float> policyCellW_, policyCellB_;
+    std::vector<float> policyOutW_, policyOutB_;
+    std::vector<float> policyGlobInW_, policyGlobInB_;
+    std::vector<float> policyGlobOutW_, policyGlobOutB_;
+    std::vector<float> policyDigitW_, policyDigitB_;
+    std::vector<float> valueScale_, valueBias_;
+    std::vector<float> valueConvW_, valueConvB_;
+    std::vector<float> valueZnScale_, valueZnBias_;
+    std::vector<float> valueFc1W_, valueFc1B_;
+    std::vector<float> valueOutW_, valueOutB_;
+    std::vector<float> valueScoreW_, valueScoreB_;
+    bool loaded_ = false;
+    std::string modelName_;
+    Ruleset ruleset_ = kDefaultRuleset;
+};
+
+} // namespace shuyi

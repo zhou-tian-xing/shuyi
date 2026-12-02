@@ -16,15 +16,10 @@ import numpy as np  # noqa: E402
 
 from rankstats import auc, average_ranks  # noqa: E402
 
-failures = 0
-
-
 def check(condition, what):
-    global failures
-    if condition:
-        return
-    print(f"FAIL {what}")
-    failures += 1
+    """Raise, do not count: a printed FAIL is a passing pytest test."""
+    if not condition:
+        raise AssertionError(what)
 
 
 def test_average_ranks():
@@ -74,12 +69,12 @@ def test_undefined_cases():
 
 
 if __name__ == "__main__":
-    test_average_ranks()
-    test_tied_pair_counts_half()
-    test_order_does_not_matter()
-    test_separation_endpoints()
-    test_undefined_cases()
-    if failures:
-        print(f"{failures} failure(s)")
-        sys.exit(1)
-    print("rankstats: all checks passed")
+    problem = False
+    for function in (test_average_ranks, test_tied_pair_counts_half, test_order_does_not_matter,
+                     test_separation_endpoints, test_undefined_cases):
+        try:
+            function()
+        except AssertionError as error:
+            print(f"FAIL {function.__name__}: {error}")
+            problem = True
+    sys.exit(1 if problem else 0)

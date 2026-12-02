@@ -91,13 +91,6 @@ def test_globals_reach_the_trunk_and_not_only_the_heads():
 def test_fixed_scale_init_keeps_the_trunk_off_the_rails():
     """Without BatchNorm this is the only thing holding the activation scale.
 
-    Too small and the six residual branches sum to noise; too large and Mish
-    saturates.  A factor-of-ten band is loose enough not to be a tuning knob
-    and tight enough to catch an init that was silently skipped.
-    """
-def test_fixed_scale_init_keeps_the_trunk_off_the_rails():
-    """Without BatchNorm this is the only thing holding the activation scale.
-
     Too small and the residual branches sum to noise; too large and Mish
     saturates.  A factor-of-ten band is loose enough not to be a tuning knob
     and tight enough to catch an init that was silently skipped.
@@ -114,9 +107,42 @@ def test_fixed_scale_init_keeps_the_trunk_off_the_rails():
     with torch.no_grad():
         logits, value, score = net(x, g)
     assert torch.isfinite(h).all() and torch.isfinite(logits).all()
-    std = float(h.std())
+    std = float(h.detach().std())
     assert 0.5 < std < 3.0, f"trunk activation std {std}"
     # A fresh net knows nothing: value near 0.5, policy near uniform, no score.
     assert torch.all((value > 0.35) & (value < 0.65)), value
     assert float(logits.std()) < 1.0, "fresh policy is not near uniform"
     assert float(score.abs().mean()) < 0.3, score
+
+
+def test_the_file_round_trips_through_save_and_load(tmp_path):
+    """The engine reads this file, so a lossy writer is a silent behaviour change.
+
+    BatchNorm is the interesting part: the file stores the folded affine, so the
+    loader has to rebuild running stats that reproduce it exactly.  Anything
+    other than bit-equality here means the engine and the trainer are playing
+    different networks.
+    """
+    torch.manual_seed(11)
+    net = arch.fixed_scale_init(arch.NbtftNet()).eval()
+    path = tmp_path / "v5.bin"
+    arch.save_v5(net, path)
+    assert path.stat().st_size > 1_000_000
+    back = arch.load_v5(path)
+    assert back.channels == net.channels and back.mid == net.mid
+    assert tuple(back.trunk) == tuple(net.trunk)
+    x = torch.randn(2, arch.PLANES, 9, 9)
+    g = torch.randn(2, arch.GLOBALS)
+    with torch.no_grad():
+        before = net(x, g)
+        after = back(x, g)
+    for expected, actual in zip(before, after):
+        assert torch.equal(expected, actual), float((expected - actual).abs().max())
+
+
+def test_the_file_records_the_head_count(tmp_path):
+    """Heads are not derivable from the rest of the header, so they are stored."""
+    net = small()   # 4 heads at 32 channels
+    path = tmp_path / "v5.bin"
+    arch.save_v5(net, path)
+    assert arch.load_v5(path).heads == 4

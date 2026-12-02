@@ -23,6 +23,8 @@ the parameter count and the layer count are exact and guarded by a test instead
 of drifting across a design document.
 """
 import math
+import struct
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -80,7 +82,15 @@ def relative_bias_index(height, width):
 
 
 class AttentionBlock(nn.Module):
-    """Post-LN self attention over the 81 cells with a learned relative bias.
+    """Self attention over the 81 cells with a learned relative bias.
+
+    Pre-LN on both branches, no trailing norm:
+        x += out(attention(ln1(x)))
+        x += ff2(mish(ff1(ln2(x))))
+    ln2 normalises the sum and feeds only the FFN; the residual keeps the
+    un-normalised values.  (The first draft of this block was post-LN, and the
+    C++ port faithfully copied the docstring instead of the code -- three
+    parity failures before the block was read line by line.)
 
     Attention is cheap at this board size: 81 tokens is 6,561 pairs and the
     kernel is a batched 81x81x32 matmul.  The bias is a 17x17 table per head
@@ -199,6 +209,7 @@ class NbtftNet(nn.Module):
         self.channels = int(channels)
         self.mid = int(mid)
         self.trunk = tuple(trunk)
+        self.heads = int(heads)
         self.stem_conv = nn.Conv2d(input_planes, channels, 1, bias=False)
         self.stem_bn = nn.BatchNorm2d(channels)
         # Global features enter the trunk at layer 0, not only at the heads: the
@@ -303,3 +314,217 @@ def macs_per_eval(model):
         for handle in handles:
             handle.remove()
     return total[0] // 2
+
+
+# --------------------------------------------------------------------- format --
+#
+# SHUYINN5, little-endian throughout:
+#
+#   magic[8] "SHUYINN5"
+#   u32 version, input_planes, globals, channels, mid, blocks, attention
+#   u32 kind_bits   two bits per block, low block first: 0 = nbt, 2 = attention
+#   u32 flags       bit 0 = score head
+#   u8  ruleset, u8 feature_version, u16 reserved
+#
+# then the tensors, in the order `_v5_tensors` yields them.  Every convolution is
+# stored as PyTorch does it (out, in, ky, kx, row-major) and every Linear as
+# (out, in), so the reader can copy floats and never transposes anything.
+#
+# BatchNorm is written folded: (scale, bias) with scale = gamma / sqrt(var + eps)
+# and bias = beta - mean * scale, computed from the running statistics.  That is
+# the whole reason the inference path has no norm layers there; the LayerNorms in
+# the attention blocks are written raw because nothing can fold them.
+HEADER_SIZE = 48
+VERSION = 5
+KIND_NBT = 0
+KIND_ATTENTION = 2
+FLAG_SCORE = 1
+FEATURE_VERSION = 1
+
+
+def _affine(module):
+    """BatchNorm/2d running stats -> (scale, bias), the affine it really is."""
+    scale = module.weight.detach() / torch.sqrt(module.running_var.detach() + module.eps)
+    bias = module.bias.detach() - module.running_mean.detach() * scale
+    return scale, bias
+
+
+def _flat(tensor):
+    return tensor.detach().cpu().to(torch.float32).contiguous().flatten()
+
+
+def v5_tensors(model):
+    """Yield (name, tensor) in file order.  The C++ reader mirrors this list."""
+    yield "stem.conv", _flat(model.stem_conv.weight)
+    scale, bias = _affine(model.stem_bn)
+    yield "stem.bn.scale", _flat(scale)
+    yield "stem.bn.bias", _flat(bias)
+    yield "stem.global", _flat(model.stem_global.weight)
+    yield "stem.global.bias", _flat(model.stem_global.bias)
+    for index, block in enumerate(model.blocks):
+        if isinstance(block, NbtBlock):
+            for name in ("down", "conv1", "conv2", "up"):
+                yield f"blocks.{index}.{name}", _flat(getattr(block, name).weight)
+                yield f"blocks.{index}.{name}.bias", _flat(getattr(block, name).bias)
+        else:
+            for name in ("ln1", "ln2"):
+                norm = getattr(block, name)
+                yield f"blocks.{index}.{name}.gamma", _flat(norm.weight)
+                yield f"blocks.{index}.{name}.beta", _flat(norm.bias)
+            for name in ("q", "k", "v", "out", "ff1", "ff2"):
+                layer = getattr(block, name)
+                yield f"blocks.{index}.{name}", _flat(layer.weight)
+                yield f"blocks.{index}.{name}.bias", _flat(layer.bias)
+            yield f"blocks.{index}.bias", _flat(block.bias)
+    head = model.policy_head
+    scale, bias = _affine(head.bn)
+    yield "policy.bn.scale", _flat(scale)
+    yield "policy.bn.bias", _flat(bias)
+    yield "policy.cell", _flat(head.cell.weight)
+    yield "policy.cell.bias", _flat(head.cell.bias)
+    yield "policy.cell_out", _flat(head.cell_out.weight)
+    yield "policy.cell_out.bias", _flat(head.cell_out.bias)
+    yield "policy.glob_in", _flat(head.glob_in.weight)
+    yield "policy.glob_in.bias", _flat(head.glob_in.bias)
+    yield "policy.glob_out", _flat(head.glob_out.weight)
+    yield "policy.glob_out.bias", _flat(head.glob_out.bias)
+    yield "policy.digit_bias", _flat(head.digit_bias.weight)
+    yield "policy.digit_bias.bias", _flat(head.digit_bias.bias)
+    value = model.value_head
+    scale, bias = _affine(value.bn)
+    yield "value.bn.scale", _flat(scale)
+    yield "value.bn.bias", _flat(bias)
+    yield "value.conv", _flat(value.conv.weight)
+    yield "value.conv.bias", _flat(value.conv.bias)
+    scale, bias = _affine(value.zn)
+    yield "value.zn.scale", _flat(scale)
+    yield "value.zn.bias", _flat(bias)
+    yield "value.fc1", _flat(value.fc1.weight)
+    yield "value.fc1.bias", _flat(value.fc1.bias)
+    yield "value.out", _flat(value.out.weight)
+    yield "value.out.bias", _flat(value.out.bias)
+    yield "value.score", _flat(value.score.weight)
+    yield "value.score.bias", _flat(value.score.bias)
+
+
+def save_v5(model, path, ruleset=2):
+    """Write the weights in the SHUYINN5 layout the engine reads.
+
+    The header is fixed-width on purpose: a variable-length block list is the
+    kind of thing that reads correctly until someone changes a block count.
+    """
+    attention = sum(1 for block in model.blocks if isinstance(block, AttentionBlock))
+    blocks = len(model.blocks)
+    if blocks > 16:
+        raise ValueError(f"{blocks} blocks does not fit the 2-bit kind field")
+    kinds = 0
+    for index, block in enumerate(model.blocks):
+        kind = KIND_ATTENTION if isinstance(block, AttentionBlock) else KIND_NBT
+        kinds |= kind << (2 * index)
+    header = b"SHUYINN5" + struct.pack(
+        "<IIIIIIII", VERSION, PLANES, GLOBALS, model.channels, model.mid,
+        blocks, attention, kinds)
+    header += struct.pack("<I", FLAG_SCORE)
+    # The u16 is the head count, not reserved: it decides the size of the
+    # relative-bias table, so a reader cannot derive it from the other fields.
+    header += struct.pack("<BBH", ruleset, FEATURE_VERSION, model.heads)
+    assert len(header) == HEADER_SIZE, len(header)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(header)
+        for _, tensor in v5_tensors(model):
+            handle.write(tensor.numpy().astype("<f4").tobytes())
+    return path
+
+
+def load_v5(path, model=None):
+    """Read a SHUYINN5 file back into an NbtftNet.  The mirror of save_v5.
+
+    BatchNorm is unfolded back into (weight, bias, running_mean, running_var)
+    with mean 0 and var 1 - eps, so the forward pass reproduces exactly the
+    affine that was written.
+    """
+    raw = Path(path).read_bytes()
+    if raw[:8] != b"SHUYINN5":
+        raise ValueError(f"bad magic in {path}: {raw[:8]!r}")
+    (version, planes, globals_, channels, mid, blocks, attention, kinds) = \
+        struct.unpack_from("<IIIIIIII", raw, 8)
+    _, features, heads = struct.unpack_from("<BBH", raw, 44)
+    if version != VERSION or planes != PLANES or globals_ != GLOBALS:
+        raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
+    if features != FEATURE_VERSION:
+        raise ValueError(f"unsupported feature layout {features}")
+    kinds_list = ["tf" if (kinds >> (2 * i)) & 0b11 == KIND_ATTENTION else "nbt"
+                  for i in range(blocks)]
+    if model is None:
+        model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads)
+    offset = [HEADER_SIZE]
+
+    def take(count):
+        chunk = raw[offset[0]:offset[0] + count * 4]
+        if len(chunk) != count * 4:
+            raise ValueError(f"truncated after {offset[0]} bytes")
+        offset[0] += count * 4
+        return torch.frombuffer(bytearray(chunk), dtype=torch.float32).clone()
+
+    def put(parameter, count=None):
+        value = take(parameter.numel() if count is None else count)
+        parameter.data.copy_(value.view_as(parameter))
+
+    def unfold_bn(module):
+        module.running_mean.zero_()
+        module.running_var.fill_(1.0 - module.eps)
+        put(module.weight)
+        put(module.bias)
+
+    with torch.no_grad():
+        put(model.stem_conv.weight)
+        unfold_bn(model.stem_bn)
+        put(model.stem_global.weight)
+        put(model.stem_global.bias)
+        for block in model.blocks:
+            if isinstance(block, NbtBlock):
+                for name in ("down", "conv1", "conv2", "up"):
+                    layer = getattr(block, name)
+                    put(layer.weight)
+                    put(layer.bias)
+            else:
+                for name in ("ln1", "ln2"):
+                    norm = getattr(block, name)
+                    put(norm.weight)
+                    put(norm.bias)
+                for name in ("q", "k", "v", "out", "ff1", "ff2"):
+                    layer = getattr(block, name)
+                    put(layer.weight)
+                    put(layer.bias)
+                put(block.bias)
+        head = model.policy_head
+        unfold_bn(head.bn)
+        put(head.cell.weight)
+        put(head.cell.bias)
+        put(head.cell_out.weight)
+        put(head.cell_out.bias)
+        put(head.glob_in.weight)
+        put(head.glob_in.bias)
+        put(head.glob_out.weight)
+        put(head.glob_out.bias)
+        put(head.digit_bias.weight)
+        put(head.digit_bias.bias)
+        value = model.value_head
+        unfold_bn(value.bn)
+        put(value.conv.weight)
+        put(value.conv.bias)
+        unfold_bn(value.zn)
+        put(value.fc1.weight)
+        put(value.fc1.bias)
+        put(value.out.weight)
+        put(value.out.bias)
+        put(value.score.weight)
+        put(value.score.bias)
+    if offset[0] != len(raw):
+        raise ValueError(f"{len(raw) - offset[0]} trailing bytes in {path}")
+    # Eval mode is part of what the file means: the BatchNorms were written as
+    # their folded affine, and train mode would ignore that affine and use batch
+    # statistics instead.  A training script must call .train() explicitly.
+    return model.eval()

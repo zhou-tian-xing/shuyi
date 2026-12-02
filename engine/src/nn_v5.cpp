@@ -1,0 +1,601 @@
+#include "shuyi/nn_v5.h"
+
+#include "shuyi/io.h"
+#include "shuyi/nn.h"   // kScoreScale: the two architectures share the score convention
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+namespace shuyi {
+#if defined(_MSC_VER)
+#define SHUYI_RESTRICT __restrict
+#else
+#define SHUYI_RESTRICT __restrict__
+#endif
+
+namespace {
+
+// SHUYINN5.  Fixed 48-byte header: a variable-length block list is the kind of
+// thing that reads correctly until the day someone adds a block.
+constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
+constexpr std::uint32_t kVersion5 = 5;
+constexpr std::uint32_t kFlagScoreHead = 1u << 0;
+constexpr std::uint8_t kKindNbt = 0;
+constexpr std::uint8_t kKindAttention = 2;
+constexpr std::uint8_t kFeatureVersion = 1;
+constexpr int kHeaderSize = 48;
+
+constexpr int kMaxChannelsV5 = 512;
+constexpr int kMaxBlocksV5 = 16;
+constexpr int kRelWidth = 17;   // 9 rows + 9 rows - 1
+
+constexpr int kPlane = kCells;
+constexpr int kPadSize = kSize + 2;
+constexpr int kPadPlane = kPadSize * kPadSize;
+
+inline float mish(float x) {
+    // x * tanh(softplus(x)).  For x > 20 the softplus saturates at x and exp(x)
+    // would overflow before it got there.
+    if (x > 20.0f) return x;
+    return x * std::tanh(std::log1p(std::exp(x)));
+}
+
+// Scratch reused across evaluations.  An evaluation of this net touches ~40
+// buffers; allocating them per call cost more than some of the layers.
+struct Scratch {
+    std::vector<float> a, b, c;      // channel-major [channels * kCells]
+    std::vector<float> padded;       // [inChannels * kPadPlane]
+    std::vector<float> tokens;       // token-major [kCells * channels]
+    std::vector<float> normed;       // [kCells * channels]
+    std::vector<float> q, k, v;      // [kCells * channels] each
+    std::vector<float> scores;       // [kCells * kCells]
+    std::vector<float> attended;     // [kCells * channels]
+    std::vector<float> head;         // one block's working set
+    std::vector<float> valueMap;     // [valueChannels * kCells]
+    std::vector<float> cellMass;     // [kCells]
+};
+
+Scratch& scratch() {
+    thread_local Scratch s;
+    return s;
+}
+
+void conv1x1(const float* input, int inChannels, int outChannels, const float* weights,
+             const float* bias, float* output) {
+    for (int oc = 0; oc < outChannels; ++oc) {
+        float* SHUYI_RESTRICT out = output + static_cast<std::size_t>(oc) * kPlane;
+        const float base = bias ? bias[oc] : 0.0f;
+        for (int i = 0; i < kPlane; ++i) out[i] = base;
+        const float* w = weights + static_cast<std::size_t>(oc) * inChannels;
+        for (int ic = 0; ic < inChannels; ++ic) {
+            const float weight = w[ic];
+            const float* SHUYI_RESTRICT in = input + static_cast<std::size_t>(ic) * kPlane;
+            for (int i = 0; i < kPlane; ++i) out[i] += weight * in[i];
+        }
+    }
+}
+
+void conv3x3(const float* input, int inChannels, int outChannels, const float* weights,
+             const float* bias, float* output) {
+    Scratch& s = scratch();
+    s.padded.assign(static_cast<std::size_t>(inChannels) * kPadPlane, 0.0f);
+    for (int ic = 0; ic < inChannels; ++ic) {
+        const float* src = input + static_cast<std::size_t>(ic) * kPlane;
+        float* dst = s.padded.data() + static_cast<std::size_t>(ic) * kPadPlane;
+        for (int y = 0; y < kSize; ++y) {
+            const float* row = src + y * kSize;
+            float* out = dst + (y + 1) * kPadSize + 1;
+            for (int x = 0; x < kSize; ++x) out[x] = row[x];
+        }
+    }
+    const float* padded = s.padded.data();
+    for (int oc = 0; oc < outChannels; ++oc) {
+        float* SHUYI_RESTRICT out = output + static_cast<std::size_t>(oc) * kPlane;
+        const float base = bias[oc];
+        for (int i = 0; i < kPlane; ++i) out[i] = base;
+        const float* w = weights + static_cast<std::size_t>(oc) * inChannels * 9;
+        for (int ic = 0; ic < inChannels; ++ic) {
+            const float* SHUYI_RESTRICT in = padded + static_cast<std::size_t>(ic) * kPadPlane;
+            const float* SHUYI_RESTRICT tap = w + ic * 9;
+            for (int ky = 0; ky < 3; ++ky) {
+                for (int kx = 0; kx < 3; ++kx) {
+                    const float weight = tap[ky * 3 + kx];
+                    const float* SHUYI_RESTRICT src = in + ky * kPadSize + kx;
+                    for (int y = 0; y < kSize; ++y) {
+                        const float* SHUYI_RESTRICT srcRow = src + y * kPadSize;
+                        float* SHUYI_RESTRICT dstRow = out + y * kSize;
+                        for (int x = 0; x < kSize; ++x) dstRow[x] += weight * srcRow[x];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Folded BatchNorm: y = scale * x + bias, one per channel.  Applied by every
+// caller in the same loop that produces the layer output, so there is no
+// standalone pass over the activations.
+void layerNormRow(float* row, int channels, const std::vector<float>& gamma,
+                  const std::vector<float>& beta, float eps = 1e-5f) {
+    double sum = 0.0;
+    for (int i = 0; i < channels; ++i) sum += row[i];
+    const float mean = static_cast<float>(sum / channels);
+    double var = 0.0;
+    for (int i = 0; i < channels; ++i) {
+        const double d = static_cast<double>(row[i]) - mean;
+        var += d * d;
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(var / channels) + eps);
+    for (int i = 0; i < channels; ++i) {
+        row[i] = (row[i] - mean) * inv * gamma[i] + beta[i];
+    }
+}
+
+} // namespace
+
+void NbtftNet::clear() {
+    kinds_.clear();
+    nbt_.clear();
+    attn_.clear();
+    nbtIndex_.clear();
+    attnIndex_.clear();
+    loaded_ = false;
+    modelName_.clear();
+}
+
+bool NbtftNet::load(const std::string& path, std::string* error) {
+    std::ifstream in = openInUtf8(path);
+    if (!in) {
+        if (error) *error = "cannot open model: " + path;
+        return false;
+    }
+    char magic[8]{};
+    in.read(magic, sizeof(magic));
+    if (!in || !std::equal(std::begin(kMagicV5), std::end(kMagicV5), magic)) {
+        if (error) *error = "not a SHUYINN5 model: " + path;
+        return false;
+    }
+    std::uint32_t version = 0, planes = 0, globals = 0, channels = 0, mid = 0;
+    std::uint32_t blocks = 0, attention = 0, kindBits = 0, flags = 0;
+    std::uint8_t ruleset = 0, features = 0;
+    std::uint16_t heads = 0;
+    in.read(reinterpret_cast<char*>(&version), 4);
+    in.read(reinterpret_cast<char*>(&planes), 4);
+    in.read(reinterpret_cast<char*>(&globals), 4);
+    in.read(reinterpret_cast<char*>(&channels), 4);
+    in.read(reinterpret_cast<char*>(&mid), 4);
+    in.read(reinterpret_cast<char*>(&blocks), 4);
+    in.read(reinterpret_cast<char*>(&attention), 4);
+    in.read(reinterpret_cast<char*>(&kindBits), 4);
+    in.read(reinterpret_cast<char*>(&flags), 4);
+    in.read(reinterpret_cast<char*>(&ruleset), 1);
+    in.read(reinterpret_cast<char*>(&features), 1);
+    in.read(reinterpret_cast<char*>(&heads), 2);
+    if (!in) {
+        if (error) *error = "truncated header: " + path;
+        return false;
+    }
+    if (version != kVersion5) {
+        if (error) *error = "unsupported v5 file version " + std::to_string(version);
+        return false;
+    }
+    if (features != kFeatureVersion) {
+        if (error) *error = "unsupported feature layout " + std::to_string(features);
+        return false;
+    }
+    if (ruleset >= kRulesetCount) {
+        if (error) *error = "model ruleset out of range: " + path;
+        return false;
+    }
+    if (channels < 1 || channels > kMaxChannelsV5 || mid < 1 || mid > kMaxChannelsV5 ||
+        blocks < 1 || blocks > kMaxBlocksV5 || attention > blocks) {
+        if (error) *error = "unsupported v5 shape: " + path;
+        return false;
+    }
+    if (planes < 1 || planes > 64 || globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures) {
+        if (error) *error = "unsupported v5 input shape: " + path;
+        return false;
+    }
+    if (heads < 1 || channels % heads != 0) {
+        if (error) *error = "v5 head count does not divide the channel width: " + path;
+        return false;
+    }
+
+    clear();
+    channels_ = static_cast<int>(channels);
+    mid_ = static_cast<int>(mid);
+    inputPlanes_ = static_cast<int>(planes);
+    globals_ = static_cast<int>(globals);
+    heads_ = static_cast<int>(heads);
+    attention_ = static_cast<int>(attention);
+    ruleset_ = static_cast<Ruleset>(ruleset);
+    (void)flags;   // the score head is always present in v5
+    const int C = channels_;
+    const int M = mid_;
+
+    for (int index = 0; index < static_cast<int>(blocks); ++index) {
+        const std::uint8_t kind = static_cast<std::uint8_t>((kindBits >> (2 * index)) & 0b11);
+        kinds_.push_back(kind);
+        if (kind == kKindNbt) {
+            nbtIndex_.push_back(static_cast<int>(nbt_.size()));
+            attnIndex_.push_back(-1);
+            nbt_.emplace_back();
+        } else if (kind == kKindAttention) {
+            nbtIndex_.push_back(-1);
+            attnIndex_.push_back(static_cast<int>(attn_.size()));
+            attn_.emplace_back();
+        } else {
+            if (error) *error = "unknown v5 block kind " + std::to_string(kind);
+            clear();
+            return false;
+        }
+    }
+
+    bool ok = true;
+    const auto readFloats = [&](std::vector<float>& values, std::size_t count) {
+        if (!ok) return;
+        values.resize(count);
+        in.read(reinterpret_cast<char*>(values.data()),
+                static_cast<std::streamsize>(count * sizeof(float)));
+        ok = static_cast<bool>(in);
+    };
+
+    readFloats(stemW_, static_cast<std::size_t>(C) * inputPlanes_);
+    readFloats(stemScale_, C);
+    readFloats(stemBias_, C);
+    readFloats(stemGlobalW_, static_cast<std::size_t>(C) * globals_);
+    readFloats(stemGlobalB_, C);
+    for (int index = 0; index < static_cast<int>(blocks); ++index) {
+        if (kinds_[index] == kKindNbt) {
+            NbtBlock& block = nbt_[nbtIndex_[index]];
+            readFloats(block.downW, static_cast<std::size_t>(M) * C);
+            readFloats(block.downB, M);
+            readFloats(block.conv1W, static_cast<std::size_t>(M) * M * 9);
+            readFloats(block.conv1B, M);
+            readFloats(block.conv2W, static_cast<std::size_t>(M) * M * 9);
+            readFloats(block.conv2B, M);
+            readFloats(block.upW, static_cast<std::size_t>(C) * M);
+            readFloats(block.upB, C);
+        } else {
+            AttentionBlock& block = attn_[attnIndex_[index]];
+            readFloats(block.ln1Gamma, C);
+            readFloats(block.ln1Beta, C);
+            readFloats(block.ln2Gamma, C);
+            readFloats(block.ln2Beta, C);
+            readFloats(block.qW, static_cast<std::size_t>(C) * C);
+            readFloats(block.qB, C);
+            readFloats(block.kW, static_cast<std::size_t>(C) * C);
+            readFloats(block.kB, C);
+            readFloats(block.vW, static_cast<std::size_t>(C) * C);
+            readFloats(block.vB, C);
+            readFloats(block.outW, static_cast<std::size_t>(C) * C);
+            readFloats(block.outB, C);
+            readFloats(block.ff1W, static_cast<std::size_t>(2 * C) * C);
+            readFloats(block.ff1B, 2 * C);
+            readFloats(block.ff2W, static_cast<std::size_t>(C) * 2 * C);
+            readFloats(block.ff2B, C);
+            readFloats(block.relBias, static_cast<std::size_t>(heads_) * kRelWidth * kRelWidth);
+        }
+    }
+    readFloats(policyScale_, C);
+    readFloats(policyBias_, C);
+    readFloats(policyCellW_, static_cast<std::size_t>(32) * C);
+    readFloats(policyCellB_, 32);
+    readFloats(policyOutW_, static_cast<std::size_t>(9) * 32);
+    readFloats(policyOutB_, 9);
+    readFloats(policyGlobInW_, static_cast<std::size_t>(32) * globals_);
+    readFloats(policyGlobInB_, 32);
+    readFloats(policyGlobOutW_, static_cast<std::size_t>(9) * 32);
+    readFloats(policyGlobOutB_, 9);
+    readFloats(policyDigitW_, static_cast<std::size_t>(9) * globals_);
+    readFloats(policyDigitB_, 9);
+    readFloats(valueScale_, C);
+    readFloats(valueBias_, C);
+    readFloats(valueConvW_, static_cast<std::size_t>(96) * C);
+    readFloats(valueConvB_, 96);
+    readFloats(valueZnScale_, 3 * 96 + globals_);
+    readFloats(valueZnBias_, 3 * 96 + globals_);
+    readFloats(valueFc1W_, static_cast<std::size_t>(96) * (3 * 96 + globals_));
+    readFloats(valueFc1B_, 96);
+    readFloats(valueOutW_, 96);
+    readFloats(valueOutB_, 1);
+    readFloats(valueScoreW_, 96);
+    readFloats(valueScoreB_, 1);
+    if (!ok) {
+        clear();
+        if (error) *error = "truncated weights: " + path;
+        return false;
+    }
+    // Anything after the last tensor means the writer and this reader disagree
+    // about a shape; say so instead of ignoring the tail.
+    char extra = 0;
+    if (in.read(&extra, 1)) {
+        clear();
+        if (error) *error = "trailing bytes after the last tensor: " + path;
+        return false;
+    }
+    loaded_ = true;
+    modelName_ = std::filesystem::path(path).filename().u8string();
+    return true;
+}
+
+NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const {
+    NbtftOutput out;
+    if (!loaded_) return out;
+    Scratch& s = scratch();
+    const int C = channels_;
+    const int M = mid_;
+    const int unit = C / heads_;
+
+    s.a.resize(static_cast<std::size_t>(C) * kPlane);
+    s.b.resize(static_cast<std::size_t>(C) * kPlane);
+    s.tokens.resize(static_cast<std::size_t>(C) * kPlane);
+
+    // Stem: 1x1 conv, folded BatchNorm, Mish, then the globals as an additive
+    // per-channel term.  The globals reach the trunk at layer 0, not only at the
+    // heads -- that was the point of the change.
+    conv1x1(planes, inputPlanes_, C, stemW_.data(), nullptr, s.a.data());
+    for (int c = 0; c < C; ++c) {
+        const float* w = stemGlobalW_.data() + static_cast<std::size_t>(c) * globals_;
+        float g = stemGlobalB_[c];
+        for (int i = 0; i < globals_; ++i) g += w[i] * globals[i];
+        float* row = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+        const float scale = stemScale_[c];
+        const float bias = stemBias_[c];
+        for (int i = 0; i < kPlane; ++i) row[i] = mish(row[i] * scale + bias) + g;
+    }
+
+    for (int index = 0; index < blockCount(); ++index) {
+        if (kinds_[index] == kKindNbt) {
+            const NbtBlock& block = nbt_[nbtIndex_[index]];
+            // Mish on the block input (pre-activation), then down, two 3x3, up.
+            for (int i = 0; i < C * kPlane; ++i) s.b[i] = mish(s.a[i]);
+            s.head.resize(static_cast<std::size_t>(M) * kPlane);
+            conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), s.head.data());
+            for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
+            s.c.resize(static_cast<std::size_t>(M) * kPlane);
+            conv3x3(s.head.data(), M, M, block.conv1W.data(), block.conv1B.data(), s.c.data());
+            for (int i = 0; i < M * kPlane; ++i) s.c[i] = mish(s.c[i]);
+            conv3x3(s.c.data(), M, M, block.conv2W.data(), block.conv2B.data(), s.head.data());
+            for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
+            conv1x1(s.head.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
+            for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
+        } else {
+            const AttentionBlock& block = attn_[attnIndex_[index]];
+            // Channel-major -> token-major, so each cell is one contiguous row.
+            for (int c = 0; c < C; ++c) {
+                const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+                for (int t = 0; t < kPlane; ++t) s.tokens[t * C + c] = src[t];
+            }
+            // Normalise a copy: s.tokens is the residual and must survive.
+            s.normed.resize(s.tokens.size());
+            std::copy(s.tokens.begin(), s.tokens.end(), s.normed.begin());
+            for (int t = 0; t < kPlane; ++t) {
+                layerNormRow(s.normed.data() + static_cast<std::size_t>(t) * C, C,
+                             block.ln1Gamma, block.ln1Beta);
+            }
+            s.q.resize(s.tokens.size());
+            s.k.resize(s.tokens.size());
+            s.v.resize(s.tokens.size());
+            for (int t = 0; t < kPlane; ++t) {
+                const float* in = s.normed.data() + static_cast<std::size_t>(t) * C;
+                float* q = s.q.data() + static_cast<std::size_t>(t) * C;
+                float* k = s.k.data() + static_cast<std::size_t>(t) * C;
+                float* v = s.v.data() + static_cast<std::size_t>(t) * C;
+                for (int o = 0; o < C; ++o) {
+                    q[o] = block.qB[o];
+                    k[o] = block.kB[o];
+                    v[o] = block.vB[o];
+                }
+                for (int o = 0; o < C; ++o) {
+                    float sq = 0.0f, sk = 0.0f, sv = 0.0f;
+                    for (int i = 0; i < C; ++i) {
+                        sq += block.qW[static_cast<std::size_t>(o) * C + i] * in[i];
+                        sk += block.kW[static_cast<std::size_t>(o) * C + i] * in[i];
+                        sv += block.vW[static_cast<std::size_t>(o) * C + i] * in[i];
+                    }
+                    q[o] += sq;
+                    k[o] += sk;
+                    v[o] += sv;
+                }
+            }
+            s.attended.assign(s.tokens.size(), 0.0f);
+            s.scores.resize(static_cast<std::size_t>(kPlane) * kPlane);
+            const float scale = 1.0f / std::sqrt(static_cast<float>(unit));
+            for (int h = 0; h < heads_; ++h) {
+                const float* bias = block.relBias.data() +
+                                    static_cast<std::size_t>(h) * kRelWidth * kRelWidth;
+                for (int i = 0; i < kPlane; ++i) {
+                    const int ri = i / kSize, ci = i % kSize;
+                    float* row = s.scores.data() + static_cast<std::size_t>(i) * kPlane;
+                    float peak = -1e30f;
+                    for (int j = 0; j < kPlane; ++j) {
+                        const int rj = j / kSize, cj = j % kSize;
+                        const float* qi = s.q.data() + static_cast<std::size_t>(i) * C + h * unit;
+                        const float* kj = s.k.data() + static_cast<std::size_t>(j) * C + h * unit;
+                        float dot = 0.0f;
+                        for (int u = 0; u < unit; ++u) dot += qi[u] * kj[u];
+                        const float b = bias[(ri - rj + 8) * kRelWidth + (ci - cj + 8)];
+                        const float value = dot * scale + b;
+                        row[j] = value;
+                        peak = std::max(peak, value);
+                    }
+                    float total = 0.0f;
+                    for (int j = 0; j < kPlane; ++j) {
+                        row[j] = std::exp(row[j] - peak);
+                        total += row[j];
+                    }
+                    const float inv = 1.0f / total;
+                    float* dst = s.attended.data() + static_cast<std::size_t>(i) * C + h * unit;
+                    for (int u = 0; u < unit; ++u) dst[u] = 0.0f;
+                    for (int j = 0; j < kPlane; ++j) {
+                        const float p = row[j] * inv;
+                        const float* vj = s.v.data() + static_cast<std::size_t>(j) * C + h * unit;
+                        for (int u = 0; u < unit; ++u) dst[u] += p * vj[u];
+                    }
+                }
+            }
+            // Pre-LN on both branches, no trailing norm:
+            //   x += out(attention(ln1(x)))
+            //   x += ff2(mish(ff1(ln2(x))))
+            // ln2 normalises the *sum*, and its result feeds only the FFN -- the
+            // residual keeps the un-normalised values.
+            for (int t = 0; t < kPlane; ++t) {
+                const float* in = s.attended.data() + static_cast<std::size_t>(t) * C;
+                float* dst = s.tokens.data() + static_cast<std::size_t>(t) * C;
+                for (int o = 0; o < C; ++o) {
+                    float sum = block.outB[o];
+                    for (int i = 0; i < C; ++i) {
+                        sum += block.outW[static_cast<std::size_t>(o) * C + i] * in[i];
+                    }
+                    dst[o] += sum;
+                }
+            }
+            s.head.resize(static_cast<std::size_t>(kPlane) * 2 * C);
+            for (int t = 0; t < kPlane; ++t) {
+                const float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
+                float* normed = s.attended.data() + static_cast<std::size_t>(t) * C;
+                for (int i = 0; i < C; ++i) normed[i] = row[i];
+                layerNormRow(normed, C, block.ln2Gamma, block.ln2Beta);
+                float* wide = s.head.data() + static_cast<std::size_t>(t) * 2 * C;
+                for (int o = 0; o < 2 * C; ++o) {
+                    float sum = block.ff1B[o];
+                    for (int i = 0; i < C; ++i) {
+                        sum += block.ff1W[static_cast<std::size_t>(o) * C + i] * normed[i];
+                    }
+                    wide[o] = mish(sum);
+                }
+            }
+            for (int t = 0; t < kPlane; ++t) {
+                const float* wide = s.head.data() + static_cast<std::size_t>(t) * 2 * C;
+                float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
+                for (int o = 0; o < C; ++o) {
+                    float sum = block.ff2B[o];
+                    for (int i = 0; i < 2 * C; ++i) {
+                        sum += block.ff2W[static_cast<std::size_t>(o) * 2 * C + i] * wide[i];
+                    }
+                    row[o] += sum;
+                }
+            }
+            // Back to channel-major.
+            for (int c = 0; c < C; ++c) {
+                float* dst = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+                for (int t = 0; t < kPlane; ++t) dst[t] = s.tokens[t * C + c];
+            }
+        }
+    }
+
+    // ---- policy head -------------------------------------------------------
+    s.b.resize(static_cast<std::size_t>(C) * kPlane);
+    for (int c = 0; c < C; ++c) {
+        const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+        float* dst = s.b.data() + static_cast<std::size_t>(c) * kPlane;
+        const float scale = policyScale_[c], bias = policyBias_[c];
+        for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
+    }
+    constexpr int kPolicyChannels = 32;
+    std::vector<float> cell(static_cast<std::size_t>(kPolicyChannels) * kPlane);
+    conv1x1(s.b.data(), C, kPolicyChannels, policyCellW_.data(), policyCellB_.data(), cell.data());
+    for (int i = 0; i < kPolicyChannels * kPlane; ++i) cell[i] = mish(cell[i]);
+    std::vector<float> perCell(static_cast<std::size_t>(9) * kPlane);
+    conv1x1(cell.data(), kPolicyChannels, 9, policyOutW_.data(), policyOutB_.data(), perCell.data());
+
+    std::array<float, kPolicyChannels> pooled{};
+    for (int o = 0; o < kPolicyChannels; ++o) {
+        float sum = policyGlobInB_[o];
+        for (int g = 0; g < globals_; ++g) {
+            sum += policyGlobInW_[static_cast<std::size_t>(o) * globals_ + g] * globals[g];
+        }
+        pooled[o] = mish(sum);
+    }
+    std::array<float, 9> pooledOut{};
+    std::array<float, 9> digit{};
+    for (int d = 0; d < 9; ++d) {
+        float sum = policyGlobOutB_[d];
+        for (int i = 0; i < kPolicyChannels; ++i) {
+            sum += policyGlobOutW_[static_cast<std::size_t>(d) * kPolicyChannels + i] * pooled[i];
+        }
+        pooledOut[d] = sum;
+        float bias = policyDigitB_[d];
+        for (int g = 0; g < globals_; ++g) {
+            bias += policyDigitW_[static_cast<std::size_t>(d) * globals_ + g] * globals[g];
+        }
+        digit[d] = bias;
+    }
+    s.cellMass.resize(kPlane);
+    for (int c = 0; c < kPlane; ++c) s.cellMass[c] = 0.0f;
+    for (int d = 0; d < 9; ++d) {
+        const float* row = perCell.data() + static_cast<std::size_t>(d) * kPlane;
+        for (int c = 0; c < kPlane; ++c) {
+            out.policy[c * 9 + d] = row[c] + pooledOut[d] + digit[d];
+            s.cellMass[c] += row[c];
+        }
+    }
+
+    // ---- value head --------------------------------------------------------
+    constexpr int kValueChannels = 96;
+    s.valueMap.resize(static_cast<std::size_t>(kValueChannels) * kPlane);
+    for (int c = 0; c < C; ++c) {
+        const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
+        float* dst = s.b.data() + static_cast<std::size_t>(c) * kPlane;
+        const float scale = valueScale_[c], bias = valueBias_[c];
+        for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
+    }
+    conv1x1(s.b.data(), C, kValueChannels, valueConvW_.data(), valueConvB_.data(),
+            s.valueMap.data());
+
+    std::array<float, kValueChannels> mean{};
+    std::array<float, kValueChannels> peak{};
+    std::array<float, kValueChannels> weighted{};
+    float massPeak = s.cellMass[0];
+    for (int c = 1; c < kPlane; ++c) massPeak = std::max(massPeak, s.cellMass[c]);
+    float massTotal = 0.0f;
+    for (int c = 0; c < kPlane; ++c) {
+        s.cellMass[c] = std::exp(s.cellMass[c] - massPeak);
+        massTotal += s.cellMass[c];
+    }
+    for (int c = 0; c < kPlane; ++c) s.cellMass[c] /= massTotal;
+    for (int oc = 0; oc < kValueChannels; ++oc) {
+        const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
+        float sum = 0.0f, big = row[0], acc = 0.0f;
+        for (int i = 0; i < kPlane; ++i) {
+            sum += row[i];
+            big = std::max(big, row[i]);
+            acc += s.cellMass[i] * row[i];
+        }
+        mean[oc] = sum / static_cast<float>(kPlane);
+        peak[oc] = big;
+        weighted[oc] = acc;
+    }
+    // Fixed-size: the widest pool vector is 3*96 + 24, and a compile-time bound
+    // keeps the compiler from inventing an overflow warning out of a runtime one.
+    const int zn = 3 * kValueChannels + globals_;
+    std::array<float, 3 * kValueChannels + kResGlobalFeatures> z{};
+    for (int i = 0; i < kValueChannels; ++i) {
+        z[i] = mean[i];
+        z[kValueChannels + i] = peak[i];
+        z[2 * kValueChannels + i] = weighted[i];
+    }
+    for (int g = 0; g < globals_; ++g) z[3 * kValueChannels + g] = globals[g];
+    for (int i = 0; i < zn; ++i) z[i] = z[i] * valueZnScale_[i] + valueZnBias_[i];
+    std::array<float, 96> hidden{};
+    for (int h = 0; h < 96; ++h) {
+        float sum = valueFc1B_[h];
+        for (int i = 0; i < zn; ++i) sum += valueFc1W_[static_cast<std::size_t>(h) * zn + i] * z[i];
+        hidden[h] = mish(sum);
+    }
+    float v = valueOutB_[0];
+    float sc = valueScoreB_[0];
+    for (int h = 0; h < 96; ++h) {
+        v += valueOutW_[h] * hidden[h];
+        sc += valueScoreW_[h] * hidden[h];
+    }
+    out.value = 1.0f / (1.0f + std::exp(-v));
+    out.expectedScore = std::tanh(sc) * kScoreScale;
+    return out;
+}
+
+} // namespace shuyi

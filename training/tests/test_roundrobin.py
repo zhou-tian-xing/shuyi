@@ -21,15 +21,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import roundrobin  # noqa: E402
 
-failures = 0
-
 
 def check(condition, what):
-    global failures
-    if condition:
-        return
-    print(f"FAIL {what}")
-    failures += 1
+    """Raise, do not count: a printed FAIL is a passing pytest test."""
+    if not condition:
+        raise AssertionError(what)
 
 
 def make_files(directory: str, names, size=4):
@@ -185,16 +181,16 @@ def test_pair_files_carry_the_budget():
 
 
 def main():
-    test_duplicate_names_stop_the_run()
-    test_pair_specs_are_resolved_and_ordered()
-    test_bad_pair_specs_are_rejected()
-    test_ladder_plays_adjacent_rungs_only()
-    test_pair_files_carry_the_budget()
-    if failures:
-        print(f"{failures} failure(s)")
-        return 1
-    print("roundrobin: all checks passed")
-    return 0
+    problem = False
+    for function in (test_duplicate_names_stop_the_run, test_pair_specs_are_resolved_and_ordered,
+                     test_bad_pair_specs_are_rejected, test_ladder_plays_adjacent_rungs_only,
+                     test_pair_files_carry_the_budget):
+        try:
+            function()
+        except AssertionError as error:
+            print(f"FAIL {function.__name__}: {error}")
+            problem = True
+    return 1 if problem else 0
 
 
 if __name__ == "__main__":
