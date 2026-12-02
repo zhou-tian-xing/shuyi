@@ -59,7 +59,19 @@ BATCH_GAMES="${BATCH_GAMES:-32}"
 # ignored and the flag would receive the caller's group ids.)
 PLAY_GROUPS="${PLAY_GROUPS:-1 2 3}"
 SEED="${SEED:-20261201}"
-RUN_NAME="${RUN_NAME:-b${BLOCKS}c${CHANNELS}-${RULESET}-$(date +%Y%m%d)}"
+# Which trunk this window trains.  A v5 chain is named after the external model
+# it is modelled on (tf2-b4c128nbt), and its `c` is the bottleneck width, not the
+# trunk width: b4 nbt blocks, mid 128, trunk 256.
+ARCH="${ARCH:-resnet}"
+MID="${MID:-128}"
+HEADS_NBT="${HEADS_NBT:-8}"
+TRUNK="${TRUNK:-}"
+OWNERSHIP_WEIGHT="${OWNERSHIP_WEIGHT:-0}"
+if [ "$ARCH" = "nbtft" ]; then
+    RUN_NAME="${RUN_NAME:-tf2-b${BLOCKS}c${MID}nbt-${RULESET}-$(date +%Y%m%d)}"
+else
+    RUN_NAME="${RUN_NAME:-b${BLOCKS}c${CHANNELS}-${RULESET}-$(date +%Y%m%d)}"
+fi
 PYTHON="${SHUYI_PYTHON:-$REPO/.venv/bin/python}"
 [ -x "$PYTHON" ] || PYTHON="${SHUYI_PYTHON:-python3}"
 command -v "$PYTHON" >/dev/null || { echo "no python: $PYTHON" >&2; exit 1; }
@@ -158,6 +170,8 @@ EXTRA=""
 # rented boxes -- source in src/, build tree beside it -- is a different file.
 exec "$PYTHON" "$REPO/training/pipeline.py" \
     --run-name "$RUN_NAME" \
+    --arch "$ARCH" --mid "$MID" --heads-nbt "$HEADS_NBT" --ownership-weight "$OWNERSHIP_WEIGHT" \
+    ${TRUNK:+--trunk "$TRUNK"} \
     --blocks "$BLOCKS" --channels "$CHANNELS" \
     --generations "$GENS" \
     --games-per-gen "$GAMES" \

@@ -374,6 +374,7 @@ def train(args, gen_dir, gen, shards, init_model):
         "--channels", str(args.channels),
         "--blocks", str(args.blocks),
         "--input-planes", str(args.input_planes),
+        "--arch", args.arch,
         "--ruleset", args.ruleset,
         "--epochs", str(args.epochs),
         "--batch", str(args.batch),
@@ -385,6 +386,18 @@ def train(args, gen_dir, gen, shards, init_model):
         "--seed", str(args.seed + gen * 101),
         "--device", args.device,
     ]
+    if args.arch == "nbtft":
+        # The v5 trunk is described by a block sequence and a bottleneck width,
+        # not by a flat block count; the heads that ride on it (score, ownership)
+        # are the same switches as for a resnet.
+        cmd += [
+            "--mid", str(args.mid),
+            "--heads-nbt", str(args.heads_nbt),
+        ]
+        if args.trunk:
+            cmd += ["--trunk", args.trunk]
+        if args.ownership_weight > 0:
+            cmd += ["--ownership-weight", str(args.ownership_weight)]
     if args.a_cond:
         cmd += [
             "--a-cond",
@@ -591,6 +604,13 @@ def main(argv=None):
     parser.add_argument("--oneply-gens", type=int, default=2,
                         help="generations that use the one-ply value scan (gen 0 is random play)")
     parser.add_argument("--games-per-gen", type=int, default=2000)
+    parser.add_argument("--arch", choices=("resnet", "nbtft"), default="resnet",
+                        help="trunk architecture; nbtft writes SHUYINN5")
+    parser.add_argument("--trunk", default=None, help="nbtft block sequence")
+    parser.add_argument("--mid", type=int, default=128, help="nbtft bottleneck width")
+    parser.add_argument("--heads-nbt", type=int, default=8, help="nbtft attention heads")
+    parser.add_argument("--ownership-weight", type=float, default=0.0,
+                        help="per-cell ownership head weight (needs SYSELF6 shards)")
     parser.add_argument("--visits", type=int, default=1024, help="MCTS visits per move")
     parser.add_argument("--arena-visits", type=int, default=0, help="0 = same as --visits")
     parser.add_argument("--arena-games", type=int, default=120)
@@ -701,6 +721,13 @@ def main(argv=None):
                         help=f"default: {NAME_TEMPLATE_RESNET}, or {NAME_TEMPLATE_NBT} "
                              f"when --attention-blocks is set")
     args = parser.parse_args(argv)
+    if args.arch == "nbtft" and args.attention_blocks == 0:
+        # The naming counts attention blocks; for an nbtft trunk that is in the
+        # block sequence, not a separate flag, so derive it rather than making
+        # the caller repeat itself (and drift when the trunk changes).
+        import arch_nbtft
+        trunk = tuple(args.trunk.split(",")) if args.trunk else arch_nbtft.TRUNK
+        args.attention_blocks = sum(1 for block in trunk if block.strip() == "tf")
     if args.name_template is None:
         args.name_template = default_name_template(args.attention_blocks)
     args.selfplay_gpu = str(resolve_binary(args.selfplay_gpu))
