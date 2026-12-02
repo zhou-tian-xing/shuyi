@@ -127,8 +127,27 @@ class CandidateNet(nn.Module):
         return logits, v.squeeze(1)
 
 
+def load_v5_module():
+    spec = importlib.util.spec_from_file_location("arch_nbtft", REPO / "training" / "arch_nbtft.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def parse_shape(name, trainer):
-    """'resnet:6x96' or 'nbt:10x192' or 'nbtft:7nbt3tf:192' -> (label, factory)."""
+    """'resnet:6x96', 'nbt:10x192', 'nbtft:7nbt3tf:192' or 'v5' -> (label, factory).
+
+    `v5` builds the shipping trunk itself rather than a candidate lookalike: the
+    candidates exist to choose a shape, and once the shape is chosen the number
+    that matters is the one this exact class produces.
+    """
+    if name == "v5":
+        arch = load_v5_module()
+        net = arch.NbtftNet()
+        label = (f"v5 tf{sum(1 for b in net.trunk if b == 'tf')}"
+                 f" b{sum(1 for b in net.trunk if b == 'nbt')}c{net.mid}"
+                 f"nbt ({arch.layer_count(net)} layers)")
+        return label, lambda: arch.NbtftNet()
     if name.startswith("resnet:"):
         blocks, channels = name.split(":", 1)[1].split("x")
         def factory():
