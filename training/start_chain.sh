@@ -10,13 +10,14 @@ cd /root/shuyi
 
 RUN="${RUN:-runs/training/tf2-b4c128nbt-nopass-20261202}"
 LOG=/root/logs/chain_run.log
-mkdir -p /root/logs
+LOCK="$RUN/.chain.lock"
+mkdir -p /root/logs "$RUN"
 
-# 同一个 run 只许一个实例：chain_v5.sh 自己有 flock，这里再挡一次是为了不在
-# 汇报里看见两个"chain started"。
-if pgrep -f '[c]hain_v5\.sh' >/dev/null; then
-    echo "a chain is already running; kill it first"
-    pgrep -af '[c]hain_v5\.sh'
+# 同一个 run 只许一个实例。这里问的是 chain_v5.sh 自己持有的那个锁，而不是
+# `pgrep -f chain_v5.sh`——后者会匹配到"在命令行里提到这个文件名"的任何进程，
+# 包括我自己的 ssh 调用，于是每次都误报"已经在跑"。
+if ! flock -n "$LOCK" true 2>/dev/null; then
+    echo "a chain already holds $LOCK; kill it first"
     exit 1
 fi
 
@@ -25,5 +26,4 @@ fi
 nohup env RUN="$RUN" bash training/chain_v5.sh >>"$LOG" 2>&1 </dev/null &
 
 sleep 6
-echo "chains=$(pgrep -cf '[c]hain_v5\.sh')"
 tail -3 "$RUN/chain.log"
