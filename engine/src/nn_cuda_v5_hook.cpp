@@ -9,6 +9,7 @@
 #include "shuyi/nn_cuda_v5.h"
 
 #include "shuyi/engine.h"
+#include "shuyi/io.h"
 #include "shuyi/nn.h"
 #include "shuyi/nn_v5.h"
 #include "shuyi/position.h"
@@ -29,7 +30,11 @@ constexpr int kHeaderSizeV5 = 48;
 // them here keeps the engine from having to build a second (CPU) network just
 // to answer two questions.
 bool readV5Meta(const std::string& path, int* ruleset, std::string* name) {
-    std::ifstream in(path, std::ios::binary);
+    // openInUtf8, not std::ifstream: this project lives in directories with
+    // Chinese names, and the plain constructor goes through the ANSI code page.
+    // Getting that wrong does not fail loudly -- the peek fails, the caller
+    // keeps the CPU engine, and a 40x slowdown looks like "the model is slow".
+    std::ifstream in = openInUtf8(path);
     if (!in) return false;
     char header[kHeaderSizeV5]{};
     in.read(header, sizeof(header));
