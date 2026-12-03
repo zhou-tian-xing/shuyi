@@ -50,14 +50,6 @@ fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
-# 重锚：自对弈链只在相邻两代之间下过棋，整条链和 random / 老师那一侧没有任何
-# 边，排行榜于是断成两个连通分量——只给含 random 的那组定分，新模型全部没有分
-# （gen_002…gen_007 就这么在表外待了一整晚）。每 BRIDGE_EVERY 代额外和
-# bootstrap（链条的起点）打一场同口径对局，把图接回去；BRIDGE_NOW=1 让本次进程
-# 的第一代立刻打一场。
-BRIDGE_EVERY="${BRIDGE_EVERY:-8}"
-BRIDGE_NOW="${BRIDGE_NOW:-0}"
-BRIDGE_MODEL="${BRIDGE_MODEL:-}"     # 默认取本 run 的 bootstrap/models/*.bin
 EPOCHS="${EPOCHS:-8}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
@@ -133,18 +125,6 @@ source .venv/bin/activate 2>/dev/null || true
 
 index=$(next_index)
 made=0
-# 重锚的对手：默认取链条的起点 bootstrap（这一串模型就是从它一路长出来的）。
-# BRIDGE_NOW=1 时把"本次进程的第一代"也算成一个重锚点，这样重启一次就能立刻
-# 把已经掉在表外的那几代接回去，不用等满 BRIDGE_EVERY 代。
-if [ -z "$BRIDGE_MODEL" ]; then
-    BRIDGE_MODEL=$(ls -t "$RUN"/bootstrap/models/*.bin 2>/dev/null | head -1)
-fi
-bridge_model="$BRIDGE_MODEL"
-bridge_index=0
-[ "$BRIDGE_NOW" = "1" ] && bridge_index=$index
-[ -n "$bridge_model" ] && [ -f "$bridge_model" ] \
-    && log "bridge anchor: $(basename "$bridge_model") every ${BRIDGE_EVERY} gen(s), now=$BRIDGE_NOW" \
-    || log "no bridge anchor under $RUN/bootstrap/models, leaderboard may split"
 while :; do
     if [ "$GEN_LIMIT" -gt 0 ] && [ "$made" -ge "$GEN_LIMIT" ]; then
         log "reached GEN_LIMIT=$GEN_LIMIT"; break
@@ -229,33 +209,19 @@ while :; do
         log "$gen leaderboard import failed (the arena result is still in $report)"
     fi
 
-    # 4c. 重锚：和链条起点（bootstrap）打一场同口径对局，把新模型接回 random 那棵图。
-    #     只在第 BRIDGE_EVERY 代做一次，或者本次进程的第一代（BRIDGE_NOW=1）。
-    if [ -f "$bridge_model" ] && [ "$BRIDGE_EVERY" -gt 0 ] 2>/dev/null \
-            && [ "$index" -gt 0 ] \
-            && { [ "$index" -eq "$bridge_index" ] || [ $((index % BRIDGE_EVERY)) -eq 0 ]; }; then
-        bridge_report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$bridge_model" .bin).json"
-        if [ ! -f "$bridge_report" ]; then
-            log "$gen bridging vs $(basename "$bridge_model")"
-            if "$BIN" --mode match --model "$dir/models/$name" --model-b "$bridge_model" \
-                --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
-                --ruleset "$RULESET" --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 \
-                > "$dir/arena_vs_bridge.log" 2>&1; then
-                write_report "$dir/arena_vs_bridge.log" \
-                    "$(basename "$dir/models/$name" .bin)" "$(basename "$bridge_model" .bin)" \
-                    "$bridge_report" || true
-                log "$gen bridge score_a=$(sed -n 's/.*"score_a": \([0-9.]*\).*/\1/p' "$bridge_report")"
-            else
-                log "$gen bridge match failed, see $dir/arena_vs_bridge.log"
-            fi
+    # 4c. 每代都跑一遍排行榜求解器，把 leaderboard.md 重新算出来。
+    #     整张表是一起拟合的：模型只要能顺着对局连到 random 就有分，不需要自己
+    #     和 random 下——那种对局在 3000 Elo 的差距下一局 random 也赢不了，一边倒，
+    #     读不出任何信息（求解器本来也会把这些格子只当成"≥"）。
+    #     所以这里的求解器同时是体检：它若报"互不相连"，就说明有对局没进表、
+    #     有模型没有分，那要在日志里喊出来，不能让缺口烂在表里。
+    lb_err="$dir/leaderboard.err"
+    if "$PY" training/leaderboard.py --visits "$ARENA_VISITS" >> "$LOG" 2>"$lb_err"; then
+        if grep -q '互不相连' "$lb_err"; then
+            log "$gen LEADERBOARD SPLIT, some models got no rating: $(tr '\n' ' ' < "$lb_err")"
         fi
-        if "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' "$bridge_report" 2>/dev/null; then
-            "$PY" training/leaderboard_import.py --root runs/eval \
-                --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1 \
-                || log "$gen bridge import failed (the arena result is still in $bridge_report)"
-        else
-            log "$gen no bridge report, leaderboard stays split"
-        fi
+    else
+        log "$gen leaderboard solver failed, see $lb_err"
     fi
 
     # 5. 晋级判定
