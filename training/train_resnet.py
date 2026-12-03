@@ -404,6 +404,25 @@ def apply_a_features(g, a_values):
     return g
 
 
+def augment_a_values(played, keep_fraction, a_range, rng):
+    """(draw, keep)：保留真实 A 的样本 + 重抽 A 的样本。
+
+    自对弈每组只用一个 A，所以一个 run 的语料里 A 只有那么几个点（现在是
+    {-0.5, +0.5, +1.5}）。只在三个点上训过的 A 响应，在点与点之间是纯插值、
+    在点之外是纯外推——实测 gen_008 在 0→+0.5 之间有 49.5% 的局面不单调
+    （A 调大，红方胜率反而降），A≥4 时价值饱和在 0.50。bootstrap 是宽的
+    A 范围训出来的，单调区间正好就是它训过的 [-4, +4]。
+
+    所以一部分样本保留真实 A（连同真实 A 下记的 value），其余用宽范围重抽，
+    那些样本的 value 由终局分数精确重算。测过策略对 A 的敏感度只有 1% 上下，
+    所以把重抽样本的策略目标仍算作真实 A 下的搜索结果是可接受的。
+    """
+    keep = rng.random(len(played)) < keep_fraction
+    drawn = rng.uniform(-a_range, a_range, len(played)).astype(np.float32)
+    draw = np.where(keep, np.asarray(played, dtype=np.float32), drawn).astype(np.float32)
+    return draw, keep
+
+
 def value_from_score(data, a_values):
     """P(mover wins) given A: sign(final raw score + A, mover's perspective).
 
@@ -854,6 +873,12 @@ def main(argv=None):
     parser.add_argument("--a-anchor-fraction", type=float, default=0.35,
                         help="fraction of training samples drawn at the anchor A; the "
                              "rest explore the range (0 = never, 1 = anchor only)")
+    parser.add_argument("--a-augment", action="store_true",
+                        help="apply the A draw to v7 shards too (default: use the A the "
+                             "game was played at, verbatim).  Without it the model only "
+                             "ever sees the handful of A values self-play used, and its "
+                             "response between and outside them is unconstrained "
+                             "interpolation and extrapolation.")
     parser.add_argument("--val", type=float, default=0.08)
     parser.add_argument("--max-samples", type=int, default=400000)
     parser.add_argument("--augment", action="store_true", default=True)
@@ -1024,14 +1049,28 @@ def main(argv=None):
     # val_loss comparable between epochs and equal to the operating point.
     g_np = g.numpy()
     value_np = value.numpy()
+    value_orig = value_np.copy()   # 增广时每个 epoch 都要从"真实 A 下的标签"重新出发
 
     def draw_a(epoch):
         if not args.a_cond:
             return
+        rng = np.random.default_rng(int(args.seed) * 7919 + int(epoch))
         if "aHalf" in data.dtype.names:
-            # v7 shards say which A the game was played at, and the recorded
-            # value is the outcome under it.  Redrawing A here would throw that
-            # away and go back to relabelling -- the bug this format exists for.
+            # v7 分片记录了每局真实的 A，存下来的 value 也是那个 A 下的结果。
+            # 不增广就原样照用——A 不是猜的，标签也不用重算。
+            if not args.a_augment:
+                return
+            played = data["aHalf"].astype(np.float32) * 0.5
+            draw, keep = augment_a_values(played, args.a_anchor_fraction,
+                                          args.a_range, rng)
+            draw[~train_mask] = played[~train_mask]
+            apply_a_features(g_np, draw)
+            # 重抽了 A 的样本：真实 A 下的 value 不再对应当前的 A，改由终局分数
+            # 精确重算。保留的样本仍用真实标签（两者的分布差异只体现在 |logit|
+            # 的大小上，不改变 A 与局面的关系）。
+            win, tie = value_from_score(data, draw)
+            relabel = win * (1.0 - 0.5 * tie) + 0.5 * tie
+            value_np[:] = np.where(keep, value_orig, relabel)
             return
         # Plain Python ints: np.uint64 * int upcasts to float64 on numpy 1.x,
         # and default_rng refuses a float seed.

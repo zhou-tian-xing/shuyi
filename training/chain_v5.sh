@@ -169,7 +169,7 @@ while :; do
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
-        --a-values "$KOMI,1.5,-0.5" --amp --export-best \
+        --a-augment --amp --export-best \
         --out "$dir/candidate.bin" --checkpoint "$dir/candidate_last.pt" \
         --log-csv "$dir/train_metrics.csv" > "$dir/train.log" 2>&1; then
         log "$gen training failed, see $dir/train.log"; exit 1
