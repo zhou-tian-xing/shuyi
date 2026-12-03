@@ -183,19 +183,21 @@ while :; do
 
     # 4b. 这一局直接进排行榜：对局报告按 eval/ 的规范落成 JSON，再追加进 512 那张表。
     #     表是历史底稿，--into 只往上加，重复导入同一份文件不会翻倍。
-    #     报告行是 `MATCH_RESULT {...}`，不是裸 JSON —— 早先按 `^{` 抓，抓到的是空文件，
-    #     导入器于是每一代都跳过，排行榜一条都没进。
     mkdir -p runs/eval/v512
     report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$CURRENT" .bin).json"
     # `--mode match` labels the sides "A"/"B"; the leaderboard keys on model
     # names, so the two fields are rewritten here.  Without this the importer
     # rejects the game as "an opponent with no model file: A, B".
-    sed -e 's/^MATCH_RESULT //' \
-        -e "s/\"a\": \"A\"/\"a\": \"$(basename "$dir/models/$name" .bin)\"/" \
-        -e "s/\"b\": \"B\"/\"b\": \"$(basename "$CURRENT" .bin)\"/" \
-        "$dir/arena_vs_parent.log" | tail -1 > "$report"
-    if [ ! -s "$report" ]; then
-        log "$gen no MATCH_RESULT in $dir/arena_vs_parent.log, leaderboard skipped"
+    # 取的是 `MATCH_RESULT` 那一行，不是最后一行：引擎在它后面还会打一行
+    # `seconds=… sims/s=…` 的汇总，`tail -1` 于是把汇总写进了 JSON，导入器
+    # 每次都因为这行不是 JSON 而跳过整代（gen_000…gen_002 就是这么丢的）。
+    grep '^MATCH_RESULT ' "$dir/arena_vs_parent.log" | tail -1 \
+        | sed -e 's/^MATCH_RESULT //' \
+              -e "s/\"a\": \"A\"/\"a\": \"$(basename "$dir/models/$name" .bin)\"/" \
+              -e "s/\"b\": \"B\"/\"b\": \"$(basename "$CURRENT" .bin)\"/" \
+        > "$report"
+    if ! "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' "$report" 2>/dev/null; then
+        log "$gen no MATCH_RESULT json in $dir/arena_vs_parent.log, leaderboard skipped"
     elif ! "$PY" training/leaderboard_import.py --root runs/eval \
         --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1; then
         log "$gen leaderboard import failed (the arena result is still in $report)"

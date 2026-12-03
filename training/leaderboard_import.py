@@ -36,7 +36,12 @@ def canonical(name: str) -> str:
 
 def known_models() -> set[str]:
     labels = set()
-    for pattern in ("models/*.bin", "runs/training/*/models/*.bin"):
+    # The v5 chains keep one weights file per generation, under
+    # runs/training/<run>/gen_XXX/models/ -- one level deeper than the older
+    # runs that kept a single models/ per run.  Without the third pattern the
+    # importer rejects every v5 game as "an opponent with no model file".
+    for pattern in ("models/*.bin", "runs/training/*/models/*.bin",
+                    "runs/training/*/*/models/*.bin"):
         for path in REPO.glob(pattern):
             labels.add(path.stem)
     return labels
