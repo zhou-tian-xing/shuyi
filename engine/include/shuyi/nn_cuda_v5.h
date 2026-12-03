@@ -5,6 +5,8 @@
 
 namespace shuyi {
 
+struct NnOverride;
+
 // CUDA backend for the v5 trunk (NbtftNet).  Same contract as CudaPolicyValueNet:
 // one call evaluates a batch of positions, everything happens on the device
 // except the final copy out.
@@ -48,5 +50,11 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Same seam as `nbtftOverride`, backed by the device: returns nullptr for a file
+// that is not SHUYINN5 (the caller then tries the ResNet CUDA path), and writes
+// `error` only when the file claims v5 and fails to load.
+std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path,
+                                              std::string* error = nullptr);
 
 } // namespace shuyi

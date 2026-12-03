@@ -7,6 +7,7 @@
 
 #ifdef SHUYI_CUDA_ENGINE
 #include "shuyi/nn_cuda.h"
+#include "shuyi/nn_cuda_v5.h"
 #endif
 
 #include <algorithm>
@@ -167,6 +168,15 @@ bool ProtocolSession::applyBackend(std::string* error) {
     auto evaluator = std::make_shared<CudaEvaluator>();
     std::string reason;
     if (!evaluator->load(options_.nnModelPath, &reason)) {
+        // Not every model is a ResNet.  The v5 trunk has its own device backend,
+        // and until this branch existed a SHUYINN5 file fell all the way back to
+        // the CPU here while `set_backend cuda` still reported success.
+        if (auto v5 = cudaNbtftOverride(options_.nnModelPath, &reason)) {
+            options_.nnOverride = v5;
+            cudaOverride_ = v5;
+            backendUsed_ = "cuda";
+            return true;
+        }
         if (backend_ == "cuda") {
             if (error) *error = "cuda is unavailable: " + reason;
             return false;

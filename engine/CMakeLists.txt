@@ -140,7 +140,8 @@ if(SHUYI_CUDA)
                 ${SHUYI_ENGINE_INCLUDE}/shuyi/nn_v5.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/../core/include/shuyi/position.h
         VERBATIM)
-    add_library(shuyi_cuda STATIC ${SHUYI_CUDA_OBJ} ${SHUYI_CUDA_V5_OBJ})
+    add_library(shuyi_cuda STATIC ${SHUYI_CUDA_OBJ} ${SHUYI_CUDA_V5_OBJ}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/nn_cuda_v5_hook.cpp)
     target_link_libraries(shuyi_cuda PUBLIC shuyi_search CUDA::cudart CUDA::cublas)
     if(TARGET shuyi_engine)
         target_link_libraries(shuyi_engine PRIVATE shuyi_cuda)
