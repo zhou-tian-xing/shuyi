@@ -211,6 +211,31 @@ class ResNet(nn.Module):
         return policy_logits, v
 
 
+def prune_policy(policy, ratio):
+    """零掉访问数不到最大值 ratio 倍的动作，再归一化（KataGo 的 target pruning）。
+
+    自对弈的 policy 目标就是访问数分布（selfplay_gpu.cpp 里
+    `visits / total`），而 256 visits 分给 32 个根孩子，大多数孩子只有一两次
+    访问——那是噪声底，不是"这步也还行"。把它留着，策略头学到的先验就又平又噪：
+    实测 gen_008 的 top-1 概率 0.166、等效动作数 77.6，而 b6c96 是 0.538 / 9.9。
+    先验一平，下一代搜索又把访问摊得更散，于是每代更平（bootstrap 0.260 →
+    gen_008 0.166）。
+
+    访问数在归一化之后仍以同样的比例保留，所以这一步用存下来的概率做就够了，
+    不需要重新生成语料。
+    """
+    if ratio <= 0.0:
+        return policy
+    top = policy.max(axis=1, keepdims=True)
+    kept = policy >= ratio * top
+    if not kept.any():
+        return policy
+    pruned = np.where(kept, policy, 0.0).astype(policy.dtype, copy=False)
+    total = pruned.sum(axis=1, keepdims=True)
+    safe = np.where(total > 0.0, total, 1.0)
+    return pruned / safe
+
+
 def _read_shard(path):
     with open(path, "rb") as f:
         magic = f.read(8)
@@ -873,6 +898,13 @@ def main(argv=None):
     parser.add_argument("--a-anchor-fraction", type=float, default=0.35,
                         help="fraction of training samples drawn at the anchor A; the "
                              "rest explore the range (0 = never, 1 = anchor only)")
+    parser.add_argument("--policy-prune", type=float, default=0.0,
+                        help="zero actions whose visit count is below this fraction of the "
+                             "best one, then renormalise (KataGo's policy target pruning). "
+                             "The self-play target is the raw visit distribution; at 256 "
+                             "visits most root children carry one or two visits, which is "
+                             "the noise floor, and learning it produces a flat prior that "
+                             "flattens the next generation's search as well.")
     parser.add_argument("--a-augment", action="store_true",
                         help="apply the A draw to v7 shards too (default: use the A the "
                              "game was played at, verbatim).  Without it the model only "
@@ -963,6 +995,10 @@ def main(argv=None):
         a_values = np.full(len(data), args.a_anchor, dtype=np.float32)
     x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width)
     policy = torch.from_numpy(data["policy"].astype(np.float32))
+    if args.policy_prune > 0.0:
+        policy = torch.from_numpy(
+            prune_policy(policy.numpy(), args.policy_prune)
+        )
     if args.a_cond and "aHalf" not in data.dtype.names:
         win, tie = value_from_score(data, a_values)
         value = torch.from_numpy((win * (1.0 - 0.5 * tie) + 0.5 * tie).astype(np.float32))
