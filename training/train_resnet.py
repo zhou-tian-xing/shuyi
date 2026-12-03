@@ -58,6 +58,9 @@ MAGIC3 = b"SYSELF3\x00"
 MAGIC4 = b"SYSELF4\x00"
 MAGIC5 = b"SYSELF5\x00"
 MAGIC6 = b"SYSELF6\x00"
+# Rows are the same size as v6; the byte v6 reserved now carries the A the game
+# was played at, in half points.
+MAGIC7 = b"SYSELF7\x00"
 RULESET_NAMES = {0: "classic", 1: "blocking", 2: "nopass"}
 RULESET_CODES = {name: code for code, name in RULESET_NAMES.items()}
 
@@ -117,6 +120,18 @@ V6_DTYPE = np.dtype(
         ("rootValue", "<f4"),
         ("finalBoard", "i1", (CELLS,)),
         ("spare", "i1"),
+    ],
+    align=False,
+)
+
+# v7 turns v6's reserved byte into the A the game was actually played at, in
+# half points.  Same row size, so a v7 file is a v6 file with that byte filled
+# in -- but the meaning changes, and a trainer that ignores it would go back to
+# relabelling every game to an A nobody played.
+V7_DTYPE = np.dtype(
+    [
+        (name, V6_DTYPE.fields[name][0]) if name != "spare" else ("aHalf", "i1")
+        for name in V6_DTYPE.names
     ],
     align=False,
 )
@@ -199,6 +214,14 @@ class ResNet(nn.Module):
 def _read_shard(path):
     with open(path, "rb") as f:
         magic = f.read(8)
+        if magic == MAGIC7:
+            version, count = struct.unpack("<II", f.read(8))
+            ruleset = struct.unpack("<B", f.read(1))[0]
+            f.read(3)
+            data = np.fromfile(f, dtype=V7_DTYPE, count=count)
+            if len(data) != count:
+                raise ValueError(f"truncated dataset {path}: {len(data)}/{count}")
+            return data, version, ruleset
         if magic == MAGIC6:
             version, count = struct.unpack("<II", f.read(8))
             ruleset = struct.unpack("<B", f.read(1))[0]
@@ -877,10 +900,15 @@ def main(argv=None):
     # Without --a-cond the model keeps the old 22-wide global vector: an A-blind
     # model stays a deliberate choice rather than an accident.
     globals_width = GLOBAL if args.a_cond else GLOBAL_V3
-    a_values = np.full(len(data), args.a_anchor, dtype=np.float32)
+    if "aHalf" in data.dtype.names:
+        # The game was played at this A, so the recorded value is already the
+        # outcome under it: no relabelling, and the A input is not a guess.
+        a_values = data["aHalf"].astype(np.float32) * 0.5
+    else:
+        a_values = np.full(len(data), args.a_anchor, dtype=np.float32)
     x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width)
     policy = torch.from_numpy(data["policy"].astype(np.float32))
-    if args.a_cond:
+    if args.a_cond and "aHalf" not in data.dtype.names:
         win, tie = value_from_score(data, a_values)
         value = torch.from_numpy((win * (1.0 - 0.5 * tie) + 0.5 * tie).astype(np.float32))
     else:
@@ -969,6 +997,11 @@ def main(argv=None):
 
     def draw_a(epoch):
         if not args.a_cond:
+            return
+        if "aHalf" in data.dtype.names:
+            # v7 shards say which A the game was played at, and the recorded
+            # value is the outcome under it.  Redrawing A here would throw that
+            # away and go back to relabelling -- the bug this format exists for.
             return
         # Plain Python ints: np.uint64 * int upcasts to float64 on numpy 1.x,
         # and default_rng refuses a float seed.

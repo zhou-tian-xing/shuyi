@@ -119,3 +119,45 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
     assert int(classes[0, 0]) == 3        # Red to move keeps the sign
     assert int(classes[0, 39]) == 3
     assert int(classes[0, 40]) == 0       # the second half of the final board is empty
+
+
+def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):
+    """v7 keeps v6's row size and fills the reserved byte with A in half points.
+
+    The point of the field is that the trainer stops relabelling a game played at
+    A=0.5 into the other two A values.  If the byte is read from the wrong place
+    the trainer silently goes back to that, so the offset is pinned here.
+    """
+    import struct
+
+    import numpy as np
+
+    import train_resnet
+
+    row = struct.pack("<B", 1)                       # side: Black to move
+    row += bytes([0] * 81)                           # board
+    row += bytes([2] * 18)                           # hand
+    row += np.zeros(729, dtype="<f4").tobytes()      # policy
+    row += struct.pack("<f", 0.25)                   # value
+    row += struct.pack("<I", 9)                      # game
+    row += struct.pack("<B", 4)                      # ply
+    row += struct.pack("<b", 3)                      # score
+    row += struct.pack("<f", 0.6)                    # rootValue
+    row += bytes([0] * 81)                           # finalBoard
+    row += struct.pack("<b", 3)                      # aHalf: +1.5
+    assert len(row) == train_resnet.V7_DTYPE.itemsize == train_resnet.V6_DTYPE.itemsize
+
+    path = tmp_path / "v7.bin"
+    with open(path, "wb") as handle:
+        handle.write(b"SYSELF7\x00")
+        handle.write(struct.pack("<I", 7))
+        handle.write(struct.pack("<I", 2))
+        handle.write(struct.pack("<B", 2))
+        handle.write(b"\x00\x00\x00")
+        handle.write(row)
+        handle.write(row)
+
+    data, version, ruleset = train_resnet._read_shard(path)
+    assert version == 7 and ruleset == 2 and len(data) == 2
+    assert list(data["aHalf"]) == [3, 3]
+    assert float(data["value"][0]) == 0.25

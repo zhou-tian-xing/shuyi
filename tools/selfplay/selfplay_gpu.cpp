@@ -64,8 +64,8 @@ namespace {
 // at the moment the move was chosen: it is what lets the trainer build KataGo's
 // short-horizon value targets (the exponentially weighted average of the next
 // turns' search values), which the final outcome alone cannot provide.
-constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '6', '\0'};
-constexpr std::uint32_t kVersion = 6;
+constexpr char kMagic[8] = {'S', 'Y', 'S', 'E', 'L', 'F', '7', '\0'};
+constexpr std::uint32_t kVersion = 7;
 constexpr int kMaxPlies = 54;
 constexpr int kNumbers = 9;
 constexpr int kMoves = kCells * kNumbers; // 729
@@ -156,6 +156,12 @@ struct Options {
     double dirichlet = 0.3;
     double cpuct = 1.5;
     double komi = 1.0;
+    // Per-generation A for self-play.  A game played at A teaches the network
+    // what a game at that A looks like; relabelling a game played at 0.5 can
+    // only fake the other points.  A group takes one value each (a group shares
+    // one evaluator, and A is an evaluator input), so a shard ends up with all of
+    // them, and the row records which one it was.
+    std::vector<double> aValues;
     // KataGo's policy surprise weighting: half of the per-game write budget is
     // spread uniformly, the other half proportionally to how much the search
     // disagreed with the root prior.  A game keeps its total row count; only the
@@ -275,6 +281,22 @@ bool parse(int argc, char** argv, Options& o) {
             o.cpuct = std::stod(next("--cpuct"));
         } else if (arg == "--komi") {
             o.komi = std::stod(next("--komi"));
+        } else if (arg == "--a-values") {
+            o.aValues.clear();
+            std::string list = next("--a-values");
+            std::size_t begin = 0;
+            while (begin <= list.size()) {
+                const std::size_t comma = list.find(',', begin);
+                const std::string item =
+                    list.substr(begin, comma == std::string::npos ? std::string::npos : comma - begin);
+                if (!item.empty()) o.aValues.push_back(std::stod(item));
+                if (comma == std::string::npos) break;
+                begin = comma + 1;
+            }
+            if (o.aValues.empty()) {
+                std::cerr << "--a-values needs at least one number\n";
+                return 1;
+            }
         } else if (arg == "--seed") {
             o.seed = std::stoull(next("--seed"));
         } else if (arg == "--out") {
@@ -639,6 +661,12 @@ struct Sample {
     // sum to it.
     // 81 bytes, signed like `board` (positive = Red).
     std::array<std::int8_t, kCells> finalBoard{};
+    // The A this game was played at, in half points (-1 = -0.5, 1 = +0.5,
+    // 3 = +1.5).  The v6 shard had no such field and the trainer had to guess:
+    // it relabelled one game played at A=0.5 into the other two, which is why
+    // the network's A input was only ever a threshold shift.  int8 is exact for
+    // every A the engine plays.
+    std::int8_t aHalf = 1;
     // KL(target || root prior) at this position.  Used to decide how many times
     // the row is written, never what it says.
     float surprise = 0.0f;
@@ -676,10 +704,9 @@ bool writeShard(const std::string& path, const std::vector<Sample>& samples, Rul
         out.write(reinterpret_cast<const char*>(&s.finalScore), sizeof(s.finalScore));
         out.write(reinterpret_cast<const char*>(&s.rootValue), sizeof(s.rootValue));
         out.write(reinterpret_cast<const char*>(s.finalBoard.data()), s.finalBoard.size());
-        // One spare byte keeps the row an even 3,026 and leaves room for a
-        // seventh field without another format bump.
-        const std::uint8_t spare = 0;
-        out.write(reinterpret_cast<const char*>(&spare), sizeof(spare));
+        // v7 uses the byte the v6 writer reserved: the A the game was played
+        // at, in half points.
+        out.write(reinterpret_cast<const char*>(&s.aHalf), sizeof(s.aHalf));
     }
     return static_cast<bool>(out);
 }
@@ -1305,6 +1332,10 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
             }
         }
     }
+    // One chunk is one group, and a group has one A: stamping here covers every
+    // sample without threading A through each of the record sites.
+    const auto stampedA = static_cast<std::int8_t>(std::lround(o.komi * 2.0));
+    for (Sample& sample : out.samples) sample.aHalf = stampedA;
     return out;
 }
 
@@ -1330,7 +1361,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     std::atomic<long long> donePositions{0};
     std::mutex printMutex;
 
-    auto work = [&](Evaluator& ev) {
+    // `opts` is this group's copy: same run, but its own A.
+    auto work = [&](Evaluator& ev, Options opts) {
 #ifdef _OPENMP
         if (groups > 1) {
             // The outer groups already provide the parallelism; give each one a
@@ -1342,9 +1374,9 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         while (true) {
             const int c = nextChunk.fetch_add(1);
             if (c >= chunks) break;
-            const int start = c * o.batchGames;
-            const int count = std::min(o.batchGames, o.games - start);
-            results[static_cast<std::size_t>(c)] = playSelfplayChunk(ev, o, start, count);
+            const int start = c * opts.batchGames;
+            const int count = std::min(opts.batchGames, opts.games - start);
+            results[static_cast<std::size_t>(c)] = playSelfplayChunk(ev, opts, start, count);
             const int done = doneGames.fetch_add(count) + count;
             const long long positions =
                 donePositions.fetch_add(static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size())) +
@@ -1358,8 +1390,19 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         }
     };
 
+    // Group g plays at aValues[g % n]; with one A configured this is just komi.
+    const auto aForGroup = [&](int group) {
+        if (o.aValues.empty()) return o.komi;
+        return o.aValues[static_cast<std::size_t>(group) % o.aValues.size()];
+    };
+    const auto optsForGroup = [&](int group) {
+        Options opts = o;
+        opts.komi = aForGroup(group);
+        return opts;
+    };
+
     if (groups == 1) {
-        work(evaluator);
+        work(evaluator, optsForGroup(0));
     } else {
         std::vector<std::string> paths;
         for (int i = 0; i < evaluator.count(); ++i) paths.push_back(evaluator.name(i));
@@ -1371,12 +1414,15 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
                 std::cerr << "cannot load model for group " << g << ": " << error << "\n";
                 return 1;
             }
-            ev->setA(o.komi);
+            ev->setA(aForGroup(g));
             extra.push_back(std::move(ev));
         }
         std::vector<std::thread> workers;
-        for (int g = 1; g < groups; ++g) workers.emplace_back(work, std::ref(*extra[static_cast<std::size_t>(g - 1)]));
-        work(evaluator);
+        for (int g = 1; g < groups; ++g) {
+            workers.emplace_back(work, std::ref(*extra[static_cast<std::size_t>(g - 1)]),
+                                 optsForGroup(g));
+        }
+        work(evaluator, optsForGroup(0));
         for (std::thread& t : workers) t.join();
     }
 

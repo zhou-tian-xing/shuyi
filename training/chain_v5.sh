@@ -53,6 +53,12 @@ LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
 PROMOTE="${PROMOTE:-0.50}"       # 候选代至少赢到这个分数才替换当前模型
 KOMI="${KOMI:-0.5}"
+# 开局不再先随机落两子：那样 ply 0（空盘）永远不进语料，而 UI 打开就是一个空盘，
+# 模型在那里是纯外推，A 值怎么调都乱跳。空盘必须被训练过。
+OPENING="${OPENING:-0}"
+# 每代自对弈按组分配 A（组内共享一个评估器，A 是评估器输入），这样 {-0.5, 0.5, 1.5}
+# 三个 A 都是真下出来的对局，而不是把 A=0.5 的对局按终局分数重打标签。
+A_VALUES="${A_VALUES:-0.5,1.5,-0.5}"
 RULESET="${RULESET:-nopass}"
 DEADLINE="${DEADLINE:-}"         # 可选 "YYYY-MM-DD HH:MM"；默认不设，一直循环下去
 GEN_LIMIT="${GEN_LIMIT:-0}"      # 0 = 不限
@@ -117,7 +123,8 @@ while :; do
     # 1. 自对弈
     if ! "$BIN" --mode selfplay --model "$CURRENT" \
         --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$GROUPS" --stats \
-        --ruleset "$RULESET" --opening 2 --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
+        --ruleset "$RULESET" --opening "$OPENING" --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
+        --a-values "$A_VALUES" \
         --visits "$VISITS" --root-k 32 --top-k 16 --noise 0.25 --dirichlet 0.3 \
         --surprise-weight 0.5 --chunk 1024 --seed "$((20261203 + index))" \
         --out "$dir/selfplay/shard_000.bin" > "$dir/selfplay.log" 2>&1; then
@@ -172,10 +179,20 @@ while :; do
 
     # 4b. 这一局直接进排行榜：对局报告按 eval/ 的规范落成 JSON，再追加进 512 那张表。
     #     表是历史底稿，--into 只往上加，重复导入同一份文件不会翻倍。
+    #     报告行是 `MATCH_RESULT {...}`，不是裸 JSON —— 早先按 `^{` 抓，抓到的是空文件，
+    #     导入器于是每一代都跳过，排行榜一条都没进。
     mkdir -p runs/eval/v512
     report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$CURRENT" .bin).json"
-    grep -m1 '^{' "$dir/arena_vs_parent.log" > "$report"
-    if ! "$PY" training/leaderboard_import.py --root runs/eval \
+    # `--mode match` labels the sides "A"/"B"; the leaderboard keys on model
+    # names, so the two fields are rewritten here.  Without this the importer
+    # rejects the game as "an opponent with no model file: A, B".
+    sed -e 's/^MATCH_RESULT //' \
+        -e "s/\"a\": \"A\"/\"a\": \"$(basename "$dir/models/$name" .bin)\"/" \
+        -e "s/\"b\": \"B\"/\"b\": \"$(basename "$CURRENT" .bin)\"/" \
+        "$dir/arena_vs_parent.log" | tail -1 > "$report"
+    if [ ! -s "$report" ]; then
+        log "$gen no MATCH_RESULT in $dir/arena_vs_parent.log, leaderboard skipped"
+    elif ! "$PY" training/leaderboard_import.py --root runs/eval \
         --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1; then
         log "$gen leaderboard import failed (the arena result is still in $report)"
     fi
