@@ -155,8 +155,10 @@ while :; do
     samples=$(head -1 "$dir/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
     prev_s=$(parse_s "$CURRENT"); prev_d=$(parse_d "$CURRENT"); prefix=$(parse_prefix "$CURRENT")
     [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$gen cannot derive s/d"; exit 1; }
-    new_s=$((prev_s + EPOCHS * per))
-    new_d=$((prev_d + samples))
+    # 名字里的 s 是补零的（051872），bash 会把带前导零的字面量当八进制，
+    # 于是 $((prev_s + ...)) 直接报 "value too great for base" 并把这一代吞掉。
+    new_s=$((10#$prev_s + EPOCHS * per))
+    new_d=$((10#$prev_d + samples))
     name=$(printf '%s-s%06d-d%06d.bin' "$prefix" "$new_s" "$new_d")
     mv -f "$dir/candidate.bin" "$dir/models/$name"
     log "$gen trained: $name (val $(grep -o 'val=[0-9.]*' "$dir/train.log" | tail -1))"
