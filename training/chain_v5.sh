@@ -53,7 +53,7 @@ ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
 EPOCHS="${EPOCHS:-8}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
-PROMOTE="${PROMOTE:-0.50}"       # 候选代至少赢到这个分数才替换当前模型
+PROMOTE="${PROMOTE:-0.40}"       # 低于这个分数才算塌方、才回到上一代（见第 5 步）
 KOMI="${KOMI:-0.5}"
 # 第一手随机：空盘是对称的、搜索在那里也给不出有信息量的分布，与其让模型
 # 用还没训过的位置决定开局，不如随机一手，把多样性直接买下来。空盘本身仍不
@@ -225,12 +225,25 @@ while :; do
     fi
 
     # 5. 晋级判定
+    #
+    #    这里的门槛不是"这一代有没有变强"，而是"这一代有没有塌掉"。
+    #    400 局的对局，score_a 的标准误约 0.025（≈17 Elo）；而现在每代真实进步
+    #    就是 +20 Elo 上下，和噪声同量级。门槛放在 0.50 等于每代掷一次硬币：
+    #    拒掉之后，下一代仍然从同一个父代热启动、仍然吃"父代自对弈 + 自己再自对弈"
+    #    两代语料——而这两批语料是同一个策略生成的，等于把这一代换个种子重跑一遍。
+    #    那不是保守，是空转（gen_008 就撞上了：0.4675，1.3σ，被拒，白跑一代）。
+    #
+    #    所以门槛下移到 0.40（≈ 低于父代 70 Elo，2.8σ）：只拦真正的塌方，比如
+    #    学习率写错、BN 折叠坏掉那一类。平局就往下走——强 20 Elo 和弱 20 Elo 在
+    #    数据生成上没有区别，而换一个新策略继续自对弈才有新语料。
     parent_name=$(basename "$CURRENT")
     promoted=false
     if awk -v s="$score" -v p="$PROMOTE" 'BEGIN { exit !(s >= p) }'; then
         promoted=true
         CURRENT="$dir/models/$name"
         echo "$CURRENT" > "$RUN/current.txt"
+    else
+        log "$gen REJECTED (score_a=$score < $PROMOTE, a clear regression); chain continues from $parent_name"
     fi
     printf '{"gen": "%s", "model": "%s", "parent": "%s", "score_a": %s, "promoted": %s, "rows": %s, "games": %s, "visits": %s, "arena_visits": %s, "time": "%s"}\n' \
         "$gen" "$name" "$parent_name" \
