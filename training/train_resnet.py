@@ -230,6 +230,13 @@ def _read_shard(path):
             data = np.fromfile(f, dtype=dtype, count=count)
             if len(data) != count:
                 raise ValueError(f"truncated dataset {path}: {len(data)}/{count}")
+            # v6 has no A column, and every v6 game was played at the komi its
+            # self-play run used (0.5 here).  Reinterpreting the row as v7 and
+            # filling aHalf keeps one array shape, so a corpus that mixes the two
+            # formats can still be concatenated -- which is what happens on the
+            # generation where the format changes.
+            data = data.view(V7_DTYPE)
+            data["aHalf"] = 1
             return data, version, ruleset
         if magic == MAGIC5:
             version, count = struct.unpack("<II", f.read(8))
