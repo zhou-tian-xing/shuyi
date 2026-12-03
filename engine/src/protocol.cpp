@@ -120,11 +120,17 @@ private:
 
 } // namespace
 
-ProtocolSession::ProtocolSession() {
-    options_.seed = 0x5EED1234ULL;
-    // 512 simulations: the evaluation budget every rating in this repository was
-    // measured at.  `set_visits` changes the default; a command may override it.
-    options_.visits = 512;
+ProtocolSession::ProtocolSession() : ProtocolSession(EngineOptions{}) {}
+
+ProtocolSession::ProtocolSession(const EngineOptions& defaults) {
+    options_ = defaults;
+    // The seed and the visit budget the engine has always shipped with.  A
+    // config file that sets either overrides them: `search.seed` and
+    // `search.visits` are parsed before this point, so they are not the struct
+    // defaults any more and are left alone.
+    if (options_.seed == EngineOptions{}.seed) options_.seed = 0x5EED1234ULL;
+    if (options_.visits <= 0) options_.visits = 512;
+    defaultUtility_ = options_.searchUtility;
     std::string ignored;
     rebuild(kind_, &ignored);  // mcts_nn without a model: ready() says so later
 }
@@ -439,13 +445,19 @@ void ProtocolSession::handle(const std::string& raw) {
         return respond(true, formatted.str());
     }
     if (command == "set_score_search") {
+        // Legacy spelling of `search.utility`: 1 = score only (the numerith_onnx
+        // route), 0 = back to the configured default, which is Mixed unless the
+        // config file says otherwise.
         int enabled = 0;
         if (!(input >> enabled)) return respond(false, "usage: set_score_search <0|1>");
         stopAndJoin();
-        options_.scoreSearch = enabled != 0;
+        options_.searchUtility = enabled != 0 ? EngineOptions::SearchUtility::Score
+                                              : defaultUtility_;
         std::string error;
         if (!rebuild(kind_, &error, false)) return respond(false, error);
-        return respond(true, options_.scoreSearch ? "1" : "0");
+        return respond(true, options_.searchUtility == EngineOptions::SearchUtility::Score
+                                ? "1"
+                                : "0");
     }
     if (command == "set_score_puct") {
         double value = 0.0;
@@ -563,12 +575,24 @@ void ProtocolSession::cmdCapabilities() {
     const bool cuda = false;
 #endif
     const bool model = engine_ && engine_->ready(nullptr);
+    // The utility the search actually maximises, spelled out: a run's numbers
+    // mean nothing without it, and it is the one setting a config file owns.
+    const char* utility = "winloss";
+    switch (options_.searchUtility) {
+        case EngineOptions::SearchUtility::WinLoss: utility = "winloss"; break;
+        case EngineOptions::SearchUtility::Score: utility = "score"; break;
+        case EngineOptions::SearchUtility::Mixed: utility = "mixed"; break;
+    }
     std::ostringstream out;
     out << "engine=shuyi_engine proto=" << kProtocolVersion << " cuda=" << (cuda ? 1 : 0)
         << " backend=" << backendUsed_ << " rulesets=classic,blocking,nopass visits=1 stream=1 json=1"
         << " model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0)
-        << " score_search=" << (options_.scoreSearch ? 1 : 0)
-        << " score_puct=" << options_.scorePuct;
+        << " utility=" << utility
+        << " score_search=" << (options_.searchUtility == EngineOptions::SearchUtility::Score ? 1 : 0)
+        << " score_puct=" << options_.scorePuct
+        << " cpuct=" << options_.mctsPuct
+        << " utility_winloss=" << options_.winLossUtilityFactor
+        << " utility_score=" << options_.scoreUtilityFactor;
     respond(true, out.str());
 }
 

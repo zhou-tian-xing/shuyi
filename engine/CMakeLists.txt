@@ -49,6 +49,7 @@ add_library(shuyi_search STATIC
     src/mcts.cpp
     src/endgame.cpp
     src/engine.cpp
+    src/config.cpp
 )
 target_link_libraries(shuyi_search PUBLIC shuyi_core)
 target_include_directories(shuyi_search PUBLIC ${SHUYI_ENGINE_INCLUDE})
@@ -74,6 +75,14 @@ if(SHUYI_ENGINE_EXECUTABLE)
         src/protocol_json.cpp
     )
     target_link_libraries(shuyi_engine PRIVATE shuyi_search)
+    # The expert settings live in config/shuyi.cfg and are read from next to the
+    # executable (shuyi/config.cpp: findEngineConfig).  Copied on every build so a
+    # fresh binary never runs with last week's utility.
+    add_custom_command(TARGET shuyi_engine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../config/shuyi.cfg"
+            "$<TARGET_FILE_DIR:shuyi_engine>/shuyi.cfg"
+        VERBATIM)
     if(MINGW AND NOT SHUYI_CUDA)
         target_link_options(shuyi_engine PRIVATE -static)
     endif()
@@ -156,6 +165,7 @@ if(SHUYI_ENGINE_TESTS)
         tests/test_rules.cpp
         tests/test_komi.cpp
         tests/test_engine.cpp
+        tests/test_config.cpp
     )
     target_link_libraries(shuyi_tests PRIVATE shuyi_search)
     # Tests read fixtures (data/score_witnesses.txt, models/shuyi_resnet_v1.bin)

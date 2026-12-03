@@ -19,6 +19,10 @@ namespace shuyi {
 
 class ProtocolSession {
 public:
+    // `defaults` comes from shuyi.cfg (see shuyi/config.h).  A protocol command
+    // still overrides them for this session; the file only decides where the
+    // session starts.
+    explicit ProtocolSession(const EngineOptions& defaults);
     ProtocolSession();
     ~ProtocolSession();
     ProtocolSession(const ProtocolSession&) = delete;
@@ -56,6 +60,9 @@ private:
 
     Position position_;
     EngineOptions options_;
+    // What `search.utility` was configured to be, so `set_score_search 0` can go
+    // back to it instead of hard-coding Mixed.
+    EngineOptions::SearchUtility defaultUtility_ = EngineOptions::SearchUtility::Mixed;
     EngineKind kind_ = EngineKind::MctsNn;
     std::unique_ptr<Engine> engine_;
     std::shared_ptr<NnOverride> cudaOverride_;

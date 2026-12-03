@@ -35,6 +35,24 @@ struct NnOverride {
 };
 
 struct EngineOptions {
+    // What the search maximises.  KataGo does not use the win probability alone:
+    // near-saturated positions read 0.99 for every move, so the win term cannot
+    // rank them while the margin still can.  See docs/UTILITY.md and shuyi.cfg.
+    enum class SearchUtility {
+        WinLoss,   // the pre-KataGo behaviour: rank by win probability only
+        Score,     // the numerith_onnx route: rank by the score head's margin
+        Mixed,     // weighted sum of both (default)
+    };
+    SearchUtility searchUtility = SearchUtility::Mixed;
+    // Weights of the two terms in Mixed.  The sum is normalised away, so only
+    // the ratio matters and the utility stays in [0, 1] -- which is what keeps
+    // mctsPuct meaning the same thing in all three modes.
+    double winLossUtilityFactor = 1.0;
+    double scoreUtilityFactor = 0.35;
+    // Points of margin at which the score term has moved most of the way to its
+    // bound.  Larger = the margin keeps discriminating longer.
+    double scoreUtilityScale = 3.0;
+
     std::uint64_t seed = 0x5EED5EED1234ULL;
     int timeLimitMs = 800;
     // Simulations per search, and the default for a front end that never asks:
@@ -100,12 +118,9 @@ struct EngineOptions {
     // the only stop conditions are the budget, the clock and `stop`.
     double mctsC = 1.2;
     double mctsPuct = 1.7;
-    // Score-based search experimental switch.  When set, MCTS selects on the
-    // score head's expected margin (in points/scoreScale units) instead of the
-    // win-probability head, and the root move is ranked by score.  The model
-    // must have a score head; `ready()` refuses otherwise.  `scorePuct` is in
-    // score/10 units, so 0.25 is the ONNX-route starting point.
-    bool scoreSearch = false;
+    // `searchUtility = Score` keeps the numerith_onnx convention: Q is the
+    // score head's expected margin / scoreScale, and exploration uses
+    // `scorePuct` in those units, so 0.25 is the ONNX-route starting point.
     double scorePuct = 0.25;
     double scoreScale = 10.0;
     double nnPriorBlend = 0.5; // 1 = pure policy, 0 = uniform

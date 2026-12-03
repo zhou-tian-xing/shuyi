@@ -230,6 +230,7 @@ void testAValue() {
 
 } // namespace
 
+int runConfigTests();
 int runKomiTests();
 int runEngineTests();
 int runRulesTests();
@@ -265,6 +266,8 @@ int main() {
     step("komi");
     const int komiFailures = runKomiTests();
     failures += komiFailures;
+    step("config");
+    failures += runConfigTests();
     step("engine");
     failures += runEngineTests();
     if (failures == 0) {

@@ -72,6 +72,18 @@ public:
 
     EngineKind kind() const override { return useNn_ ? EngineKind::MctsNn : EngineKind::Mcts; }
 
+    // The numerith_onnx mode: Q is the margin, exploration uses scorePuct.
+    bool scoreSearch() const {
+        return options_.searchUtility == EngineOptions::SearchUtility::Score;
+    }
+
+    bool modelHasScoreHead() const {
+        if (useFasterNn_ && options_.nnOverride->hasScoreHead) {
+            return options_.nnOverride->hasScoreHead();
+        }
+        return nn_.loaded() && nn_.hasScoreHead();
+    }
+
     bool ready(std::string* error) const override {
         if (!useNn_) return true;
         const bool gpu = options_.nnOverride && options_.nnOverride->evaluate;
@@ -86,15 +98,15 @@ public:
             }
             return false;
         }
-        if (options_.scoreSearch) {
-            const bool hasScore =
-                (gpu && options_.nnOverride->hasScoreHead)
-                    ? options_.nnOverride->hasScoreHead()
-                    : (nn_.loaded() && nn_.hasScoreHead());
-            if (!hasScore) {
-                if (error) *error = "score search needs a model with a score head";
-                return false;
-            }
+        // Score mode is the numerith_onnx route and is meaningless without a
+        // score head, so it refuses.  Mixed degrades to win/loss for an old
+        // model instead of refusing: every b*c net predates the score head and
+        // the front end still has to be able to analyse with them.  That
+        // degradation is visible in `capabilities` (`utility=` reports the
+        // effective one), never silent.
+        if (options_.searchUtility == EngineOptions::SearchUtility::Score && !modelHasScoreHead()) {
+            if (error) *error = "score search needs a model with a score head";
+            return false;
         }
         if (error) error->clear();
         return true;
@@ -699,6 +711,35 @@ private:
         return best;
     }
 
+    // What the search maximises on an edge.  All three modes return a number in
+    // [0, 1] except Score, which keeps the numerith_onnx convention of
+    // margin/scoreScale (and pairs it with scorePuct, not mctsPuct).
+    //
+    // Mixed is the KataGo shape: win probability plus a bounded function of the
+    // expected margin.  The margin term is what separates moves in positions the
+    // win term has already saturating at 0.99 / 0.01 -- and, at the other end,
+    // what stops a small margin error from looking like a large win-rate error,
+    // because tanh(margin/scale) is bounded and smooth where the win head is not.
+    double edgeUtility(const Edge& edge) const {
+        const double win = edge.visits ? edge.valueSum / edge.visits : 0.5;
+        if (options_.searchUtility == EngineOptions::SearchUtility::WinLoss) return win;
+        const bool hasScore = edge.scoreVisits > 0;
+        const double margin =
+            hasScore ? edge.scoreSum / static_cast<double>(edge.scoreVisits) : 0.0;
+        if (options_.searchUtility == EngineOptions::SearchUtility::Score) {
+            return hasScore ? margin / options_.scoreScale : win;
+        }
+        const double scale = options_.scoreUtilityScale > 0.0 ? options_.scoreUtilityScale : 1.0;
+        // No score on this edge (a model without a score head, or a leaf the
+        // rollout scored): the score term collapses onto the win term, so Mixed
+        // degrades to WinLoss for that edge instead of pulling it toward 0.5.
+        const double scoreUtility = hasScore ? 0.5 + 0.5 * std::tanh(margin / scale) : win;
+        const double w = options_.winLossUtilityFactor > 0.0 ? options_.winLossUtilityFactor : 0.0;
+        const double s = options_.scoreUtilityFactor > 0.0 ? options_.scoreUtilityFactor : 0.0;
+        if (w + s <= 0.0) return win;
+        return (w * win + s * scoreUtility) / (w + s);
+    }
+
     int chooseChild(int node) {
         int best = -1;
         double bestScore = -std::numeric_limits<double>::infinity();
@@ -708,13 +749,12 @@ private:
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
             if (!edge.searchable || edge.child < 0 || edge.visits == 0) continue;
-            const double mean =
-                options_.scoreSearch && edge.scoreVisits > 0
-                    ? (edge.scoreSum / static_cast<double>(edge.scoreVisits)) / options_.scoreScale
-                    : (edge.valueSum / edge.visits);
+            const double mean = edgeUtility(edge);
             double exploration;
             if (useNn_) {
-                const double puct = options_.scoreSearch ? options_.scorePuct : options_.mctsPuct;
+                const bool scoreMode =
+                    options_.searchUtility == EngineOptions::SearchUtility::Score;
+                const double puct = scoreMode ? options_.scorePuct : options_.mctsPuct;
                 exploration = puct * edge.prior * std::sqrt(static_cast<double>(visits_[node]) + 1.0) /
                               (1.0 + edge.visits);
             } else {
@@ -979,7 +1019,7 @@ private:
                 // follow the proven best line instead.
                 const bool solved = provenValue_[node] >= 0.0;
                 double rank;
-                if (options_.scoreSearch) {
+                if (scoreSearch()) {
                     rank = edgeProven(edge) ? 1e6 + edgeScore(edge) : edgeSearchValue(edge);
                 } else {
                     rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
@@ -1041,7 +1081,7 @@ private:
     // move at the parent.  A proven exact margin outranks a sample; an estimated
     // margin is the visit average.  For the normal search this is the win rate.
     double edgeSearchValue(const Edge& edge) const {
-        if (!options_.scoreSearch) return edgeValue(edge);
+        if (!scoreSearch()) return edgeValue(edge);
         if (edgeProven(edge)) {
             if (edgeScoreExact(edge)) return edgeScore(edge);
             const double sampled = edgeSampledScore(edge);
@@ -1131,7 +1171,7 @@ private:
             // A proven result outranks any sampled average: never play a ~99%
             // guess over a forced win.  The normal search ranks estimates by
             // visits; the score search ranks them by expected margin.
-            if (options_.scoreSearch) {
+            if (scoreSearch()) {
                 const bool proven = edgeProven(edge);
                 const bool bestProven = edgeProven(best);
                 if (proven != bestProven) {
@@ -1197,7 +1237,7 @@ private:
             } else {
                 analysis.averageScore = edgeScore(edges_[bestEdge]);
             }
-        } else if (options_.scoreSearch) {
+        } else if (scoreSearch()) {
             // The score search plays the best estimated margin, so publish that
             // line's margin rather than an average over moves it rejects.
             analysis.hasScore = edgeHasScore(edges_[bestEdge]);
@@ -1232,7 +1272,7 @@ private:
             const bool provenA = edgeProven(edges_[a]);
             const bool provenB = edgeProven(edges_[b]);
             if (provenA != provenB) return provenA;
-            if (options_.scoreSearch) {
+            if (scoreSearch()) {
                 if (provenA) return edgeScore(edges_[a]) > edgeScore(edges_[b]);
                 const double valueA = edgeSearchValue(edges_[a]);
                 const double valueB = edgeSearchValue(edges_[b]);
