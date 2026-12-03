@@ -55,6 +55,9 @@ ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
 # 也就是说导出的那个模型比它自己的第一轮还差（而它是从父代热启动的）。
 # 现在配 --export-best 导最好那一轮，轮数只留够找峰的余量。
 EPOCHS="${EPOCHS:-4}"
+# 目标剪枝：自对弈存的策略目标就是 256/512 visits 的访问数分布，
+# 噪声底很厚（大多数根孩子只有一两次访问）。0 = 不剪，保持老口径。
+POLICY_PRUNE="${POLICY_PRUNE:-0.1}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
 KOMI="${KOMI:-0.5}"
@@ -169,7 +172,7 @@ while :; do
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
-        --a-augment --amp --export-best \
+        --a-augment --policy-prune "${POLICY_PRUNE:-0.1}" --amp --export-best \
         --out "$dir/candidate.bin" --checkpoint "$dir/candidate_last.pt" \
         --log-csv "$dir/train_metrics.csv" > "$dir/train.log" 2>&1; then
         log "$gen training failed, see $dir/train.log"; exit 1
