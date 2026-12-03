@@ -1,14 +1,16 @@
 #!/bin/bash
 # 无人值守的代际循环：自对弈 -> 训练 -> 与上一代对局 -> 按胜负决定是否晋级。
 #
-# 为什么要有这个脚本：一次代际 = 自对弈 82 分钟 + 训练 7 分钟 + 对局 26 分钟，
+# 为什么要有这个脚本：一次代际 = 自对弈 76 分钟 + 训练 8 分钟 + 对局 26 分钟，
 # 而人只在两端。中途断掉（本机休眠、SSH 断开）会让链条停在半路，所以整个循环
 # 必须在服务器上自己跑完，产物落在 runs/ 的规范布局里（见 runs/README.md）。
 #
 # 用法（服务器上）：
-#   RUN=runs/training/tf2-b4c128nbt-nopass-20261203 \
-#   START_MODEL=runs/.../gen_002/models/tf2-b4c128nbt-s051872-d1481662.bin \
-#   DEADLINE="2026-12-03 10:11" nohup bash training/chain_v5.sh >> /root/logs/chain.log 2>&1 &
+#   RUN=runs/training/tf2-b4c128nbt-nopass-20261202 \
+#   nohup bash training/chain_v5.sh >> /root/logs/chain_run.log 2>&1 &
+#
+# 默认**一直循环**，除非显式给 DEADLINE 或 GEN_LIMIT。想停就 kill，不要靠
+# “到点就不开新代”——机器比会话活得久，等它闲着是白付显卡钱。
 #
 # 每一代的产物：
 #   gen_XXX/selfplay/shard_000.bin     这一代自对弈出的语料
@@ -17,8 +19,8 @@
 #   gen_XXX/train_metrics.csv          每 epoch 的指标
 #   gen_XXX/models/<prefix>-s<steps>-d<data>.bin   规范命名的模型
 #   gen_XXX/arena_vs_parent.log        与上一代的对局原始输出
-#   gen_XXX/result.json                晋级判定
-# 当前最优模型的指针：<run>/current.txt
+#   runs/eval/v512/<a>__<b>.json       同一局的报告，直接进排行榜
+# 当前最优模型的指针：<run>/current.txt；每代一行：<run>/generations.jsonl
 set -u
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,9 +54,8 @@ MIN_LR="${MIN_LR:-2e-6}"
 PROMOTE="${PROMOTE:-0.50}"       # 候选代至少赢到这个分数才替换当前模型
 KOMI="${KOMI:-0.5}"
 RULESET="${RULESET:-nopass}"
-DEADLINE="${DEADLINE:-}"         # "YYYY-MM-DD HH:MM"；空 = 不限（只跑 GEN_LIMIT 代）
+DEADLINE="${DEADLINE:-}"         # 可选 "YYYY-MM-DD HH:MM"；默认不设，一直循环下去
 GEN_LIMIT="${GEN_LIMIT:-0}"      # 0 = 不限
-COST="${COST:-7800}"             # 一代预计秒数，留给截止时间的余量判断
 GPU_PATTERN="${GPU_PATTERN:-shuyi_selfplay_gpu}"
 
 mkdir -p "$RUN"
@@ -104,12 +105,8 @@ while :; do
     if [ "$GEN_LIMIT" -gt 0 ] && [ "$made" -ge "$GEN_LIMIT" ]; then
         log "reached GEN_LIMIT=$GEN_LIMIT"; break
     fi
-    if [ "$deadline_ts" -gt 0 ]; then
-        now=$(date +%s)
-        if [ $((now + COST)) -ge "$deadline_ts" ]; then
-            log "deadline: a new generation would end after $DEADLINE"
-            break
-        fi
+    if [ "$deadline_ts" -gt 0 ] && [ "$(date +%s)" -ge "$deadline_ts" ]; then
+        log "deadline reached"; break
     fi
 
     gen=$(printf 'gen_%03d' "$index")
@@ -159,7 +156,7 @@ while :; do
     # 于是 $((prev_s + ...)) 直接报 "value too great for base" 并把这一代吞掉。
     new_s=$((10#$prev_s + EPOCHS * per))
     new_d=$((10#$prev_d + samples))
-    name=$(printf '%s-s%06d-d%06d.bin' "$prefix" "$new_s" "$new_d")
+    name=$(printf '%s-s%d-d%d.bin' "$prefix" "$new_s" "$new_d")
     mv -f "$dir/candidate.bin" "$dir/models/$name"
     log "$gen trained: $name (val $(grep -o 'val=[0-9.]*' "$dir/train.log" | tail -1))"
 
@@ -172,6 +169,16 @@ while :; do
     fi
     score=$(sed -n 's/.*"score_a": \([0-9.]*\).*/\1/p' "$dir/arena_vs_parent.log" | tail -1)
     [ -n "$score" ] || { log "$gen no score in arena log"; exit 1; }
+
+    # 4b. 这一局直接进排行榜：对局报告按 eval/ 的规范落成 JSON，再追加进 512 那张表。
+    #     表是历史底稿，--into 只往上加，重复导入同一份文件不会翻倍。
+    mkdir -p runs/eval/v512
+    report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$CURRENT" .bin).json"
+    grep -m1 '^{' "$dir/arena_vs_parent.log" > "$report"
+    if ! "$PY" training/leaderboard_import.py --root runs/eval \
+        --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1; then
+        log "$gen leaderboard import failed (the arena result is still in $report)"
+    fi
 
     # 5. 晋级判定
     parent_name=$(basename "$CURRENT")
