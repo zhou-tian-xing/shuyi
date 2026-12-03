@@ -36,7 +36,9 @@ GAMES="${GAMES:-4000}"          # 每代自对弈局数
 # 占用只有 76%；并发形状（batch-games × groups）在 128×8…64×32 之间只差 2%，别再调它。
 VISITS="${VISITS:-256}"
 BATCH_GAMES="${BATCH_GAMES:-64}"
-GROUPS="${GROUPS:-16}"          # 16 与 32 实测相同（0.795 对 0.791），16 就够喂满
+# 不要叫 GROUPS：那是 bash 的只读数组（当前用户的组 id），赋值会被忽略，
+# 传进 --groups 的会是 0（root 的组 id），整条链就只剩一个组在跑。
+PLAY_GROUPS="${PLAY_GROUPS:-16}"   # 16 与 32 实测相同，16 就够喂满
 # 同一个 run 同时只许有一个循环：重复启动会让两个实例抢同一个 shard 路径，把
 # 一代的语料写花，而且两边都会以为自己该训练。（实测踩过一次。）
 LOCK="$RUN/.chain.lock"
@@ -124,7 +126,7 @@ while :; do
 
     # 1. 自对弈
     if ! "$BIN" --mode selfplay --model "$CURRENT" \
-        --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$GROUPS" --stats \
+        --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
         --ruleset "$RULESET" --opening "$OPENING" --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
         --a-values "$A_VALUES" \
         --visits "$VISITS" --root-k 32 --top-k 16 --noise 0.25 --dirichlet 0.3 \
