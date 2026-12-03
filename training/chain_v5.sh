@@ -50,6 +50,14 @@ fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
+# 重锚：自对弈链只在相邻两代之间下过棋，整条链和 random / 老师那一侧没有任何
+# 边，排行榜于是断成两个连通分量——只给含 random 的那组定分，新模型全部没有分
+# （gen_002…gen_007 就这么在表外待了一整晚）。每 BRIDGE_EVERY 代额外和
+# bootstrap（链条的起点）打一场同口径对局，把图接回去；BRIDGE_NOW=1 让本次进程
+# 的第一代立刻打一场。
+BRIDGE_EVERY="${BRIDGE_EVERY:-8}"
+BRIDGE_NOW="${BRIDGE_NOW:-0}"
+BRIDGE_MODEL="${BRIDGE_MODEL:-}"     # 默认取本 run 的 bootstrap/models/*.bin
 EPOCHS="${EPOCHS:-8}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
@@ -71,6 +79,20 @@ GPU_PATTERN="${GPU_PATTERN:-shuyi_selfplay_gpu}"
 mkdir -p "$RUN"
 LOG="$RUN/chain.log"
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
+
+# 把一场对局的原始输出落成 runs/eval/ 规范的 JSON 报告。
+# 取的是 `MATCH_RESULT` 那一行，不是最后一行：引擎在它后面还会打一行
+# `seconds=… sims/s=…` 的汇总，早先按 `tail -1` 取，JSON 里存的就是这行汇总，
+# 导入器每次解析失败、整代静默跳过（gen_000…gen_002 就是这么丢的）。落盘后再
+# `json.load` 验一遍，返回值即"这份报告能不能进表"。
+write_report() {   # write_report <对局日志> <a 的名字> <b 的名字> <输出的 json>
+    grep '^MATCH_RESULT ' "$1" | tail -1 \
+        | sed -e 's/^MATCH_RESULT //' \
+              -e "s/\"a\": \"A\"/\"a\": \"$2\"/" \
+              -e "s/\"b\": \"B\"/\"b\": \"$3\"/" \
+        > "$4"
+    "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' "$4" 2>/dev/null
+}
 
 # ---------- 起始模型 ----------
 CURRENT="${START_MODEL:-}"
@@ -111,6 +133,18 @@ source .venv/bin/activate 2>/dev/null || true
 
 index=$(next_index)
 made=0
+# 重锚的对手：默认取链条的起点 bootstrap（这一串模型就是从它一路长出来的）。
+# BRIDGE_NOW=1 时把"本次进程的第一代"也算成一个重锚点，这样重启一次就能立刻
+# 把已经掉在表外的那几代接回去，不用等满 BRIDGE_EVERY 代。
+if [ -z "$BRIDGE_MODEL" ]; then
+    BRIDGE_MODEL=$(ls -t "$RUN"/bootstrap/models/*.bin 2>/dev/null | head -1)
+fi
+bridge_model="$BRIDGE_MODEL"
+bridge_index=0
+[ "$BRIDGE_NOW" = "1" ] && bridge_index=$index
+[ -n "$bridge_model" ] && [ -f "$bridge_model" ] \
+    && log "bridge anchor: $(basename "$bridge_model") every ${BRIDGE_EVERY} gen(s), now=$BRIDGE_NOW" \
+    || log "no bridge anchor under $RUN/bootstrap/models, leaderboard may split"
 while :; do
     if [ "$GEN_LIMIT" -gt 0 ] && [ "$made" -ge "$GEN_LIMIT" ]; then
         log "reached GEN_LIMIT=$GEN_LIMIT"; break
@@ -183,24 +217,45 @@ while :; do
 
     # 4b. 这一局直接进排行榜：对局报告按 eval/ 的规范落成 JSON，再追加进 512 那张表。
     #     表是历史底稿，--into 只往上加，重复导入同一份文件不会翻倍。
+    #     `--mode match` 把两边标成 "A"/"B"，排行榜按模型名连边，所以名字在这里
+    #     换掉；不换的话导入器会当成"对手没有模型文件：A、B"整局丢掉。
     mkdir -p runs/eval/v512
     report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$CURRENT" .bin).json"
-    # `--mode match` labels the sides "A"/"B"; the leaderboard keys on model
-    # names, so the two fields are rewritten here.  Without this the importer
-    # rejects the game as "an opponent with no model file: A, B".
-    # 取的是 `MATCH_RESULT` 那一行，不是最后一行：引擎在它后面还会打一行
-    # `seconds=… sims/s=…` 的汇总，`tail -1` 于是把汇总写进了 JSON，导入器
-    # 每次都因为这行不是 JSON 而跳过整代（gen_000…gen_002 就是这么丢的）。
-    grep '^MATCH_RESULT ' "$dir/arena_vs_parent.log" | tail -1 \
-        | sed -e 's/^MATCH_RESULT //' \
-              -e "s/\"a\": \"A\"/\"a\": \"$(basename "$dir/models/$name" .bin)\"/" \
-              -e "s/\"b\": \"B\"/\"b\": \"$(basename "$CURRENT" .bin)\"/" \
-        > "$report"
-    if ! "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' "$report" 2>/dev/null; then
+    if ! write_report "$dir/arena_vs_parent.log" \
+            "$(basename "$dir/models/$name" .bin)" "$(basename "$CURRENT" .bin)" "$report"; then
         log "$gen no MATCH_RESULT json in $dir/arena_vs_parent.log, leaderboard skipped"
     elif ! "$PY" training/leaderboard_import.py --root runs/eval \
         --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1; then
         log "$gen leaderboard import failed (the arena result is still in $report)"
+    fi
+
+    # 4c. 重锚：和链条起点（bootstrap）打一场同口径对局，把新模型接回 random 那棵图。
+    #     只在第 BRIDGE_EVERY 代做一次，或者本次进程的第一代（BRIDGE_NOW=1）。
+    if [ -f "$bridge_model" ] && [ "$BRIDGE_EVERY" -gt 0 ] 2>/dev/null \
+            && [ "$index" -gt 0 ] \
+            && { [ "$index" -eq "$bridge_index" ] || [ $((index % BRIDGE_EVERY)) -eq 0 ]; }; then
+        bridge_report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$bridge_model" .bin).json"
+        if [ ! -f "$bridge_report" ]; then
+            log "$gen bridging vs $(basename "$bridge_model")"
+            if "$BIN" --mode match --model "$dir/models/$name" --model-b "$bridge_model" \
+                --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
+                --ruleset "$RULESET" --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 \
+                > "$dir/arena_vs_bridge.log" 2>&1; then
+                write_report "$dir/arena_vs_bridge.log" \
+                    "$(basename "$dir/models/$name" .bin)" "$(basename "$bridge_model" .bin)" \
+                    "$bridge_report" || true
+                log "$gen bridge score_a=$(sed -n 's/.*"score_a": \([0-9.]*\).*/\1/p' "$bridge_report")"
+            else
+                log "$gen bridge match failed, see $dir/arena_vs_bridge.log"
+            fi
+        fi
+        if "$PY" -c 'import json,sys; json.load(open(sys.argv[1]))' "$bridge_report" 2>/dev/null; then
+            "$PY" training/leaderboard_import.py --root runs/eval \
+                --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1 \
+                || log "$gen bridge import failed (the arena result is still in $bridge_report)"
+        else
+            log "$gen no bridge report, leaderboard stays split"
+        fi
     fi
 
     # 5. 晋级判定
