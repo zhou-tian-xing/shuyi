@@ -139,6 +139,7 @@ struct ModelEntry {
     std::wstring label;      // "run-name/file.bin", unique in the menu
     int ruleset = 0;         // 0 classic, 1 blocking, -1 unknown
     int steps = 0;           // training steps from "-s<steps>-", 0 when unknown
+    bool onnx = false;       // .onnx model for numerith_onnx_engine.exe
 };
 std::vector<ModelEntry> g_modelList;
 std::string g_nnModelPath;
@@ -990,7 +991,9 @@ std::string modelLabelFor(const std::string& relative) {
     std::string parent = slash == std::string::npos ? std::string() : path.substr(0, slash);
     if (parent.size() >= 7 && parent.compare(parent.size() - 7, 7, "/models") == 0) {
         parent.resize(parent.size() - 7);
-    } else if (parent == "models") {
+    } else if (parent.size() >= 6 && parent.compare(parent.size() - 6, 6, "/model") == 0) {
+        parent.resize(parent.size() - 6);
+    } else if (parent == "models" || parent == "model") {
         parent.clear();
     }
     if (parent.empty()) return file;
@@ -1018,15 +1021,25 @@ int modelStepsFromName(const std::string& name) {
 int readModelRuleset(const std::string& utf8Path) {
     std::FILE* file = shuyi::fopenUtf8(utf8Path, "rb");
     if (!file) return -1;
-    unsigned char header[36] = {};
+    unsigned char header[48] = {};
     const std::size_t got = std::fread(header, 1, sizeof(header), file);
     std::fclose(file);
     if (got < 12) return -1;
     // v4 keeps the v3 header layout and only grows the global vector, so the
     // rule-set byte is in the same place.
+    const bool v5 = std::memcmp(header, "SHUYINN5", 8) == 0;
     const bool v4 = std::memcmp(header, "SHUYINN4", 8) == 0;
     const bool v3 = std::memcmp(header, "SHUYINN3", 8) == 0;
     const bool v2 = std::memcmp(header, "SHUYINN2", 8) == 0;
+    if (v5) {
+        // The v5 header is fixed at 48 bytes: eight magic bytes, nine u32
+        // (version, planes, globals, channels, mid, blocks, attention,
+        // kind bits, flags), then the rule set, then features and head count.
+        // The rule set therefore sits at 44, not at the 32 of v2/v3/v4.
+        if (got < 45) return -1;
+        const int ruleset5 = header[44];
+        return ruleset5 < static_cast<int>(kRulesetCount) ? ruleset5 : -1;
+    }
     if (!v3 && !v4 && !v2) return -1;
     if (v2) return 0;  // v2 has no ruleset byte; those weights are classic
     if (got < 33) return 0;
@@ -1034,10 +1047,17 @@ int readModelRuleset(const std::string& utf8Path) {
     return ruleset < static_cast<int>(kRulesetCount) ? ruleset : -1;
 }
 
-void addModelsInDirectory(const std::string& dir, const std::string& relative,
-                          std::vector<ModelEntry>& out) {
+bool isOnnxPath(const std::string& path) {
+    const std::size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    return _stricmp(path.c_str() + dot, ".onnx") == 0;
+}
+
+void addModelsWithExtension(const std::string& dir, const char* pattern,
+                            const std::string& relative, bool onnx,
+                            std::vector<ModelEntry>& out) {
     WIN32_FIND_DATAA findData{};
-    HANDLE find = FindFirstFileA((dir + "\\*.bin").c_str(), &findData);
+    HANDLE find = FindFirstFileA((dir + "\\" + pattern).c_str(), &findData);
     if (find == INVALID_HANDLE_VALUE) return;
     do {
         if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
@@ -1045,11 +1065,28 @@ void addModelsInDirectory(const std::string& dir, const std::string& relative,
         entry.path = dir + "/" + findData.cFileName;
         entry.enginePath = ansiToUtf8(entry.path);
         entry.label = widenAnsi(modelLabelFor(relative + "/" + findData.cFileName));
-        entry.ruleset = readModelRuleset(entry.enginePath);
-        entry.steps = modelStepsFromName(findData.cFileName);
+        entry.onnx = onnx;
+        if (onnx) {
+            // An .onnx file has no SHUYINN header: the external network has no
+            // ruleset byte to read, and inventing one would be guessing.
+            entry.ruleset = -1;
+            entry.steps = 0;
+        } else {
+            entry.ruleset = readModelRuleset(entry.enginePath);
+            entry.steps = modelStepsFromName(findData.cFileName);
+        }
         out.push_back(std::move(entry));
     } while (FindNextFileA(find, &findData));
     FindClose(find);
+}
+
+void addModelsInDirectory(const std::string& dir, const std::string& relative,
+                          std::vector<ModelEntry>& out) {
+    addModelsWithExtension(dir, "*.bin", relative, false, out);
+    // The ONNX route is a separate engine with its own model format; listing the
+    // files here is what lets the user pick one and have the window start the
+    // matching engine instead of handing a .onnx file to the SHUYINN loader.
+    addModelsWithExtension(dir, "*.onnx", relative, true, out);
 }
 
 bool skipDirectory(const char* name) {
@@ -1058,11 +1095,12 @@ bool skipDirectory(const char* name) {
            _stricmp(name, "archive") == 0 || _stricmp(name, "dist") == 0;
 }
 
-// Depth-limited walk: collect *.bin from every directory named "models".
+// Depth-limited walk: collect models from every directory named "models" (the
+// mainline convention) or "model" (where the ONNX route keeps its .onnx file).
 void walkForModels(const std::string& dir, const std::string& relative, int depth,
                    std::vector<ModelEntry>& out) {
     const std::string base = dir.substr(dir.find_last_of("/\\") + 1);
-    if (_stricmp(base.c_str(), "models") == 0) {
+    if (_stricmp(base.c_str(), "models") == 0 || _stricmp(base.c_str(), "model") == 0) {
         addModelsInDirectory(dir, relative, out);
         return;
     }
@@ -1103,7 +1141,10 @@ std::uint64_t modelFingerprint(const std::string& utf8Path, std::uint64_t* sizeO
 
 void scanModels() {
     std::vector<ModelEntry> found;
-    for (const std::string& root : modelRoots()) walkForModels(root, std::string(), 4, found);
+    // Six levels because a run keeps its weights one generation deeper than it
+    // used to: runs/training/<run>/gen_XXX/models/*.bin is five below the repo
+    // root, and the walker needs one more to reach the "models" folder itself.
+    for (const std::string& root : modelRoots()) walkForModels(root, std::string(), 6, found);
     std::sort(found.begin(), found.end(),
               [](const ModelEntry& a, const ModelEntry& b) { return a.label < b.label; });
     // Keep one entry per distinct file content, preferring the shallower path.
@@ -1153,6 +1194,7 @@ const wchar_t* rulesetLabel(Ruleset ruleset) {
 const wchar_t* modelRulesetHint(const ModelEntry& entry) {
     // Static buffer: the pointer must outlive the call that builds the label.
     static wchar_t buffer[32];
+    if (entry.onnx) return L"ONNX";
     if (entry.ruleset < 0 || entry.ruleset >= kRulesetCount) {
         MultiByteToWideChar(CP_UTF8, 0, "未知", -1, buffer, 32);
         return buffer;
@@ -1160,16 +1202,25 @@ const wchar_t* modelRulesetHint(const ModelEntry& entry) {
     return rulesetLabel(static_cast<Ruleset>(entry.ruleset));
 }
 
-// Fallback when nothing has been picked: the model with the most training steps
-// trained for the rule set in force.  A model from an incompatible rule set is
+// Fallback when nothing has been picked: for the SHUYINN route, the model with
+// the most training steps trained for the rule set in force; for the ONNX route,
+// the first .onnx in the scanned directories.  A model of the wrong format is
 // never selected silently.
-std::string defaultModelPath() {
+std::string defaultModelPath(bool onnx) {
     char buffer[MAX_PATH]{};
     const DWORD length = GetEnvironmentVariableA("SHUYI_NN_MODEL", buffer, MAX_PATH);
-    if (length > 0 && length < MAX_PATH) return ansiToUtf8(std::string(buffer, length));
+    if (length > 0 && length < MAX_PATH) {
+        const std::string fromEnv = ansiToUtf8(std::string(buffer, length));
+        if (isOnnxPath(fromEnv) == onnx) return fromEnv;
+    }
     if (g_modelList.empty()) scanModels();
     const ModelEntry* best = nullptr;
     for (const ModelEntry& entry : g_modelList) {
+        if (entry.onnx != onnx) continue;
+        if (onnx) {
+            if (!best) best = &entry;
+            continue;
+        }
         if (entry.ruleset < 0 ||
             !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset)) {
             continue;
@@ -1221,8 +1272,9 @@ void setEngineChoice(EngineChoice choice);
 void selectModel(int index) {
     if (index < 0 || index >= static_cast<int>(g_modelList.size())) return;
     const ModelEntry& entry = g_modelList[index];
-    if (entry.ruleset < 0 ||
-        !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset)) {
+    if (!entry.onnx &&
+        (entry.ruleset < 0 ||
+         !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset))) {
         const std::wstring modelLabel = modelRulesetHint(entry);
         const std::wstring gameLabel = rulesetLabel(g_ruleset);
         MessageBoxW(g_hwnd,
@@ -1349,33 +1401,109 @@ bool checkProtocol(const EngineProbe& probe, const std::wstring& path) {
 
 // The engine the user chose, else the first discovered binary that speaks the
 // current protocol.  No answer means no engine: the window does not guess.
+// The ONNX front end is deliberately not a default: it needs a .onnx model, and
+// choosing it behind the user's back would turn a .bin selection into an error.
 std::wstring chooseEnginePath() {
     std::wstring cpuBuild;
     for (const std::wstring& path : engineCandidates()) {
         const EngineProbe probe = probeEngine(path);
         if (!probe.answered || probe.proto != std::to_string(kUiProtocolVersion)) continue;
+        if (probe.engine == "numerith_onnx") continue;
         if (probe.backend == "cuda") return path;
         if (cpuBuild.empty()) cpuBuild = path;
     }
     return cpuBuild;
 }
 
+// The ONNX front end is a separate product with its own model format.  It is
+// found only when an .onnx model is in play, never as the generic default.  The
+// path is checked by the caller's capabilities probe; probing here as well would
+// load the 72 MB model twice before the window even starts the engine.
+std::wstring findOnnxEngine() {
+    const std::vector<std::wstring> candidates = onnxEngineCandidates();
+    return candidates.empty() ? std::wstring() : candidates.front();
+}
+
+bool isOnnxModelPath(const std::string& path) { return isOnnxPath(path); }
+
+// Which program can load this model.  A user setting only wins when its
+// capabilities agree with the model format; otherwise the matching route is
+// discovered, so switching between .bin and .onnx does not require editing the
+// ini file.
+std::wstring enginePathForModel(const std::string& model) {
+    const bool wantOnnx = isOnnxModelPath(model);
+    if (!g_enginePath.empty()) {
+        const EngineProbe probe = probeEngine(g_enginePath);
+        if (probe.answered && (probe.engine == "numerith_onnx") == wantOnnx) return g_enginePath;
+    }
+    return wantOnnx ? findOnnxEngine() : chooseEnginePath();
+}
+
 bool startEngineProcess() {
     if (g_engineChoice == EngineChoice::Off) return false;
     stopEngineProcess();
-    std::wstring error;
-    std::wstring enginePath = g_enginePath;
-    if (enginePath.empty()) enginePath = chooseEnginePath();
+
+    // Pick the program first: a .onnx path belongs to the ONNX front end, a .bin
+    // path to the mainline engine.  An explicit setting is only accepted when it
+    // matches the format, so a pinned engine cannot silently receive the wrong
+    // kind of model.
+    std::wstring enginePath;
+    if (g_engineChoice == EngineChoice::MctsNn) {
+        if (!g_nnModelPath.empty()) {
+            enginePath = enginePathForModel(g_nnModelPath);
+        } else if (!g_enginePath.empty()) {
+            enginePath = g_enginePath;
+        } else {
+            enginePath = chooseEnginePath();
+        }
+    } else {
+        // The model-free MCTS route is the mainline engine's; the ONNX front end
+        // has no model-free mode, so it is never selected for this choice.
+        if (!g_enginePath.empty()) {
+            const EngineProbe pinned = probeEngine(g_enginePath);
+            if (pinned.answered && pinned.engine != "numerith_onnx") enginePath = g_enginePath;
+        }
+        if (enginePath.empty()) enginePath = chooseEnginePath();
+    }
+
     if (enginePath.empty()) {
-        g_engineMessage = L"没有找到可用的引擎";
+        g_engineMessage =
+            (g_engineChoice == EngineChoice::MctsNn && !g_nnModelPath.empty() &&
+             isOnnxModelPath(g_nnModelPath))
+                ? L"没有找到 numerith_onnx_engine.exe：把它放到程序旁边，或 引擎 → 选择引擎程序… 指定它"
+                : L"没有找到可用的引擎";
         g_engineChoice = EngineChoice::Off;
         return false;
     }
+
     const EngineProbe probe = probeEngine(enginePath);
     if (!checkProtocol(probe, enginePath)) {
         g_engineChoice = EngineChoice::Off;
         return false;
     }
+
+    const bool onnxEngine = probe.engine == "numerith_onnx";
+    if (g_engineChoice == EngineChoice::MctsNn) {
+        if (g_nnModelPath.empty()) g_nnModelPath = defaultModelPath(onnxEngine);
+        if (g_nnModelPath.empty()) {
+            g_engineMessage =
+                onnxEngine
+                    ? L"没有可用的 .onnx 模型：把 numerith_fp32.onnx 放进 model/（或 引擎 → 重新扫描模型目录）"
+                    : L"没有可用模型：把 b<blocks>c<channels>-s<steps>-d<data>.bin 放进 "
+                      L"models/（或引擎菜单 → MCTS + 网络 → 重新扫描）";
+            g_engineChoice = EngineChoice::Off;
+            return false;
+        }
+        if (isOnnxModelPath(g_nnModelPath) != onnxEngine) {
+            g_engineMessage = onnxEngine
+                                  ? L"这个 ONNX 引擎不能加载 .bin 模型，请换一个 .onnx 模型"
+                                  : L"主线引擎不能加载 .onnx 模型，请换一个 .bin 模型";
+            g_engineChoice = EngineChoice::Off;
+            return false;
+        }
+    }
+
+    std::wstring error;
     if (!g_engineClient.start(enginePath, &error)) {
         g_engineMessage = error.empty() ? L"引擎启动失败" : error;
         g_engineChoice = EngineChoice::Off;
@@ -1386,10 +1514,10 @@ bool startEngineProcess() {
     // A rejected command has to stop the start-up: otherwise the window would sit
     // on an empty analysis and the real cause would never be visible.
     std::wstring failure;
-    const auto run = [&](const std::string& line) {
+    const auto run = [&](const std::string& line, int timeoutMs = 8000) {
         if (!failure.empty()) return;
         std::string reply;
-        if (!g_engineClient.command(line, &reply, 8000)) {
+        if (!g_engineClient.command(line, &reply, timeoutMs)) {
             failure = L"引擎没有回应 " + widen(line);
         } else if (!reply.empty() && reply[0] == '?') {
             failure = L"引擎拒绝 " + widen(line) + L"：\n" + widen(reply.substr(1));
@@ -1399,16 +1527,15 @@ bool startEngineProcess() {
     run(std::string("ruleset ") + rulesetName(g_ruleset));
     run("set_a " + formatAValue(g_aValue));
     if (g_engineChoice == EngineChoice::MctsNn) {
-        if (g_nnModelPath.empty()) g_nnModelPath = defaultModelPath();
-        if (g_nnModelPath.empty()) {
-            failure = L"没有可用模型：把 b<blocks>c<channels>-s<steps>-d<data>.bin 放进 "
-                      L"models/（或引擎菜单 → MCTS + 网络 → 重新扫描）";
-        } else {
-            run("set_model " + g_nnModelPath);
-        }
+        // A 72 MB ONNX model plus a CUDA session can take longer than the ordinary
+        // commands; loading it is still allowed to finish before the UI gives up.
+        run("set_model " + g_nnModelPath, onnxEngine ? 30000 : 8000);
     }
     run(std::string("set_engine ") + engineChoiceName(g_engineChoice));
-    run("set_backend auto");
+    // The ONNX front end is already Auto by default; asking it again would reload
+    // the 72 MB session for no change.  The mainline engine needs the explicit
+    // request because its default may be CPU.
+    if (!onnxEngine) run("set_backend auto");
     if (probe.visitBudget) {
         run("set_visits " + std::to_string(g_analysisVisits));
     } else {
@@ -1601,6 +1728,13 @@ void pickEngineProgram() {
     const EngineProbe probe = probeEngine(chosen);
     if (!checkProtocol(probe, chosen)) return;
     g_enginePath = chosen;
+    // A pinned program is not allowed to receive a model it cannot load.  Drop a
+    // model of the other format; the restart below then picks the default for this
+    // engine (and reports it if there is none).
+    if (!g_nnModelPath.empty() &&
+        isOnnxPath(g_nnModelPath) != (probe.engine == "numerith_onnx")) {
+        g_nnModelPath.clear();
+    }
     saveSettings();
     if (g_engineChoice != EngineChoice::Off) {
         const EngineChoice keep = g_engineChoice;
@@ -3248,8 +3382,9 @@ void acceptGameDialog() {
         const int modelIndex = modelIndexFor(engine.second);
         if (modelIndex >= 0) {
             const ModelEntry& entry = g_modelList[static_cast<std::size_t>(modelIndex)];
-            if (entry.ruleset < 0 ||
-                !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset)) {
+            if (!entry.onnx &&
+                (entry.ruleset < 0 ||
+                 !rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset))) {
                 std::wstring text = L"这个模型是用“";
                 text += modelRulesetHint(entry);
                 text += L"规则”训练的，当前是“";
@@ -4100,6 +4235,17 @@ bool dumpEngineChoice(const std::string& path) {
         std::fprintf(file, "%s    %s", probe.answered ? probe.backend.c_str() : "no-reply", utf8);
         std::fputc(10, file);
     }
+    for (const std::wstring& candidate : onnxEngineCandidates()) {
+        const EngineProbe probe = probeEngine(candidate);
+        char utf8[MAX_PATH * 2] = "";
+        WideCharToMultiByte(CP_UTF8, 0, candidate.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
+        std::fprintf(file, "onnx %s\t%s",
+                     probe.answered ? (probe.engine.empty() ? probe.backend.c_str()
+                                                             : probe.engine.c_str())
+                                    : "no-reply",
+                     utf8);
+        std::fputc(10, file);
+    }
     const std::wstring setting = g_enginePath.empty() ? std::wstring(L"(auto)") : g_enginePath;
     {
         char utf8[MAX_PATH * 2] = "";
@@ -4262,15 +4408,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     // one keypress away.  A package ships no weights, so "an engine but no model"
     // is a normal state: it must open quietly with the engine off, not greet the
     // user with an error dialog for a file they were never given.
-    if (!chooseEnginePath().empty() && !defaultModelPath().empty()) {
-        g_engineChoice = EngineChoice::MctsNn;
-        if (!startEngineProcess()) {
-            g_engineChoice = EngineChoice::Off;
-            g_engineReady = false;
+    const std::wstring bootEngine = g_enginePath.empty() ? chooseEnginePath() : g_enginePath;
+    if (!bootEngine.empty()) {
+        const EngineProbe probe = probeEngine(bootEngine);
+        if (probe.answered && probe.proto == std::to_string(kUiProtocolVersion)) {
+            const bool onnx = probe.engine == "numerith_onnx";
+            const std::string defaultModel = defaultModelPath(onnx);
+            if (!defaultModel.empty()) {
+                g_nnModelPath = defaultModel;
+                g_engineChoice = EngineChoice::MctsNn;
+                if (!startEngineProcess()) {
+                    g_engineChoice = EngineChoice::Off;
+                    g_engineReady = false;
+                }
+                syncEngineChecks();
+            } else {
+                g_engineMessage = onnx
+                                     ? L"没有 .onnx 模型：放进 model/ 或 引擎 → 重新扫描模型目录"
+                                     : L"没有模型：把 .bin 放进 models/（ONNX 模型从 引擎 菜单选择）";
+            }
         }
-        syncEngineChecks();
-    } else if (!chooseEnginePath().empty()) {
-        g_engineMessage = L"没有模型：把 .bin 放进 models/";
     }
 
     MSG message{};
