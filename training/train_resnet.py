@@ -624,6 +624,23 @@ def save_bin(model, path):
     os.replace(tmp, path)
 
 
+def load_best_weights(model, checkpoint_path, device="cpu"):
+    """把 `<checkpoint>.best` 里的权重取回 model，返回 (取到了吗, 那一轮的 val_loss)。
+
+    热启动的单轮微调通常在前一两个 epoch 就到顶，之后是在背这一代的语料；而
+    `--out` 默认写的是最后一个 epoch。gen_008 的 val_loss 从 2.9818@1 走到
+    2.9905@8，value 头 0.1484 → 0.1604——导出的模型比它自己的第一轮还差。
+    """
+    best_file = Path(str(checkpoint_path) + ".best")
+    if not best_file.exists():
+        return False, float("nan")
+    best = torch.load(best_file, map_location=device, weights_only=False)
+    model.load_state_dict(best["model"])
+    history = best.get("history") or []
+    val = float(history[-1].get("val_loss", float("nan"))) if history else float("nan")
+    return True, val
+
+
 def save_model(model, args):
     """Write the model in whatever format its architecture uses.
 
@@ -851,6 +868,12 @@ def main(argv=None):
     parser.add_argument("--grad-clip", type=float, default=5.0)
     parser.add_argument("--warmup", type=float, default=0.03)
     parser.add_argument("--save-every", type=int, default=5)
+    parser.add_argument("--export-best", action="store_true",
+                        help="write --out from the epoch with the lowest val_loss instead of "
+                             "the last one. Warm-started single-pass fine-tuning normally peaks "
+                             "in the first epoch or two and then overfits; exporting the last "
+                             "epoch hands the next generation a worse model than the one it "
+                             "started from.")
     parser.add_argument("--log-every", type=int, default=50)
     args = parser.parse_args(argv)
 
@@ -1182,6 +1205,17 @@ def main(argv=None):
 
         if args.save_every and (epoch + 1) % args.save_every == 0:
             save_model(model, args)
+
+    # 导出的默认是最后一个 epoch，但热启动的单轮微调通常在前一两个 epoch 就到顶，
+    # 再训只会把 val 走坏（gen_008：val_loss 2.9818@1 → 2.9905@8，value 头 0.1484 → 0.1604）。
+    # --export-best 把最好的那一轮取回来覆盖 model，再落盘。
+    if args.export_best and args.checkpoint:
+        ok, best_val = load_best_weights(model, args.checkpoint, device)
+        if ok:
+            print(f"exporting the best epoch (val_loss {best_val:.4f}) instead of the last one",
+                  flush=True)
+        else:
+            print("--export-best: no .best checkpoint, exporting the last epoch", flush=True)
 
     save_model(model, args)
     if not math.isfinite(best_score) and history:

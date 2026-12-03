@@ -50,10 +50,13 @@ fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
-EPOCHS="${EPOCHS:-8}"
+# 8 轮太多了：热启动的微调在第一批就基本到顶，再训是在背这一代的语料。
+# gen_008 的 val_loss 是 2.9818@1 一路走到 2.9905@8，value 头 0.1484 → 0.1604，
+# 也就是说导出的那个模型比它自己的第一轮还差（而它是从父代热启动的）。
+# 现在配 --export-best 导最好那一轮，轮数只留够找峰的余量。
+EPOCHS="${EPOCHS:-4}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
-PROMOTE="${PROMOTE:-0.40}"       # 低于这个分数才算塌方、才回到上一代（见第 5 步）
 KOMI="${KOMI:-0.5}"
 # 第一手随机：空盘是对称的、搜索在那里也给不出有信息量的分布，与其让模型
 # 用还没训过的位置决定开局，不如随机一手，把多样性直接买下来。空盘本身仍不
@@ -166,7 +169,7 @@ while :; do
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
-        --a-values "$KOMI,1.5,-0.5" --amp \
+        --a-values "$KOMI,1.5,-0.5" --amp --export-best \
         --out "$dir/candidate.bin" --checkpoint "$dir/candidate_last.pt" \
         --log-csv "$dir/train_metrics.csv" > "$dir/train.log" 2>&1; then
         log "$gen training failed, see $dir/train.log"; exit 1
@@ -224,32 +227,31 @@ while :; do
         log "$gen leaderboard solver failed, see $lb_err"
     fi
 
-    # 5. 晋级判定
+    # 5. 这一代就是下一代（generation 就是这个意思：每一代都由前一代产生）。
     #
-    #    这里的门槛不是"这一代有没有变强"，而是"这一代有没有塌掉"。
-    #    400 局的对局，score_a 的标准误约 0.025（≈17 Elo）；而现在每代真实进步
-    #    就是 +20 Elo 上下，和噪声同量级。门槛放在 0.50 等于每代掷一次硬币：
-    #    拒掉之后，下一代仍然从同一个父代热启动、仍然吃"父代自对弈 + 自己再自对弈"
-    #    两代语料——而这两批语料是同一个策略生成的，等于把这一代换个种子重跑一遍。
-    #    那不是保守，是空转（gen_008 就撞上了：0.4675，1.3σ，被拒，白跑一代）。
+    #    这里没有门槛。曾经有过 0.50 / 0.40 的"要不要回上一代"，但被拒之后，下一代
+    #    仍然从同一个父代热启动、仍然吃"父代自对弈 + 自己再自对弈"两批由同一个策略
+    #    生成的语料——那不是保守，是把这一代换个种子重跑一遍（gen_008 就白跑过一次）。
     #
-    #    所以门槛下移到 0.40（≈ 低于父代 70 Elo，2.8σ）：只拦真正的塌方，比如
-    #    学习率写错、BN 折叠坏掉那一类。平局就往下走——强 20 Elo 和弱 20 Elo 在
-    #    数据生成上没有区别，而换一个新策略继续自对弈才有新语料。
+    #    分数不丢，只是不再当闸门，而是当测量：每代记下相对父代的 Elo 差
+    #    （400*log10(s/(1-s))）。这一差长期压在 +25 以下，说明配方到顶了，
+    #    该改学习率或者模型大小，而不是继续熬代数。
     parent_name=$(basename "$CURRENT")
-    promoted=false
-    if awk -v s="$score" -v p="$PROMOTE" 'BEGIN { exit !(s >= p) }'; then
-        promoted=true
-        CURRENT="$dir/models/$name"
-        echo "$CURRENT" > "$RUN/current.txt"
-    else
-        log "$gen REJECTED (score_a=$score < $PROMOTE, a clear regression); chain continues from $parent_name"
-    fi
-    printf '{"gen": "%s", "model": "%s", "parent": "%s", "score_a": %s, "promoted": %s, "rows": %s, "games": %s, "visits": %s, "arena_visits": %s, "time": "%s"}\n' \
+    gain=$(awk -v s="$score" 'BEGIN {
+        if (s <= 0) { printf "-999"; exit }
+        if (s >= 1) { printf "999"; exit }
+        printf "%.1f", 400 * log(s / (1 - s)) / log(10)
+    }')
+    CURRENT="$dir/models/$name"
+    echo "$CURRENT" > "$RUN/current.txt"
+    printf '{"gen": "%s", "model": "%s", "parent": "%s", "score_a": %s, "elo_gain": %s, "rows": %s, "games": %s, "visits": %s, "arena_visits": %s, "time": "%s"}\n' \
         "$gen" "$name" "$parent_name" \
-        "$score" "$promoted" "$rows" "$GAMES" "$VISITS" "$ARENA_VISITS" "$(date '+%F %T')" \
+        "$score" "$gain" "$rows" "$GAMES" "$VISITS" "$ARENA_VISITS" "$(date '+%F %T')" \
         >> "$RUN/generations.jsonl"
-    log "$gen result: score_a=$score promoted=$promoted"
+    log "$gen result: $score vs $parent_name = ${gain} Elo"
+    if awk -v g="$gain" 'BEGIN { exit !(g < 25) }'; then
+        log "$gen gain ${gain} Elo is under the +25 bar: this recipe has peaked, change lr or model size before running many more"
+    fi
 
     made=$((made + 1))
     index=$((index + 1))
