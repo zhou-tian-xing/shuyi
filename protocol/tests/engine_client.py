@@ -32,9 +32,13 @@ class Reply:
 
 
 class EngineProcess:
-    def __init__(self, binary, cwd=None):
+    def __init__(self, binary, cwd=None, args=()):
+        # `args` carries the startup-only switches (`--config PATH`): what that
+        # file sets is deliberately not a protocol command, because it changes
+        # what the search maximises and a mid-game flip would make the published
+        # numbers unreproducible.
         self.proc = subprocess.Popen(
-            [str(binary)],
+            [str(binary), *args],
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

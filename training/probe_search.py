@@ -84,13 +84,19 @@ def main():
     parser.add_argument("--turn", default="red")
     parser.add_argument("--ruleset", default="",
                         help="classic / blocking / nopass；只在第一手之前生效")
+    parser.add_argument("--engine-config", default="",
+                        help="传给引擎的 --config（效用/权重在 shuyi.cfg 里，不是协议命令）")
+    parser.add_argument("--score-search", action="store_true",
+                        help="让 Q 用评分头的目差（score/10）而不是胜率——numerith_onnx "
+                             "那条路线就是这么搜的，胜率只用来显示")
     args = parser.parse_args()
 
     engine_path = Path(args.engine).resolve()
     cwd = str(Path(__file__).resolve().parents[1])
     rows = []
     for model in args.model:
-        with EngineProcess(str(engine_path), cwd=cwd) as engine:
+        engine_args = [f"--config={args.engine_config}"] if args.engine_config else []
+        with EngineProcess(str(engine_path), cwd=cwd, args=engine_args) as engine:
             reply = engine.command(f"set_model {Path(model).resolve()}")
             if not reply.ok:
                 print(f"{Path(model).name}: set_model refused: {reply.text}", file=sys.stderr)
@@ -99,6 +105,8 @@ def main():
             if args.ruleset:
                 engine.command(f"ruleset {args.ruleset}")
             engine.command(f"set_a {args.a}")
+            if args.score_search:
+                engine.command("set_score_search 1")
             engine.command(f"set_visits {args.visits}")
             for move in args.play:
                 played = engine.command(f"play {move}")
