@@ -619,7 +619,13 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
         return respond(false, std::string("wrong side to move: it is ") +
                                   sideName(position_.sideToMove()) + "'s turn");
     }
-    if (position_.gameOver()) return respond(false, "game is over");
+    if (position_.gameOver()) {
+        // A finished game has an exact result, and the last position of a game is
+        // what a front end asks about when it shows the final score.  Only
+        // `genmove` keeps the refusal -- there is no move left to give.
+        if (playMode) return respond(false, "game is over");
+        return respondTerminal(sideName(player), player);
+    }
 
     // Visits: a machine-independent budget.  `visits 0` means "no budget" for an
     // analysis (search until `stop`); for genmove it falls back to the clock,
@@ -707,6 +713,32 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
         }
         running_.store(false, std::memory_order_relaxed);
     });
+}
+
+void ProtocolSession::respondTerminal(const std::string& turn, Player side) {
+    Analysis done;
+    if (engine_) done.kind = engine_->kind();
+    done.valid = true;
+    done.proven = true;
+    done.hasScore = true;
+    const double total = position_.finalScore(options_.aValue);   // Red-positive
+    const double mine = side == Player::Red ? total : -total;     // side to move
+    done.averageScore = mine;
+    done.score = static_cast<int>(std::lround(mine));
+    const Outcome outcome = position_.outcome(options_.aValue);
+    if (outcome == Outcome::Draw) {
+        done.winrate = 0.5;
+    } else {
+        const bool redWon = outcome == Outcome::RedWin;
+        done.winrate = (redWon == (side == Player::Red)) ? 1.0 : 0.0;
+    }
+    std::string line;
+    if (!id_.empty()) line += id_ + " ";
+    line += "info ";
+    line += analysisJson(done, backendUsed_, turn, 0,
+                         engine_ ? engine_->modelName() : std::string(), aInput_);
+    writeLine(line);
+    respond(id_, true, "done visits=0 proven=1 elapsed_ms=0");
 }
 
 void ProtocolSession::cmdBench(const std::string& args) {

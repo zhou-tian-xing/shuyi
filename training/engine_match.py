@@ -15,10 +15,8 @@
 
 配置差异只在启动参数里：`search.utility` 之类是引擎启动时读的，不是协议命令，
 所以这里必然是两个进程，不能是一个进程里换开关。
-
-**注意**：CPU 版引擎跑 SHUYINN5 模型，会在搜索结束后堆损坏退出（0xC0000374）。
-与效用设置无关：ResNet 模型不炸，CUDA 版也不炸。所以这个工具要在有 CUDA 后端
-的机器上跑，本地 CPU 只够把流程走通。
+一个 512 visits 的搜索在 CPU 上要上百秒，所以这个工具实际要在有 CUDA 后端的机器
+上跑；本地 CPU 只够把流程走通。
 """
 from __future__ import annotations
 
@@ -109,6 +107,11 @@ def play_game(red: EngineProcess, black: EngineProcess, red_name: str, args) -> 
             break
         plies += 1
         if plies >= MAX_PLIES:
+            # The board is full: the game is over, and the side to move is the
+            # one that did not just play.  `final_margin` asks the engine for
+            # *its* view, and the engine refuses a side that is not to move, so
+            # this flip is what makes the last ply of a full game readable.
+            turn = "black" if turn == "red" else "red"
             break
         turn = "black" if turn == "red" else "red"
     margin = final_margin(red, turn, args.timeout)

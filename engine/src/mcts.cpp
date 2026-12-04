@@ -209,7 +209,16 @@ public:
             }
         }
         ensureRoot(position);
-        if (position.gameOver()) return snapshot();
+        if (position.gameOver()) {
+            // A finished position still has an answer -- the exact margin -- and
+            // a front end learns it from the info stream, not from the return
+            // value.  Returning without publishing left the last ply of every
+            // game with no numbers at all, which is also why a match tool that
+            // reads the final margin had to special-case it.
+            Analysis done = snapshot();
+            if (request.onUpdate) request.onUpdate(done);
+            return done;
+        }
         if (options_.rootDirichletAlpha > 0.0 && !rootNoiseApplied_ && edgeCount_.size() > 0 &&
             edgeCount_[root_] > 1) {
             applyRootNoiseToEdges();
