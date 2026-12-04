@@ -58,6 +58,14 @@ EPOCHS="${EPOCHS:-4}"
 # 目标剪枝：自对弈存的策略目标就是 256/512 visits 的访问数分布，
 # 噪声底很厚（大多数根孩子只有一两次访问）。0 = 不剪，保持老口径。
 POLICY_PRUNE="${POLICY_PRUNE:-0.1}"
+
+# 自对弈搜索用什么效用：和引擎的 search.utility 是同一个定义（引擎默认 mixed）。
+# 生成数据的搜索如果和用数据的搜索排序不同，价值头学到的就是另一套"哪一手更好"。
+UTILITY="${UTILITY:-winloss}"
+UTILITY_SCORE="${UTILITY_SCORE:-0.35}"
+UTILITY_SCALE="${UTILITY_SCALE:-3.0}"
+# score 模式下 Q 是目差/scale 的量级，cpuct 必须跟着换；空 = 用默认的 1.5。
+UTILITY_CPUCT="${UTILITY_CPUCT:-}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
 KOMI="${KOMI:-0.5}"
@@ -150,6 +158,8 @@ while :; do
         --ruleset "$RULESET" --opening "$OPENING" --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
         --a-values "$A_VALUES" \
         --visits "$VISITS" --root-k 32 --top-k 16 --noise 0.25 --dirichlet 0.3 \
+        --utility "$UTILITY" --utility-score "$UTILITY_SCORE" --utility-scale "$UTILITY_SCALE" \
+        ${UTILITY_CPUCT:+--cpuct "$UTILITY_CPUCT"} \
         --surprise-weight 0.5 --chunk 1024 --seed "$((20261203 + index))" \
         --out "$dir/selfplay/shard_000.bin" > "$dir/selfplay.log" 2>&1; then
         log "$gen self-play failed, see $dir/selfplay.log"; exit 1
