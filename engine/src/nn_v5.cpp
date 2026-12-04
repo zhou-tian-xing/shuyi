@@ -52,26 +52,6 @@ inline float mish(float x) {
     return x * std::tanh(std::log1p(std::exp(x)));
 }
 
-// Scratch reused across evaluations.  An evaluation of this net touches ~40
-// buffers; allocating them per call cost more than some of the layers.
-struct Scratch {
-    std::vector<float> a, b, c;      // channel-major [channels * kCells]
-    std::vector<float> padded;       // [inChannels * kPadPlane]
-    std::vector<float> tokens;       // token-major [kCells * channels]
-    std::vector<float> normed;       // [kCells * channels]
-    std::vector<float> q, k, v;      // [kCells * channels] each
-    std::vector<float> scores;       // [kCells * kCells]
-    std::vector<float> attended;     // [kCells * channels]
-    std::vector<float> head;         // one block's working set
-    std::vector<float> valueMap;     // [valueChannels * kCells]
-    std::vector<float> cellMass;     // [kCells]
-};
-
-Scratch& scratch() {
-    thread_local Scratch s;
-    return s;
-}
-
 void conv1x1(const float* input, int inChannels, int outChannels, const float* weights,
              const float* bias, float* output) {
     for (int oc = 0; oc < outChannels; ++oc) {
@@ -91,9 +71,8 @@ void conv1x1(const float* input, int inChannels, int outChannels, const float* w
 // with a 5x5 for the same reason: one layer of local pattern, not one cell) and
 // the bottleneck blocks are 3x3, so the kernel is a parameter rather than a
 // second copy of this loop.
-void convKxK(const float* input, int inChannels, int outChannels, int kernel,
+void convKxK(NbtftScratch& s, const float* input, int inChannels, int outChannels, int kernel,
              const float* weights, const float* bias, float* output) {
-    Scratch& s = scratch();
     const int pad = kSize + kernel - 1;
     const int offset = (kernel - 1) / 2;
     s.padded.assign(static_cast<std::size_t>(inChannels) * pad * pad, 0.0f);
@@ -406,7 +385,13 @@ NbtftWeights NbtftNet::weights() const {
 
 void NbtftNet::trunkFeatures(const float* planes, const float* globals, float* out) const {
     if (!loaded_) return;
-    Scratch& s = scratch();
+    std::lock_guard<std::mutex> lock(evalMutex_);
+    trunkFeaturesLocked(planes, globals, out);
+}
+
+void NbtftNet::trunkFeaturesLocked(const float* planes, const float* globals, float* out) const {
+    if (!loaded_) return;
+    NbtftScratch& s = scratch_;
     const int C = channels_;
     const int M = mid_;
     const int unit = C / heads_;
@@ -418,7 +403,7 @@ void NbtftNet::trunkFeatures(const float* planes, const float* globals, float* o
     // Stem: 5x5 conv, folded BatchNorm, Mish, then the globals as an additive
     // per-channel term.  The globals reach the trunk at layer 0, not only at the
     // heads -- that was the point of the change.
-    convKxK(planes, inputPlanes_, C, stemKernel_, stemW_.data(), nullptr, s.a.data());
+    convKxK(s, planes, inputPlanes_, C, stemKernel_, stemW_.data(), nullptr, s.a.data());
     for (int c = 0; c < C; ++c) {
         const float* w = stemGlobalW_.data() + static_cast<std::size_t>(c) * globals_;
         float g = stemGlobalB_[c];
@@ -438,9 +423,9 @@ void NbtftNet::trunkFeatures(const float* planes, const float* globals, float* o
             conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), s.head.data());
             for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
             s.c.resize(static_cast<std::size_t>(M) * kPlane);
-            convKxK(s.head.data(), M, M, 3, block.conv1W.data(), block.conv1B.data(), s.c.data());
+            convKxK(s, s.head.data(), M, M, 3, block.conv1W.data(), block.conv1B.data(), s.c.data());
             for (int i = 0; i < M * kPlane; ++i) s.c[i] = mish(s.c[i]);
-            convKxK(s.c.data(), M, M, 3, block.conv2W.data(), block.conv2B.data(), s.head.data());
+            convKxK(s, s.c.data(), M, M, 3, block.conv2W.data(), block.conv2B.data(), s.head.data());
             for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
             conv1x1(s.head.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
             for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
@@ -581,14 +566,19 @@ void NbtftNet::trunkFeatures(const float* planes, const float* globals, float* o
 }
 
 NbtftOutput NbtftNet::evaluate(const float* planes, const float* globals) const {
+    if (!loaded_) return NbtftOutput{};
+    std::lock_guard<std::mutex> lock(evalMutex_);
+    return evaluateLocked(planes, globals);
+}
+
+NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) const {
     NbtftOutput out;
     if (!loaded_) return out;
-    Scratch& s = scratch();
+    NbtftScratch& s = scratch_;
     const int C = channels_;
-    thread_local std::vector<float> trunk;
-    trunk.resize(static_cast<std::size_t>(C) * kPlane);
-    trunkFeatures(planes, globals, trunk.data());
-    std::copy(trunk.begin(), trunk.end(), s.a.begin());
+    s.trunk.resize(static_cast<std::size_t>(C) * kPlane);
+    trunkFeaturesLocked(planes, globals, s.trunk.data());
+    std::copy(s.trunk.begin(), s.trunk.end(), s.a.begin());
 
     // ---- policy head -------------------------------------------------------
     s.b.resize(static_cast<std::size_t>(C) * kPlane);
@@ -723,13 +713,13 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     for (int cell = 0; cell < kCells; ++cell) {
         board[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
     }
-    thread_local std::vector<float> planes;
-    thread_local std::vector<float> globals;
-    planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
-    buildFeaturePlanes(board, position.ply(), inputPlanes_, planes.data());
-    globals.resize(static_cast<std::size_t>(globals_));
-    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, globals.data());
-    const NbtftOutput result = evaluate(planes.data(), globals.data());
+    std::lock_guard<std::mutex> lock(evalMutex_);
+    NbtftScratch& s = scratch_;
+    s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
+    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data());
+    s.globals.resize(static_cast<std::size_t>(globals_));
+    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
+    const NbtftOutput result = evaluateLocked(s.planes.data(), s.globals.data());
     out.policy = result.policy;
     out.value = result.value;
     out.expectedScore = result.expectedScore;

@@ -40,27 +40,14 @@ constexpr int kMaxBlocks = 16;
 constexpr int kPadSize = kSize + 2;
 constexpr int kPadPlane = kPadSize * kPadSize;
 
-// Scratch reused across calls: one evaluation used to allocate three plane-sized
-// vectors per convolution, i.e. dozens of allocations per network call.
-struct ConvScratch {
-    std::vector<float> padded;
-    std::vector<float> row;
-};
-
-ConvScratch& convScratch() {
-    thread_local ConvScratch scratch;
-    return scratch;
-}
-
 // 3x3 convolution on a 9x9 board, written so the compiler can vectorise it.
 //
 // The previous version walked (oc, ic, y, x, ky, kx) with four bounds tests in
 // the innermost loop; that cost 36 ms per evaluation for a 86k-parameter network
 // (0.4 GFLOP/s).  Here every tap is an unconditional, contiguous 81-float FMA
 // chain, and the output channels are independent so they can run in parallel.
-void conv3x3(const float* input, int inChannels, int outChannels, const float* weights,
-             const float* bias, float* output, bool relu) {
-    ConvScratch& scratch = convScratch();
+void conv3x3(ResScratch& scratch, const float* input, int inChannels, int outChannels,
+             const float* weights, const float* bias, float* output, bool relu) {
     scratch.padded.assign(static_cast<std::size_t>(inChannels) * kPadPlane, 0.0f);
     for (int ic = 0; ic < inChannels; ++ic) {
         const float* src = input + static_cast<std::size_t>(ic) * kPlane;
@@ -102,10 +89,10 @@ void conv3x3(const float* input, int inChannels, int outChannels, const float* w
     }
 }
 
-void residualBlock(const float* input, const PolicyValueNet::Block& block, int channels,
-                   float* scratch, float* output) {
-    conv3x3(input, channels, channels, block.w1.data(), block.b1.data(), scratch, true);
-    conv3x3(scratch, channels, channels, block.w2.data(), block.b2.data(), output, false);
+void residualBlock(ResScratch& conv, const float* input, const PolicyValueNet::Block& block,
+                   int channels, float* scratch, float* output) {
+    conv3x3(conv, input, channels, channels, block.w1.data(), block.b1.data(), scratch, true);
+    conv3x3(conv, scratch, channels, channels, block.w2.data(), block.b2.data(), output, false);
     for (int i = 0; i < channels * kPlane; ++i) {
         output[i] = std::max(0.0f, output[i] + input[i]);
     }
@@ -143,10 +130,14 @@ void PolicyValueNet::clear() {
     scoreB_ = 0.0f;
     hasScoreHead_ = false;
     loaded_ = false;
+    workspace_.reset();
     modelName_.clear();
 }
 
 void PolicyValueNet::allocate(int channels, int blocks, int inputPlanes, int globals) {
+    // The forward's buffers hang off the net; a moved or reloaded net gets a
+    // fresh set so two nets never share one.
+    workspace_ = std::make_shared<ResWorkspace>();
     channels_ = std::clamp(channels, 1, kMaxChannels);
     blocks_ = std::clamp(blocks, 1, kMaxBlocks);
     inputPlanes_ = std::clamp(inputPlanes, 1, 64);
@@ -464,20 +455,25 @@ NnOutput PolicyValueNet::evaluate(const Position& position, double aValue) const
     for (int cell = 0; cell < kCells; ++cell) {
         board[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
     }
-    thread_local std::vector<float> input;
+    // One set of buffers per net, reused across calls: allocating three
+    // plane-sized vectors per convolution cost more than some of the layers.
+    if (!workspace_) return out;
+    std::lock_guard<std::mutex> lock(workspace_->mutex);
+    ResScratch& scratch = workspace_->scratch;
+    std::vector<float>& input = scratch.input;
+    std::vector<float>& a = scratch.a;
+    std::vector<float>& b = scratch.b;
+    std::vector<float>& c = scratch.c;
     input.resize(static_cast<std::size_t>(planes) * kCells);
     buildFeaturePlanes(board, position.ply(), input.data());
 
     const std::size_t planeSize = static_cast<std::size_t>(channels) * kCells;
-    // Scratch reused across calls: one evaluation used to allocate three
-    // plane-sized vectors per convolution, i.e. dozens of allocations per call.
-    thread_local std::vector<float> a, b, c;
     a.resize(planeSize);
     b.resize(planeSize);
     c.resize(planeSize);
-    conv3x3(input.data(), planes, channels, stemW_.data(), stemB_.data(), a.data(), true);
+    conv3x3(scratch, input.data(), planes, channels, stemW_.data(), stemB_.data(), a.data(), true);
     for (const Block& block : blocksData_) {
-        residualBlock(a.data(), block, channels, b.data(), c.data());
+        residualBlock(scratch, a.data(), block, channels, b.data(), c.data());
         a.swap(c);
     }
 

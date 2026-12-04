@@ -4,10 +4,32 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace shuyi {
+
+// Working buffers for the CPU forward of PolicyValueNet.  They belong to the
+// net, not to the calling thread: a thread_local object with a destructor is
+// destroyed inside the worker thread's exit path, and on this toolchain that
+// path handed the heap a pointer it had never allocated (nn_v5.h records the
+// crash), so no forward buffer in either evaluator is thread_local any more.
+struct ResScratch {
+    std::vector<float> padded;
+    std::vector<float> row;
+    std::vector<float> input;
+    std::vector<float> a, b, c;
+};
+
+// Buffers plus the lock that serialises access to them.  A mutex cannot be a
+// direct member here: it would make PolicyValueNet non-movable, and the
+// random-model factory returns one by value.
+struct ResWorkspace {
+    std::mutex mutex;
+    ResScratch scratch;
+};
 
 // A small KataGo-style residual policy/value network that can run on CPU.
 //
@@ -167,6 +189,7 @@ private:
     // Score head (optional): one 1x1 channel, then the same small MLP shape.
     std::vector<float> scoreW_, scoreFc1W_, scoreFc1B_, scoreFc2W_, scoreFc2B_;
     float scoreB_ = 0.0f;
+    mutable std::shared_ptr<ResWorkspace> workspace_;
     bool loaded_ = false;
     std::string modelName_;
     bool hasScoreHead_ = false;

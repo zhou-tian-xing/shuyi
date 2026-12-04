@@ -6,12 +6,41 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace shuyi {
 
 struct NnOverride;
+
+// Working buffers for the CPU forward: one evaluation touches ~40 buffers, and
+// allocating them per call cost more than some of the layers.
+//
+// They are owned by the net, not by the calling thread.  As a thread_local this
+// set made every search with a v5 model on the CPU build end in 0xC0000374 --
+// after the answer had been written -- because the object's destructor runs
+// inside the worker thread's exit path and this toolchain handed the heap a
+// pointer it had never allocated there.  Nothing in the forward itself wrote
+// out of bounds: guarded buffers around every scratch allocation never faulted
+// and a canary on every heap block never tripped.  The forward is
+// single-threaded, and evalMutex_ is what keeps that true if a caller evaluates
+// from two threads.
+struct NbtftScratch {
+    std::vector<float> a, b, c;      // channel-major [channels * kCells]
+    std::vector<float> padded;       // [inChannels * kPadPlane]
+    std::vector<float> tokens;       // token-major [kCells * channels]
+    std::vector<float> normed;       // [kCells * channels]
+    std::vector<float> q, k, v;      // [kCells * channels] each
+    std::vector<float> scores;       // [kCells * kCells]
+    std::vector<float> attended;     // [kCells * channels]
+    std::vector<float> head;         // one block's working set
+    std::vector<float> valueMap;     // [valueChannels * kCells]
+    std::vector<float> cellMass;     // [kCells]
+    std::vector<float> trunk;        // trunk output [channels * kCells]
+    std::vector<float> planes;       // encoded input planes
+    std::vector<float> globals;      // encoded global features
+};
 
 // The v5 network: nested bottleneck convolutions interleaved with attention.
 //
@@ -131,6 +160,8 @@ public:
 private:
     bool loadHeader(std::string* error);
     void clear();
+    NbtftOutput evaluateLocked(const float* planes, const float* globals) const;
+    void trunkFeaturesLocked(const float* planes, const float* globals, float* out) const;
 
     int channels_ = 256;
     int mid_ = 128;
@@ -158,6 +189,8 @@ private:
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;
     std::vector<float> valueScoreW_, valueScoreB_;
+    mutable std::mutex evalMutex_;
+    mutable NbtftScratch scratch_;
     bool loaded_ = false;
     std::string modelName_;
     Ruleset ruleset_ = kDefaultRuleset;
