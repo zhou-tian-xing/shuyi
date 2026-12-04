@@ -54,11 +54,17 @@ fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"   # 排行榜只收 512 visits 的对局
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
-# 8 轮太多了：热启动的微调在第一批就基本到顶，再训是在背这一代的语料。
-# gen_008 的 val_loss 是 2.9818@1 一路走到 2.9905@8，value 头 0.1484 → 0.1604，
-# 也就是说导出的那个模型比它自己的第一轮还差（而它是从父代热启动的）。
-# 现在配 --export-best 导最好那一轮，轮数只留够找峰的余量。
-EPOCHS="${EPOCHS:-4}"
+# 轮数：32，导出最后一轮（不再用 --export-best）。
+#
+# 之前是 4 轮，依据只有 gen_008 一条曲线（val 2.9818@1 → 2.9905@8），但 2026-12-04
+# 量到的是：同一个父代（gen_010）、同一份语料（gen_010+gen_011 shard）、同一个
+# seed，32 轮导出最后一轮对 4 轮导出最后一轮，400 局 512 visits komi 0.5：
+#   226-174，score 0.565，+45 Elo（1σ ≈ 18）。
+# 同时 val_loss 在 12 轮后就走平/回升（2.1975@12 → 2.1965@32），也就是说
+# "按 val 挑最好那一轮"挑不出这个 +45——**loss 不是棋力的判据，对局才是**。
+# 所以这里固定轮数、导出最后一轮，由每一代与父代的 arena 去检验这个产物；
+# 轮数若再改，要再打一场同样的对局，而不是看 loss 曲线。
+EPOCHS="${EPOCHS:-32}"
 # 目标剪枝：自对弈存的策略目标就是 256/512 visits 的访问数分布，
 # 噪声底很厚（大多数根孩子只有一两次访问）。0 = 不剪，保持老口径。
 POLICY_PRUNE="${POLICY_PRUNE:-0.1}"
@@ -186,7 +192,7 @@ while :; do
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
-        --a-augment --policy-prune "${POLICY_PRUNE:-0.1}" --amp --export-best \
+        --a-augment --policy-prune "${POLICY_PRUNE:-0.1}" --amp \
         --out "$dir/candidate.bin" --checkpoint "$dir/candidate_last.pt" \
         --log-csv "$dir/train_metrics.csv" > "$dir/train.log" 2>&1; then
         log "$gen training failed, see $dir/train.log"; exit 1
