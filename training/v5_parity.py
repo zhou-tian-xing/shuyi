@@ -73,6 +73,10 @@ def main(argv=None):
     parser.add_argument("--channels", type=int, default=arch.CHANNELS)
     parser.add_argument("--mid", type=int, default=arch.MID)
     parser.add_argument("--heads", type=int, default=arch.HEADS)
+    # Check an exported model instead of a fresh fixture: the file a generation
+    # actually ships has to agree with the engine, and a random net does not
+    # prove that (a weight-order bug cancels in some fixtures).
+    parser.add_argument("--model", default="", help="compare this .bin instead of a fixture")
     args = parser.parse_args(argv)
 
     workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="v5_parity_"))
@@ -81,10 +85,13 @@ def main(argv=None):
     positions_path = workdir / "positions.txt"
 
     torch.manual_seed(args.seed)
-    trunk = arch.TRUNK if args.trunk is None else tuple(args.trunk.split(",")) if args.trunk else ()
-    net = arch.fixed_scale_init(
-        arch.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk, heads=args.heads))
-    arch.save_v5(net, model_path)
+    if args.model:
+        model_path = Path(args.model)
+    else:
+        trunk = arch.TRUNK if args.trunk is None else tuple(args.trunk.split(",")) if args.trunk else ()
+        net = arch.fixed_scale_init(
+            arch.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk, heads=args.heads))
+        arch.save_v5(net, model_path)
     # Compare against what the file means, not what the object in memory means:
     # load_v5 reconstructs the BatchNorms from their folded affine, which is the
     # same information the engine gets.
@@ -93,7 +100,7 @@ def main(argv=None):
     features, globals_value = write_positions(positions_path, args.positions, arch.PLANES,
                                               arch.GLOBALS)
     with torch.no_grad():
-        logits, value, score = net(features, globals_value)
+        logits, value, score = net(features, globals_value)[:3]
 
     rows = run_engine(args.runner, model_path, positions_path)
     if len(rows) != args.positions:
