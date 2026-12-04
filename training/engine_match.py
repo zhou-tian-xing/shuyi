@@ -17,6 +17,12 @@
 所以这里必然是两个进程，不能是一个进程里换开关。
 一个 512 visits 的搜索在 CPU 上要上百秒，所以这个工具实际要在有 CUDA 后端的机器
 上跑；本地 CPU 只够把流程走通。
+
+**必须带 `--vary-seed`。** 引擎的搜索是确定性的：同一个 seed、同一个局面，选点
+完全一样，而 seed 只从配置读。不带它的话 `--games 400` 是把同一局重放 400 遍
+（先手各一条），算出来的 Elo 只有一个样本。2026-12-04 的 400 局 `mixed vs
+winloss` 就是这么来的（200:0:200、平均目差正好 1.0），不是测量结果。修好之后
+同一条命令逐局换 seed、逐局重开进程，`distinct_games` 会在结果行里报出来。
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import argparse
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +138,16 @@ def main():
     parser.add_argument("--a", type=float, default=1.0)
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--json", default="", help="把结果写成 json（给排行榜/报告用）")
+    # 逐局打印：一局一行的 margin 和手数。汇总数字看不出“某一方从没赢过”这类
+    # 结构性问题，而那种结果必须能当场看见。
+    parser.add_argument("--verbose", action="store_true", help="每局打印 margin 和手数")
+    # 引擎的搜索是确定性的：同一个 seed、同一局面，选点一模一样。不换 seed 的话
+    # 400 局其实是同两条对局重放 400 遍（先手各一条），Elo 只有一个样本，而且
+    # 这个错误不会自己暴露——赢的那条一直赢，所以 --verbose 和这里的去重计数是
+    # 这个度量唯一的自检。换 seed 只能在启动时读配置，所以每局重启两个引擎。
+    parser.add_argument("--vary-seed", action="store_true",
+                        help="每局换一个 search.seed（重启引擎），否则整场比赛是同一局的重放")
+    parser.add_argument("--seed-base", type=int, default=1)
     # A CPU backend needs seconds per move; the default client timeout would fire
     # long before a 512-visit search finishes.
     parser.add_argument("--timeout", type=float, default=600.0)
@@ -140,46 +157,87 @@ def main():
         extra = [f"--config={cfg}"] if cfg else []
         return EngineProcess(args.engine, cwd=str(ROOT), args=extra)
 
+    def seeded_config(cfg, seed, directory):
+        """基础配置的副本 + 一行 search.seed。
+
+        引擎只为 `--config` 读一个文件，所以 seed 必须写进那份副本；空配置直接
+        写成只有 seed 的一行，其余键仍是引擎自己的默认值。
+        """
+        text = Path(cfg).read_text(encoding="utf-8") if cfg else ""
+        path = Path(directory) / f"seed_{seed}.cfg"
+        path.write_text(f"{text}\nsearch.seed = {seed}\n", encoding="utf-8")
+        return str(path)
+
+    def prepare(engine, name):
+        if args.ruleset:
+            engine.command(f"ruleset {args.ruleset}")
+        reply = engine.command(f"set_model {Path(args.model).resolve()}")
+        if not reply.ok:
+            raise SystemExit(f"set_model for {name} refused: {reply.text}")
+        backend = engine.command("set_backend cuda")
+        if not backend.ok:
+            print(f"note: {name} runs on the CPU backend ({backend.text})", flush=True)
+
     a_wins = b_wins = draws = 0
     margins = []
-    with spawn(args.config_a) as engine_a, spawn(args.config_b) as engine_b:
-        for name, engine in (("A", engine_a), ("B", engine_b)):
-            if args.ruleset:
-                engine.command(f"ruleset {args.ruleset}")
-            reply = engine.command(f"set_model {Path(args.model).resolve()}")
-            if not reply.ok:
-                raise SystemExit(f"set_model for {name} refused: {reply.text}")
-            backend = engine.command("set_backend cuda")
-            if not backend.ok:
-                print(f"note: {name} runs on the CPU backend ({backend.text})", flush=True)
-        for game in range(args.games):
-            a_is_red = game % 2 == 0
-            red, black = (engine_a, engine_b) if a_is_red else (engine_b, engine_a)
-            played = play_game(red, black, "A" if a_is_red else "B", args)
-            margins.append(played["margin"] if a_is_red else -played["margin"])
-            winner = played["winner"]
-            if winner == "draw":
-                draws += 1
-            elif (winner == "red") == a_is_red:
-                a_wins += 1
-            else:
-                b_wins += 1
-            done = game + 1
-            if done % 10 == 0 or done == args.games:
-                print(f"match {done}/{args.games} A={a_wins} B={b_wins} D={draws}", flush=True)
+    signatures = []
+
+    def play_one(engine_a, engine_b, game):
+        nonlocal a_wins, b_wins, draws
+        a_is_red = game % 2 == 0
+        red, black = (engine_a, engine_b) if a_is_red else (engine_b, engine_a)
+        played = play_game(red, black, "A" if a_is_red else "B", args)
+        margins.append(played["margin"] if a_is_red else -played["margin"])
+        signatures.append((played["margin"], played["plies"]))
+        winner = played["winner"]
+        if winner == "draw":
+            draws += 1
+        elif (winner == "red") == a_is_red:
+            a_wins += 1
+        else:
+            b_wins += 1
+        if args.verbose:
+            print(f"game {game + 1}: A={'red' if a_is_red else 'black'} "
+                  f"winner={winner} margin_a={margins[-1]:+.1f} plies={played['plies']}",
+                  flush=True)
+        done = game + 1
+        if done % 10 == 0 or done == args.games:
+            print(f"match {done}/{args.games} A={a_wins} B={b_wins} D={draws}", flush=True)
+
+    if args.vary_seed:
+        with tempfile.TemporaryDirectory() as tmp:
+            for game in range(args.games):
+                cfg_a = seeded_config(args.config_a, args.seed_base + 2 * game, tmp)
+                cfg_b = seeded_config(args.config_b, args.seed_base + 2 * game + 1, tmp)
+                with spawn(cfg_a) as engine_a, spawn(cfg_b) as engine_b:
+                    prepare(engine_a, "A")
+                    prepare(engine_b, "B")
+                    play_one(engine_a, engine_b, game)
+    else:
+        with spawn(args.config_a) as engine_a, spawn(args.config_b) as engine_b:
+            prepare(engine_a, "A")
+            prepare(engine_b, "B")
+            for game in range(args.games):
+                play_one(engine_a, engine_b, game)
 
     total = a_wins + b_wins + draws
     score_a = (a_wins + 0.5 * draws) / total if total else 0.0
     # Elo from the score; the standard error of a 400-game match is ~17 Elo, so
     # anything inside +-25 is a tie as far as this instrument can tell.
     elo = 400.0 * math.log10(score_a / (1.0 - score_a)) if 0.0 < score_a < 1.0 else float("inf")
-    print(f"score_a={score_a:.4f} elo={elo:+.1f}")
+    distinct = len(set(signatures))
+    print(f"score_a={score_a:.4f} elo={elo:+.1f} distinct_games={distinct}/{total}")
+    if distinct < 0.8 * total:
+        print(f"warn: {total} games produced only {distinct} distinct results; "
+              f"the search is deterministic and the seed was not varied "
+              f"(--vary-seed), so this is a {distinct}-game sample", flush=True)
     if args.json:
         Path(args.json).write_text(json.dumps({
             "a": args.config_a or "default", "b": args.config_b or "default",
             "model": Path(args.model).name, "games": total, "a_wins": a_wins,
             "b_wins": b_wins, "draws": draws, "score_a": score_a, "elo": elo,
             "visits": args.visits, "a_value": args.a, "ruleset": args.ruleset,
+            "vary_seed": args.vary_seed, "distinct_games": distinct,
             "mean_margin_a": sum(margins) / len(margins) if margins else 0.0,
         }, ensure_ascii=False, indent=1), encoding="utf-8")
 
