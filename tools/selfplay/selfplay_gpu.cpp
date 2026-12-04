@@ -164,6 +164,14 @@ struct Options {
     std::string utility = "winloss";   // winloss | mixed | score
     double utilityScore = 0.35;        // `mixed`: weight of the margin term
     double utilityScale = 3.0;         // points at which tanh(margin/scale) = 0.76
+    // `--mode match` 可以让 B 侧单独用一套效用。引擎的 `search.utility` 是启动
+    // 配置，所以“混合 vs 纯目差”这种比较只能在同一个进程里按边给参数：两边本来
+    // 就是同一份搜索代码，差别只有 edgeUtility 和 cpuct，而 cpuct 必须跟着 Q 的
+    // 量级走（score 模式的 Q 是目差/scale，用 1.5 会把访问摊平）。空/负数 = 与 A 相同。
+    std::string utilityB;              // winloss | mixed | score (empty = same as A)
+    double utilityScoreB = -1.0;       // <0 = same as A
+    double utilityScaleB = 0.0;        // <=0 = same as A
+    double cpuctB = 0.0;               // <=0 = same as A
     // Per-generation A for self-play.  A game played at A teaches the network
     // what a game at that A looks like; relabelling a game played at 0.5 can
     // only fake the other points.  A group takes one value each (a group shares
@@ -224,6 +232,10 @@ void usage() {
         << "  --temp T / --temp-moves N   self-play temperature schedule\n"
         << "  --noise W / --dirichlet A   Dirichlet root noise\n"
         << "  --cpuct C            PUCT constant\n"
+        << "  --utility M / --utility-score F / --utility-scale S\n"
+        << "                       what an edge is ranked by: winloss | mixed | score\n"
+        << "  --utility-b M / --utility-score-b F / --utility-scale-b S / --cpuct-b C\n"
+        << "                       side B's own set in --mode match (default: A's)\n"
         << "  --surprise-weight W  share of the write budget spread by policy surprise\n"
         << "                       (0 = one row per position, 0.5 = KataGo default)\n"
         << "  --oneply-temp T      softmax temperature for oneply targets\n"
@@ -313,6 +325,19 @@ bool parse(int argc, char** argv, Options& o) {
             o.utilityScore = std::stod(next("--utility-score"));
         } else if (arg == "--utility-scale") {
             o.utilityScale = std::stod(next("--utility-scale"));
+        } else if (arg == "--utility-b") {
+            o.utilityB = next("--utility-b");
+            if (o.utilityB != "winloss" && o.utilityB != "mixed" && o.utilityB != "score") {
+                std::fprintf(stderr, "--utility-b must be winloss, mixed or score");
+                std::fputc(10, stderr);
+                return 2;
+            }
+        } else if (arg == "--utility-score-b") {
+            o.utilityScoreB = std::stod(next("--utility-score-b"));
+        } else if (arg == "--utility-scale-b") {
+            o.utilityScaleB = std::stod(next("--utility-scale-b"));
+        } else if (arg == "--cpuct-b") {
+            o.cpuctB = std::stod(next("--cpuct-b"));
         } else if (arg == "--cpuct") {
             o.cpuct = std::stod(next("--cpuct"));
         } else if (arg == "--komi") {
@@ -1705,6 +1730,23 @@ int runOneply(Evaluator& evaluator, const Options& o) {
 int runMatch(Evaluator& evaluator, const Options& o) {
     const auto started = std::chrono::steady_clock::now();
     Scratch scratch;
+    // B 侧那套效用只影响 edgeUtility 和 cpuct，两者都从 Options 读，所以这里做
+    // 一份只改这三项的副本，tick 按边取。其余（visits、noise、温度、komi）两边
+    // 必须一样，否则比的就不是效用了。
+    Options oB = o;
+    if (!o.utilityB.empty()) oB.utility = o.utilityB;
+    if (o.utilityScoreB >= 0.0) oB.utilityScore = o.utilityScoreB;
+    if (o.utilityScaleB > 0.0) oB.utilityScale = o.utilityScaleB;
+    if (o.cpuctB > 0.0) oB.cpuct = o.cpuctB;
+    const bool perSideUtility = oB.utility != o.utility || oB.utilityScore != o.utilityScore ||
+                                oB.utilityScale != o.utilityScale || oB.cpuct != o.cpuct;
+    if (perSideUtility) {
+        std::printf("utility A=%s (score %.3f at %.1f pts, cpuct %.2f) "
+                    "B=%s (score %.3f at %.1f pts, cpuct %.2f)\n",
+                    o.utility.c_str(), o.utilityScore, o.utilityScale, o.cpuct,
+                    oB.utility.c_str(), oB.utilityScore, oB.utilityScale, oB.cpuct);
+        std::fflush(stdout);
+    }
     int aWins = 0;
     int bWins = 0;
     int draws = 0;
@@ -1751,8 +1793,11 @@ int runMatch(Evaluator& evaluator, const Options& o) {
             }
             for (int side = 0; side < 2; ++side) {
                 const int budget = side == 0 ? o.visits : budgetB;
+                // side 0 是 A、1 是 B（由上面 aToMove 分组，跟随 A/B 而不是颜色），
+                // 所以 B 侧的效用和 cpuct 只作用在 B 要走的那一半局面上。
+                const Options& sideOptions = side == 0 ? o : oB;
                 for (int visit = 0; visit < budget; ++visit) {
-                    tick(evaluator, games, group[side], scratch, o);
+                    tick(evaluator, games, group[side], scratch, sideOptions);
                 }
             }
             for (int g : active) {
@@ -1800,14 +1845,20 @@ int runMatch(Evaluator& evaluator, const Options& o) {
             std::filesystem::path(o.jsonOut).parent_path(), ec);
         std::FILE* f = fopenUtf8(o.jsonOut, "w");
         if (f) {
+            // 效用写进报告：同一份 json 既能进排行榜，也说得清这一局比的是什么。
             std::fprintf(f,
                          "{\"a\": \"%s\", \"b\": \"%s\", \"games\": %d, \"a_wins\": %d, "
                          "\"b_wins\": %d, \"draws\": %d, \"score_a\": %.6f, \"komi\": %.17g, "
                          "\"visits\": %d, \"visits_b\": %d, \"ruleset\": \"%s\", "
-                         "\"seed\": %llu, \"seconds\": %.1f}\n",
+                         "\"seed\": %llu, \"seconds\": %.1f, "
+                         "\"utility\": \"%s\", \"utility_b\": \"%s\", "
+                         "\"utility_score\": %.6f, \"utility_score_b\": %.6f, "
+                         "\"cpuct\": %.6f, \"cpuct_b\": %.6f}\n",
                          o.nameA.c_str(), o.nameB.c_str(), o.games, aWins, bWins, draws, score,
                          o.komi, o.visits, o.visitsB > 0 ? o.visitsB : o.visits, rulesetName(o.ruleset),
-                         static_cast<unsigned long long>(o.seed), seconds);
+                         static_cast<unsigned long long>(o.seed), seconds,
+                         o.utility.c_str(), oB.utility.c_str(), o.utilityScore, oB.utilityScore,
+                         o.cpuct, oB.cpuct);
             std::fclose(f);
         }
     }
