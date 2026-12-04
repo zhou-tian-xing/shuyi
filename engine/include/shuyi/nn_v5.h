@@ -36,6 +36,7 @@ struct NbtftScratch {
     std::vector<float> attended;     // [kCells * channels]
     std::vector<float> head;         // one block's working set
     std::vector<float> valueMap;     // [valueChannels * kCells]
+    std::vector<float> cellMass;     // [kCells], format 5 heads only
     std::vector<float> trunk;        // trunk output [channels * kCells]
     std::vector<float> planes;       // encoded input planes
     std::vector<float> globals;      // encoded global features
@@ -88,6 +89,10 @@ struct NbtftWeights {
     std::vector<float> polScale, polBias, polCellW, polCellB, polGlobW, polGlobB;
     std::vector<float> polMixScale, polMixBias, polOutW, polOutB, polDigitW, polDigitB;
     std::vector<float> valScale, valBias, valConvW, valConvB;
+    // 1 = mean pooling only (format 6), 5 = the mean/max/min/std/policy-weighted
+    // head that format 5 wrote.  Both are readable; only 1 is written now.
+    int valuePools = 1;
+    std::vector<float> valZnScale, valZnBias;   // empty unless valuePools == 5
     std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
 };
 
@@ -184,6 +189,11 @@ private:
     std::vector<float> policyDigitW_, policyDigitB_;
     std::vector<float> valueScale_, valueBias_;
     std::vector<float> valueConvW_, valueConvB_;
+    // Which value head this file carries, and the folded affine that only the
+    // five-pool one had.  Reading both formats is what keeps the leaderboard's
+    // older models playable after the head changed.
+    int valuePools_ = 1;
+    std::vector<float> valueZnScale_, valueZnBias_;
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;
     std::vector<float> valueScoreW_, valueScoreB_;

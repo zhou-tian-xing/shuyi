@@ -23,8 +23,12 @@ namespace {
 // thing that reads correctly until the day someone adds a block.
 constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
 // 6 dropped the value head's five pools and the folded BatchNorm over them for
-// KataGo's mean pool; the byte layout changed, so a 5 cannot be read as a 6.
-constexpr std::uint32_t kVersion5 = 6;
+// KataGo's mean pool.  Both layouts are read: a 5 runs the head it was trained
+// with (the buffers below keep its pools), and only 6 is written.
+constexpr std::uint32_t kVersionMeanPool = 6;
+constexpr std::uint32_t kVersionFivePool = 5;
+// Pools in the five-pool head: mean, max, min, std, policy-weighted mean.
+constexpr int kValuePoolsFive = 5;
 constexpr std::uint32_t kFlagScoreHead = 1u << 0;
 constexpr std::uint32_t kFlagOwnership = 1u << 1;
 constexpr std::uint8_t kKindNbt = 0;
@@ -173,10 +177,11 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "truncated header: " + path;
         return false;
     }
-    if (version != kVersion5) {
+    if (version != kVersionMeanPool && version != kVersionFivePool) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
+    valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
     if (features != kFeatureVersion) {
         if (error) *error = "unsupported feature layout " + std::to_string(features);
         return false;
@@ -287,7 +292,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     const int P = kPolicyChannelsV5;
     const int V = kValueChannelsV5;
     const int H = kValueHiddenV5;
-    const int poolWidth = V + globals_;
+    const int poolWidth = valuePools_ * V + globals_;
     readFloats(policyScale_, C);
     readFloats(policyBias_, C);
     readFloats(policyCellW_, static_cast<std::size_t>(P) * C);
@@ -304,6 +309,10 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(valueBias_, C);
     readFloats(valueConvW_, static_cast<std::size_t>(V) * C);
     readFloats(valueConvB_, V);
+    if (valuePools_ > 1) {
+        readFloats(valueZnScale_, poolWidth);
+        readFloats(valueZnBias_, poolWidth);
+    }
     readFloats(valueFc1W_, static_cast<std::size_t>(H) * poolWidth);
     readFloats(valueFc1B_, H);
     readFloats(valueOutW_, H);
@@ -375,6 +384,8 @@ NbtftWeights NbtftNet::weights() const {
     out.polDigitW = policyDigitW_; out.polDigitB = policyDigitB_;
     out.valScale = valueScale_; out.valBias = valueBias_;
     out.valConvW = valueConvW_; out.valConvB = valueConvB_;
+    out.valuePools = valuePools_;
+    out.valZnScale = valueZnScale_; out.valZnBias = valueZnBias_;
     out.valFc1W = valueFc1W_; out.valFc1B = valueFc1B_;
     out.valOutW = valueOutW_; out.valOutB = valueOutB_;
     out.valScoreW = valueScoreW_; out.valScoreB = valueScoreB_;
@@ -642,15 +653,60 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     // answers "what is the sharpest corner of this board", so the search
     // averaged children whose corners disagreed instead of children whose
     // positions did.
-    const int zn = kValueChannels + globals_;
-    std::array<float, kValueChannelsV5 + kResGlobalFeatures> z{};
-    for (int oc = 0; oc < kValueChannels; ++oc) {
-        const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
-        float sum = 0.0f;
-        for (int i = 0; i < kPlane; ++i) sum += row[i];
-        z[oc] = sum / static_cast<float>(kPlane);
+    const int zn = valuePools_ * kValueChannels + globals_;
+    std::array<float, kValuePoolsFive * kValueChannelsV5 + kResGlobalFeatures> z{};
+    if (valuePools_ == 1) {
+        for (int oc = 0; oc < kValueChannels; ++oc) {
+            const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
+            float sum = 0.0f;
+            for (int i = 0; i < kPlane; ++i) sum += row[i];
+            z[oc] = sum / static_cast<float>(kPlane);
+        }
+    } else {
+        // Format 5: the head this model was trained with.  Reproduced exactly so
+        // an old file still plays at the strength it was rated at.
+        s.cellMass.resize(kPlane);
+        for (int c = 0; c < kPlane; ++c) s.cellMass[c] = 0.0f;
+        for (int d = 0; d < 9; ++d) {
+            const float* row = perCell.data() + static_cast<std::size_t>(d) * kPlane;
+            for (int c = 0; c < kPlane; ++c) s.cellMass[c] += row[c];
+        }
+        float massPeak = s.cellMass[0];
+        for (int c = 1; c < kPlane; ++c) massPeak = std::max(massPeak, s.cellMass[c]);
+        float massTotal = 0.0f;
+        for (int c = 0; c < kPlane; ++c) {
+            s.cellMass[c] = std::exp(s.cellMass[c] - massPeak);
+            massTotal += s.cellMass[c];
+        }
+        for (int c = 0; c < kPlane; ++c) s.cellMass[c] /= massTotal;
+        for (int oc = 0; oc < kValueChannels; ++oc) {
+            const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
+            float sum = 0.0f, big = row[0], small = row[0], acc = 0.0f;
+            for (int i = 0; i < kPlane; ++i) {
+                sum += row[i];
+                big = std::max(big, row[i]);
+                small = std::min(small, row[i]);
+                acc += s.cellMass[i] * row[i];
+            }
+            const float average = sum / static_cast<float>(kPlane);
+            float variance = 0.0f;
+            for (int i = 0; i < kPlane; ++i) {
+                const float dd = row[i] - average;
+                variance += dd * dd;
+            }
+            z[oc] = average;
+            z[kValueChannels + oc] = big;
+            z[2 * kValueChannels + oc] = small;
+            z[3 * kValueChannels + oc] = std::sqrt(variance / static_cast<float>(kPlane));
+            z[4 * kValueChannels + oc] = acc;
+        }
     }
-    for (int g = 0; g < globals_; ++g) z[kValueChannels + g] = globals[g];
+    for (int g = 0; g < globals_; ++g) z[valuePools_ * kValueChannels + g] = globals[g];
+    if (valuePools_ > 1) {
+        // The folded affine covered the whole width, globals included; applying
+        // it to the pools only would move every format-5 model's value.
+        for (int i = 0; i < zn; ++i) z[i] = z[i] * valueZnScale_[i] + valueZnBias_[i];
+    }
     std::array<float, kValueHiddenV5> hidden{};
     for (int h = 0; h < kValueHiddenV5; ++h) {
         float sum = valueFc1B_[h];

@@ -137,7 +137,8 @@ int main(int argc, char** argv) {
         {
             const shuyi::NbtftWeights w = cpu.weights();
             const int vc = 128;
-            const int width = vc + globals;
+            const int pools = w.valuePools;   // 6 = mean only, 5 = the old head
+            const int width = pools * vc + globals;
             const int channels = cpu.channels();
             std::vector<float> z(static_cast<std::size_t>(batch) * width);
             gpu.zOutput(x.data(), g.data(), batch, z.data());
@@ -156,16 +157,40 @@ int main(int argc, char** argv) {
                     vmap[static_cast<std::size_t>(c) * shuyi::kCells + i] = sum;
                 }
             }
-            // The head pools the mean only (KataGo's shape), so there is one
-            // pool to compare against the device vector, not four.
+            // Compare the pools the device produced against the same pools
+            // recomputed here.  Format 6 has one (the mean); format 5 has five
+            // and applies its folded affine over the whole width.
             float poolDiff = 0.0f;
             for (int c = 0; c < vc; ++c) {
                 const float* row = vmap.data() + static_cast<std::size_t>(c) * shuyi::kCells;
-                float sum = 0.0f;
-                for (int i = 0; i < shuyi::kCells; ++i) sum += row[i];
-                poolDiff = std::max(poolDiff, std::fabs(z[c] - sum / shuyi::kCells));
+                float sum = 0.0f, peak = row[0], trough = row[0];
+                for (int i = 0; i < shuyi::kCells; ++i) {
+                    sum += row[i];
+                    peak = std::max(peak, row[i]);
+                    trough = std::min(trough, row[i]);
+                }
+                const float mean = sum / shuyi::kCells;
+                // Format 5 wrote the pools through a folded affine whose scale
+                // reached ~100 on this model, so comparing raw pools to the
+                // device vector would report that scale as the error.
+                const auto want = [&](int slot, float raw) {
+                    return pools == 1 ? raw
+                                      : raw * w.valZnScale[slot * vc + c] +
+                                            w.valZnBias[slot * vc + c];
+                };
+                poolDiff = std::max(poolDiff, std::fabs(z[c] - want(0, mean)));
+                if (pools == 1) continue;
+                float variance = 0.0f;
+                for (int i = 0; i < shuyi::kCells; ++i) {
+                    const float d = row[i] - mean;
+                    variance += d * d;
+                }
+                const float spread = std::sqrt(variance / shuyi::kCells);
+                poolDiff = std::max(poolDiff, std::fabs(z[vc + c] - want(1, peak)));
+                poolDiff = std::max(poolDiff, std::fabs(z[2 * vc + c] - want(2, trough)));
+                poolDiff = std::max(poolDiff, std::fabs(z[3 * vc + c] - want(3, spread)));
             }
-            std::printf("  pool diff: mean %.3e", poolDiff);
+            std::printf("  pool diff (%d pools): %.3e", pools, poolDiff);
             std::printf("%c", 10);
             float mlpDiff = 0.0f;
             for (int b = 0; b < batch; ++b) {
