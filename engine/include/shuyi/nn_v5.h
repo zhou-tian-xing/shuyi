@@ -36,7 +36,6 @@ struct NbtftScratch {
     std::vector<float> attended;     // [kCells * channels]
     std::vector<float> head;         // one block's working set
     std::vector<float> valueMap;     // [valueChannels * kCells]
-    std::vector<float> cellMass;     // [kCells]
     std::vector<float> trunk;        // trunk output [channels * kCells]
     std::vector<float> planes;       // encoded input planes
     std::vector<float> globals;      // encoded global features
@@ -88,7 +87,7 @@ struct NbtftWeights {
     std::vector<Attn> attn;
     std::vector<float> polScale, polBias, polCellW, polCellB, polGlobW, polGlobB;
     std::vector<float> polMixScale, polMixBias, polOutW, polOutB, polDigitW, polDigitB;
-    std::vector<float> valScale, valBias, valConvW, valConvB, valZnScale, valZnBias;
+    std::vector<float> valScale, valBias, valConvW, valConvB;
     std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
 };
 
@@ -185,7 +184,6 @@ private:
     std::vector<float> policyDigitW_, policyDigitB_;
     std::vector<float> valueScale_, valueBias_;
     std::vector<float> valueConvW_, valueConvB_;
-    std::vector<float> valueZnScale_, valueZnBias_;
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;
     std::vector<float> valueScoreW_, valueScoreB_;

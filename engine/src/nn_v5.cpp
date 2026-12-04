@@ -22,7 +22,9 @@ namespace {
 // SHUYINN5.  Fixed 48-byte header: a variable-length block list is the kind of
 // thing that reads correctly until the day someone adds a block.
 constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
-constexpr std::uint32_t kVersion5 = 5;
+// 6 dropped the value head's five pools and the folded BatchNorm over them for
+// KataGo's mean pool; the byte layout changed, so a 5 cannot be read as a 6.
+constexpr std::uint32_t kVersion5 = 6;
 constexpr std::uint32_t kFlagScoreHead = 1u << 0;
 constexpr std::uint32_t kFlagOwnership = 1u << 1;
 constexpr std::uint8_t kKindNbt = 0;
@@ -39,7 +41,6 @@ constexpr int kRelWidth = 17;   // 9 rows + 9 rows - 1
 constexpr int kPolicyChannelsV5 = 64;
 constexpr int kValueChannelsV5 = 128;
 constexpr int kValueHiddenV5 = 128;
-constexpr int kValuePoolsV5 = 5;
 constexpr int kOwnClassesV5 = 19;
 constexpr int kStemKernelMax = 9;
 
@@ -286,7 +287,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     const int P = kPolicyChannelsV5;
     const int V = kValueChannelsV5;
     const int H = kValueHiddenV5;
-    const int poolWidth = kValuePoolsV5 * V + globals_;
+    const int poolWidth = V + globals_;
     readFloats(policyScale_, C);
     readFloats(policyBias_, C);
     readFloats(policyCellW_, static_cast<std::size_t>(P) * C);
@@ -303,8 +304,6 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(valueBias_, C);
     readFloats(valueConvW_, static_cast<std::size_t>(V) * C);
     readFloats(valueConvB_, V);
-    readFloats(valueZnScale_, poolWidth);
-    readFloats(valueZnBias_, poolWidth);
     readFloats(valueFc1W_, static_cast<std::size_t>(H) * poolWidth);
     readFloats(valueFc1B_, H);
     readFloats(valueOutW_, H);
@@ -376,7 +375,6 @@ NbtftWeights NbtftNet::weights() const {
     out.polDigitW = policyDigitW_; out.polDigitB = policyDigitB_;
     out.valScale = valueScale_; out.valBias = valueBias_;
     out.valConvW = valueConvW_; out.valConvB = valueConvB_;
-    out.valZnScale = valueZnScale_; out.valZnBias = valueZnBias_;
     out.valFc1W = valueFc1W_; out.valFc1B = valueFc1B_;
     out.valOutW = valueOutW_; out.valOutB = valueOutB_;
     out.valScoreW = valueScoreW_; out.valScoreB = valueScoreB_;
@@ -621,14 +619,9 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
         }
         digit[d] = bias;
     }
-    s.cellMass.resize(kPlane);
-    for (int c = 0; c < kPlane; ++c) s.cellMass[c] = 0.0f;
     for (int d = 0; d < 9; ++d) {
         const float* row = perCell.data() + static_cast<std::size_t>(d) * kPlane;
-        for (int c = 0; c < kPlane; ++c) {
-            out.policy[c * 9 + d] = row[c] + digit[d];
-            s.cellMass[c] += row[c];
-        }
+        for (int c = 0; c < kPlane; ++c) out.policy[c * 9 + d] = row[c] + digit[d];
     }
 
     // ---- value head --------------------------------------------------------
@@ -643,52 +636,21 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     conv1x1(s.b.data(), C, kValueChannels, valueConvW_.data(), valueConvB_.data(),
             s.valueMap.data());
 
-    std::array<float, kValueChannels> mean{};
-    std::array<float, kValueChannels> peak{};
-    std::array<float, kValueChannels> trough{};
-    std::array<float, kValueChannels> spread{};
-    std::array<float, kValueChannels> weighted{};
-    float massPeak = s.cellMass[0];
-    for (int c = 1; c < kPlane; ++c) massPeak = std::max(massPeak, s.cellMass[c]);
-    float massTotal = 0.0f;
-    for (int c = 0; c < kPlane; ++c) {
-        s.cellMass[c] = std::exp(s.cellMass[c] - massPeak);
-        massTotal += s.cellMass[c];
-    }
-    for (int c = 0; c < kPlane; ++c) s.cellMass[c] /= massTotal;
+    // Mean pool, then the globals: KataGo's head.  The five pools this replaced
+    // (max, min, std and a policy-weighted mean on top of the mean) made 84% of
+    // the child-value variance on a measured position -- a max over 81 cells
+    // answers "what is the sharpest corner of this board", so the search
+    // averaged children whose corners disagreed instead of children whose
+    // positions did.
+    const int zn = kValueChannels + globals_;
+    std::array<float, kValueChannelsV5 + kResGlobalFeatures> z{};
     for (int oc = 0; oc < kValueChannels; ++oc) {
         const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
-        float sum = 0.0f, big = row[0], small = row[0], acc = 0.0f;
-        for (int i = 0; i < kPlane; ++i) {
-            sum += row[i];
-            big = std::max(big, row[i]);
-            small = std::min(small, row[i]);
-            acc += s.cellMass[i] * row[i];
-        }
-        const float average = sum / static_cast<float>(kPlane);
-        float variance = 0.0f;
-        for (int i = 0; i < kPlane; ++i) {
-            const float d = row[i] - average;
-            variance += d * d;
-        }
-        mean[oc] = average;
-        peak[oc] = big;
-        trough[oc] = small;
-        spread[oc] = std::sqrt(variance / static_cast<float>(kPlane));
-        weighted[oc] = acc;
+        float sum = 0.0f;
+        for (int i = 0; i < kPlane; ++i) sum += row[i];
+        z[oc] = sum / static_cast<float>(kPlane);
     }
-    // mean / max / min / std, then the policy-weighted mean, then the globals.
-    const int zn = kValuePoolsV5 * kValueChannels + globals_;
-    std::array<float, kValuePoolsV5 * kValueChannelsV5 + kResGlobalFeatures> z{};
-    for (int i = 0; i < kValueChannels; ++i) {
-        z[i] = mean[i];
-        z[kValueChannels + i] = peak[i];
-        z[2 * kValueChannels + i] = trough[i];
-        z[3 * kValueChannels + i] = spread[i];
-        z[4 * kValueChannels + i] = weighted[i];
-    }
-    for (int g = 0; g < globals_; ++g) z[5 * kValueChannels + g] = globals[g];
-    for (int i = 0; i < zn; ++i) z[i] = z[i] * valueZnScale_[i] + valueZnBias_[i];
+    for (int g = 0; g < globals_; ++g) z[kValueChannels + g] = globals[g];
     std::array<float, kValueHiddenV5> hidden{};
     for (int h = 0; h < kValueHiddenV5; ++h) {
         float sum = valueFc1B_[h];

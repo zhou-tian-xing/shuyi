@@ -50,10 +50,10 @@ HEADS = 8
 POLICY_CHANNELS = 64
 VALUE_CHANNELS = 128
 VALUE_HIDDEN = 128
-# mean / max / min / std / policy-weighted.  Go's value head pools mean,
-# mean*area and max; min and std cost nothing on 81 cells and describe the
-# dispersion that "is this board settled" actually depends on.
-VALUE_POOLS = 5
+# The value head's width: one pooled number per value channel, plus the globals.
+# It used to be five pools wide (mean / max / min / std / policy-weighted); see
+# ValueHead for why that went away.
+VALUE_WIDTH = VALUE_CHANNELS + GLOBALS
 # 0 = empty, 1..9 = the mover's stone with that number, 10..18 = the opponent's.
 OWN_CLASSES = 19
 
@@ -160,8 +160,7 @@ class PolicyHead(nn.Module):
     pooled vector straight onto the output logits makes the global context a
     constant offset per digit -- it can never change *which cell* is preferred.
     Go's policy head normalises and activates after combining the two, and that
-    non-linearity is the interaction.  The head also returns the per-cell mass,
-    because the value head pools with it.
+    non-linearity is the interaction.
     """
 
     def __init__(self, channels, globals_=GLOBALS):
@@ -181,46 +180,40 @@ class PolicyHead(nn.Module):
         # The digit bias is the same on every cell; it is what lets A move the
         # digit preference without moving the cell preference.
         out = per_cell.permute(0, 2, 3, 1) + self.digit_bias(global_features)[:, None, None, :]
-        return out.reshape(out.shape[0], POLICY), per_cell.sum(dim=1).flatten(1)
+        return out.reshape(out.shape[0], POLICY)
 
 
 class ValueHead(nn.Module):
-    """Five pools of a 128-channel map, not the average of one channel.
+    """Mean pool of a 128-channel map, then the globals, then two linears.
 
-    mean / max / min / std / policy-weighted.  Go's head pools mean, mean*area
-    and max on 32 channels (96 wide); ours is 664 wide on a 256-channel trunk,
-    which is wider than b6c96 and in the same league as the external model's
-    2880 without paying for 15 pools on a 9x9 board.
+    This is KataGo's head: conv to a few dozen channels, average over the board,
+    concatenate the global vector, and read the value off a small MLP.  It
+    replaces a head that pooled mean / max / min / std / policy-weighted through
+    a folded BatchNorm.  Measured on one position and its children, freezing
+    those four extra pools removed 84% of the child-value variance (0.237 ->
+    0.037): a max or a min over 81 cells answers "what is the sharpest corner of
+    this board", so a search that averages children built from different noisy
+    corners gets a number that moves for reasons the position does not.  A value
+    head has to summarise the position, not describe its dispersion.
 
-    The last one is the interesting add: it weights cells by where the policy
-    intends to play, the cheapest way to let the network express "this cell
-    matters more" without an attention pool.
+    The globals stay in.  KataGo concatenates its global features into this head
+    too, and they are the only path by which A reaches the value without going
+    through 51 layers first.
     """
 
     def __init__(self, channels, globals_=GLOBALS, value_channels=VALUE_CHANNELS):
         super().__init__()
         self.bn = nn.BatchNorm2d(channels)
         self.conv = nn.Conv2d(channels, value_channels, 1, bias=True)
-        width = VALUE_POOLS * value_channels + globals_
-        # The pools have wildly different scales (a max over 81 cells versus a
-        # mean).  Without this the fresh net starts at sigmoid(-7) and the head
-        # has no gradient to climb out with.
-        self.zn = nn.BatchNorm1d(width)
+        width = value_channels + globals_
         self.fc1 = nn.Linear(width, VALUE_HIDDEN)
         self.out = nn.Linear(VALUE_HIDDEN, 1)
         self.score = nn.Linear(VALUE_HIDDEN, 1)
 
-    def forward(self, h, global_features, cell_mass):
-        v = self.conv(F.mish(self.bn(h)))                      # [B,V,9,9]
-        flat = v.flatten(2)
-        mean = flat.mean(dim=2)
-        peak = flat.max(dim=2).values
-        trough = flat.min(dim=2).values
-        spread = flat.std(dim=2, unbiased=False)
-        weights = torch.softmax(cell_mass, dim=1)              # [B,81]
-        weighted = torch.bmm(flat, weights.unsqueeze(2)).squeeze(2)
-        z = torch.cat([mean, peak, trough, spread, weighted, global_features], dim=1)
-        z = F.mish(self.fc1(self.zn(z)))
+    def forward(self, h, global_features):
+        v = self.conv(F.mish(self.bn(h)))                       # [B,V,9,9]
+        pooled = v.flatten(2).mean(dim=2)                       # [B,V]
+        z = F.mish(self.fc1(torch.cat([pooled, global_features], dim=1)))
         return torch.sigmoid(self.out(z)).squeeze(1), torch.tanh(self.score(z)).squeeze(1)
 
 
@@ -294,8 +287,8 @@ class NbtftNet(nn.Module):
 
     def forward(self, x, global_features):
         h = self.trunk_features(x, global_features)
-        logits, cell_mass = self.policy_head(h, global_features)
-        value, score = self.value_head(h, global_features, cell_mass)
+        logits = self.policy_head(h, global_features)
+        value, score = self.value_head(h, global_features)
         return logits, value, score, self.ownership_head(h)
 
 
@@ -395,7 +388,7 @@ def macs_per_eval(model):
 # the whole reason the inference path has no norm layers there; the LayerNorms in
 # the attention blocks are written raw because nothing can fold them.
 HEADER_SIZE = 48
-VERSION = 5
+VERSION = 6
 KIND_NBT = 0
 KIND_ATTENTION = 2
 FLAG_SCORE = 1
@@ -461,9 +454,6 @@ def v5_tensors(model):
     yield "value.bn.bias", _flat(bias)
     yield "value.conv", _flat(value.conv.weight)
     yield "value.conv.bias", _flat(value.conv.bias)
-    scale, bias = _affine(value.zn)
-    yield "value.zn.scale", _flat(scale)
-    yield "value.zn.bias", _flat(bias)
     yield "value.fc1", _flat(value.fc1.weight)
     yield "value.fc1.bias", _flat(value.fc1.bias)
     yield "value.out", _flat(value.out.weight)
@@ -525,7 +515,7 @@ def load_v5(path, model=None):
     (version, planes, globals_, channels, mid, blocks, attention, kinds) = \
         struct.unpack_from("<IIIIIIII", raw, 8)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
-    if version != VERSION or planes != PLANES or globals_ != GLOBALS:
+    if version not in (VERSION, 5) or planes != PLANES or globals_ != GLOBALS:
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != FEATURE_VERSION:
         raise ValueError(f"unsupported feature layout {features}")
@@ -590,9 +580,18 @@ def load_v5(path, model=None):
         unfold_bn(value.bn)
         put(value.conv.weight)
         put(value.conv.bias)
-        unfold_bn(value.zn)
-        put(value.fc1.weight)
-        put(value.fc1.bias)
+        if version == 5:
+            # The old head: five pools of VALUE_CHANNELS plus the globals, with a
+            # folded BatchNorm over that vector.  Read past it and leave the new
+            # head at its initialisation -- the trunk, policy and ownership
+            # tensors are unchanged, which is what makes a warm start from an
+            # older generation worth doing.
+            old_width = 5 * VALUE_CHANNELS + GLOBALS
+            take(2 * old_width)
+            take(VALUE_HIDDEN * old_width + VALUE_HIDDEN)
+        else:
+            put(value.fc1.weight)
+            put(value.fc1.bias)
         put(value.out.weight)
         put(value.out.bias)
         put(value.score.weight)

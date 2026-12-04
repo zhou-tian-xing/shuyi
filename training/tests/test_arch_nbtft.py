@@ -51,9 +51,11 @@ def test_forward_matches_the_trainer_contract():
 def test_the_score_head_rides_on_the_shared_value_hidden_layer():
     net = small()
     assert net.value_head.out.in_features == net.value_head.score.in_features
-    # mean / max / min / std / policy-weighted, then the globals.
+    # One mean-pooled number per value channel, then the globals: the head is
+    # KataGo's shape, and a second pool would be a different architecture.
+    assert not hasattr(net.value_head, "zn")
     assert net.value_head.fc1.in_features == \
-        arch.VALUE_POOLS * arch.VALUE_CHANNELS + arch.GLOBALS
+        arch.VALUE_CHANNELS + arch.GLOBALS
 
 
 def test_relative_bias_indexes_row_and_column_offsets():
