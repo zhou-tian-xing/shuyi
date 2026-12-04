@@ -42,9 +42,13 @@ PLAY_GROUPS="${PLAY_GROUPS:-16}"   # 16 与 32 实测相同，16 就够喂满
 # 同一个 run 同时只许有一个循环：重复启动会让两个实例抢同一个 shard 路径，把
 # 一代的语料写花，而且两边都会以为自己该训练。（实测踩过一次。）
 LOCK="$RUN/.chain.lock"
+# LOG 在下面才定义，但这条 exit 分支在它前面——`set -u` 下 $LOG 未定义会直接
+# 报 "unbound variable" 退出，本来是"另一个链已经在跑"的正常拒绝，却变成一行
+# 看不懂的错误（2026-12-04 重排链条时踩到）。这里就地给出兜底。
 exec 9>"$LOCK"
 if ! flock -n 9; then
-    echo "[$(date '+%F %T')] another chain already holds $LOCK, exiting" | tee -a "$LOG"
+    echo "[$(date '+%F %T')] another chain already holds $LOCK, exiting" \
+        | tee -a "${LOG:-$RUN/chain.log}"
     exit 0
 fi
 ARENA_GAMES="${ARENA_GAMES:-400}"
