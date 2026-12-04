@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         {
             const shuyi::NbtftWeights w = cpu.weights();
             const int vc = 128;
-            const int width = 5 * vc + globals;
+            const int width = vc + globals;
             const int channels = cpu.channels();
             std::vector<float> z(static_cast<std::size_t>(batch) * width);
             gpu.zOutput(x.data(), g.data(), batch, z.data());
@@ -156,32 +156,17 @@ int main(int argc, char** argv) {
                     vmap[static_cast<std::size_t>(c) * shuyi::kCells + i] = sum;
                 }
             }
-            float blockDiff[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            // The head pools the mean only (KataGo's shape), so there is one
+            // pool to compare against the device vector, not four.
+            float poolDiff = 0.0f;
             for (int c = 0; c < vc; ++c) {
                 const float* row = vmap.data() + static_cast<std::size_t>(c) * shuyi::kCells;
-                float sum = 0.0f, peak = row[0], trough = row[0];
-                for (int i = 0; i < shuyi::kCells; ++i) {
-                    sum += row[i];
-                    peak = std::max(peak, row[i]);
-                    trough = std::min(trough, row[i]);
-                }
-                const float mean = sum / shuyi::kCells;
-                float variance = 0.0f;
-                for (int i = 0; i < shuyi::kCells; ++i) {
-                    const float d = row[i] - mean;
-                    variance += d * d;
-                }
-                const float spread = std::sqrt(variance / shuyi::kCells);
-                const float cpuPools[4] = {mean, peak, trough, spread};
-                for (int block = 0; block < 4; ++block) {
-                    const float want = cpuPools[block] * w.valZnScale[block * vc + c] +
-                                       w.valZnBias[block * vc + c];
-                    blockDiff[block] = std::max(blockDiff[block],
-                                                std::fabs(z[block * vc + c] - want));
-                }
+                float sum = 0.0f;
+                for (int i = 0; i < shuyi::kCells; ++i) sum += row[i];
+                poolDiff = std::max(poolDiff, std::fabs(z[c] - sum / shuyi::kCells));
             }
-            std::printf("  pool diffs: mean %.3e max %.3e min %.3e std %.3e\n", blockDiff[0],
-                        blockDiff[1], blockDiff[2], blockDiff[3]);
+            std::printf("  pool diff: mean %.3e", poolDiff);
+            std::printf("%c", 10);
             float mlpDiff = 0.0f;
             for (int b = 0; b < batch; ++b) {
                 const float* row = z.data() + static_cast<std::size_t>(b) * width;
