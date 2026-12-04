@@ -96,7 +96,8 @@ bool terminalState(const Node& node) {
 struct Edge {
     float prior = 0.0f;
     float visits = 0.0f;
-    float value = 0.0f;
+    float value = 0.0f;   // sum of win probabilities, side-to-move perspective
+    float score = 0.0f;   // sum of expected margins, same perspective
     int child = -1;
 };
 
@@ -156,6 +157,13 @@ struct Options {
     double dirichlet = 0.3;
     double cpuct = 1.5;
     double komi = 1.0;
+    // What the search maximises on an edge, the same three modes the engine
+    // reads from shuyi.cfg.  Self-play used to always use the win probability;
+    // if the engine ships a different definition, the data it generates has to
+    // come from the same one, or the value head is taught the wrong ranking.
+    std::string utility = "winloss";   // winloss | mixed | score
+    double utilityScore = 0.35;        // `mixed`: weight of the margin term
+    double utilityScale = 3.0;         // points at which tanh(margin/scale) = 0.76
     // Per-generation A for self-play.  A game played at A teaches the network
     // what a game at that A looks like; relabelling a game played at 0.5 can
     // only fake the other points.  A group takes one value each (a group shares
@@ -181,6 +189,23 @@ struct Options {
     std::string dumpFeatures;
     bool check = false;
 };
+
+// Edge value under the configured utility.  Same formula as the engine's
+// edgeUtility, so a self-play move and an engine move at the same position mean
+// the same thing -- which is the point: the search that generates the data has
+// to rank moves the way the search that uses the data does.
+double edgeUtility(const Edge& edge, const Options& o) {
+    const double win = edge.visits > 0.0f ? edge.value / edge.visits : 0.5;
+    if (o.utility == "winloss") return win;
+    const double margin = edge.visits > 0.0f ? edge.score / edge.visits : 0.0;
+    if (o.utility == "score") return margin / (o.utilityScale > 0.0 ? o.utilityScale : 1.0);
+    const double scale = o.utilityScale > 0.0 ? o.utilityScale : 1.0;
+    const double s = 0.5 + 0.5 * std::tanh(margin / scale);
+    const double w = 1.0;                                        // utility.winloss
+    const double sw = o.utilityScore >= 0.0 ? o.utilityScore : 0.0;
+    if (w + sw <= 0.0) return win;
+    return (w * win + sw * s) / (w + sw);
+}
 
 void usage() {
     std::cout
@@ -277,6 +302,17 @@ bool parse(int argc, char** argv, Options& o) {
             o.surpriseWeight = std::stod(next("--surprise-weight"));
         } else if (arg == "--dirichlet") {
             o.dirichlet = std::stod(next("--dirichlet"));
+        } else if (arg == "--utility") {
+            o.utility = next("--utility");
+            if (o.utility != "winloss" && o.utility != "mixed" && o.utility != "score") {
+                std::fprintf(stderr, "--utility must be winloss, mixed or score");
+                std::fputc(10, stderr);
+                return 2;
+            }
+        } else if (arg == "--utility-score") {
+            o.utilityScore = std::stod(next("--utility-score"));
+        } else if (arg == "--utility-scale") {
+            o.utilityScale = std::stod(next("--utility-scale"));
         } else if (arg == "--cpuct") {
             o.cpuct = std::stod(next("--cpuct"));
         } else if (arg == "--komi") {
@@ -451,6 +487,13 @@ bool play(Node& node, Move mv, Ruleset ruleset) {
     node.passes = 0;
     node.side = static_cast<std::uint8_t>(node.ply & 1);
     return true;
+}
+
+// Exact margin of a finished game, side-to-move perspective: the backup flips
+// it per ply like the win probability.
+double terminalMargin(const Node& node, double komi) {
+    const double total = static_cast<double>(node.raw) + komi;
+    return node.side == 0 ? total : -total;
 }
 
 double terminalValue(const Node& node, double komi) {
@@ -855,10 +898,11 @@ struct Scratch {
     std::vector<int> slot;
     std::vector<float> groupLogits;
     std::vector<float> groupValues;
+    std::vector<float> scores;
+    std::vector<float> groupScores;
 };
 
-void descend(Tree& tree, double cpuct, std::vector<std::pair<int, int>>& path, int& leaf,
-             Ruleset ruleset) {
+void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& path, int& leaf) {
     int node = 0;
     path.clear();
     while (true) {
@@ -881,8 +925,8 @@ void descend(Tree& tree, double cpuct, std::vector<std::pair<int, int>>& path, i
             if (edge.child < 0) {
                 score = 1e9 + edge.prior; // first-visit urgency, in prior order
             } else {
-                const double q = edge.visits > 0.0f ? edge.value / edge.visits : 0.0;
-                score = q + cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
+                const double q = edgeUtility(edge, o);
+                score = q + o.cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
             }
             if (score > bestScore) {
                 bestScore = score;
@@ -896,7 +940,7 @@ void descend(Tree& tree, double cpuct, std::vector<std::pair<int, int>>& path, i
         path.push_back({node, bestEdge});
         if (tree.edges[bestEdge].child < 0) {
             Node child = tree.nodes[node];
-            applyMove(child, tree.move[bestEdge], ruleset);
+            applyMove(child, tree.move[bestEdge], o.ruleset);
             const int index = tree.newNode(child);
             tree.edges[bestEdge].child = index;
             leaf = index;
@@ -930,11 +974,12 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int i = 0; i < n; ++i) {
-        descend(games[active[i]].tree, o.cpuct, s.paths[i], s.leaf[i], o.ruleset);
+        descend(games[active[i]].tree, o, s.paths[i], s.leaf[i]);
     }
     const auto t1 = std::chrono::steady_clock::now();
     s.logits.assign(static_cast<std::size_t>(n) * kNnPolicy, 0.0f);
     s.values.assign(n, 0.5f);
+    s.scores.assign(n, 0.0f);
 
     for (int net = 0; net < evaluator.count(); ++net) {
         s.group.clear();
@@ -950,12 +995,14 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         if (s.group.empty()) continue;
         s.groupLogits.resize(s.group.size() * kNnPolicy);
         s.groupValues.resize(s.group.size());
+        s.groupScores.resize(s.group.size());
         evaluator.eval(net, s.group.data(), static_cast<int>(s.group.size()),
-                       s.groupLogits.data(), s.groupValues.data());
+                       s.groupLogits.data(), s.groupValues.data(), s.groupScores.data());
         for (std::size_t k = 0; k < s.slot.size(); ++k) {
             std::memcpy(s.logits.data() + static_cast<std::size_t>(s.slot[k]) * kNnPolicy,
                         s.groupLogits.data() + k * kNnPolicy, kNnPolicy * sizeof(float));
             s.values[s.slot[k]] = s.groupValues[k];
+            s.scores[s.slot[k]] = s.groupScores[k];
         }
     }
 
@@ -975,10 +1022,13 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         const int leaf = s.leaf[i];
         Node& state = tree.nodes[leaf];
         double leafValue;
+        double leafMargin;
         if (terminalState(state)) {
             leafValue = terminalValue(state, o.komi);
+            leafMargin = terminalMargin(state, o.komi);
         } else {
             leafValue = s.values[i];
+            leafMargin = s.scores[i];
             if (tree.edgeCount[leaf] == 0) {
                 legalMoves(state, tlsMoves, o.ruleset);
                 if (tlsMoves.empty()) {
@@ -1039,11 +1089,14 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
             }
         }
         double v = leafValue;
+        double m = leafMargin;
         for (auto it = s.paths[i].rbegin(); it != s.paths[i].rend(); ++it) {
             v = 1.0 - v; // a child's win probability is the parent's loss probability
+            m = -m;      // and its margin is the parent's, negated
             Edge& edge = tree.edges[it->second];
             edge.visits += 1.0f;
             edge.value += static_cast<float>(v);
+            edge.score += static_cast<float>(m);
             tree.nodeVisits[it->first] += 1;
         }
         tree.nodeVisits[leaf] += 1;
@@ -1772,7 +1825,6 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     std::fflush(stdout);
     return 0;
 }
-
 
 // ---------------------------------------------------------------- serve ---
 
