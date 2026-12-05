@@ -565,7 +565,13 @@ private:
             // old 729-root-move bottleneck while still exposing every cell.
             std::vector<int> order(moves.size());
             std::iota(order.begin(), order.end(), 0);
-            if (useNn_ && nn_.loaded()) {
+            if (useNn_ && (nn_.loaded() || useFasterNn_)) {
+                // `nn_.loaded()` is false when the network arrives through the
+                // override hook (the v5 trunk), and testing it alone sent these
+                // models down the shuffle branch below: the selectable root set
+                // became a random 64 of 81 moves, reshuffled on every search, so
+                // the same position gave a different move each time and a game
+                // move did not match the analysis of the position it was made in.
                 std::stable_sort(order.begin(), order.end(),
                                  [&](int a, int b) { return priors[a] > priors[b]; });
             } else {
@@ -583,7 +589,7 @@ private:
             return moves;
         }
 
-        if (useNn_ && nn_.loaded()) {
+        if (useNn_ && (nn_.loaded() || useFasterNn_)) {
             std::vector<int> order(moves.size());
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(),
