@@ -61,24 +61,32 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         const CellAnalysisView& lhs = view.cells[a];
         const CellAnalysisView& rhs = view.cells[b];
-        // A solved move outranks every estimate.  The Wilson bound exists to rank
-        // guesses by how little is known about them; a proof is not a guess, and
-        // the engine itself prefers a proven move over a ~99% sample when it picks
-        // one.  Ranking the display the other way made the panel show a sampled
-        // 62% as "best" while the engine had already solved a different move -- and
-        // the user had no way to see that the answer was known.
+        // A solved move outranks every estimate: a proof is not a guess.
         if (lhs.proven != rhs.proven) return lhs.proven;
-        const double lhsRate = displayWinRate(lhs);
-        const double rhsRate = displayWinRate(rhs);
-        if (lhsRate != rhsRate) return lhsRate > rhsRate;
         if (lhs.proven) {
+            // Among solutions the exact result decides, as it does in the search.
+            const double lhsRate = displayWinRate(lhs);
+            const double rhsRate = displayWinRate(rhs);
+            if (lhsRate != rhsRate) return lhsRate > rhsRate;
             if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
             if (lhs.hasScore && lhs.averageScore != rhs.averageScore) {
                 return lhs.averageScore > rhs.averageScore;
             }
+            return lhs.move == view.best && rhs.move != view.best;
         }
-        // Prefer the engine's representative when symmetric moves are tied.
-        return lhs.move == view.best && rhs.move != view.best;
+        // Among estimates, the visit count -- that is the engine's own pick (the
+        // most visited root child), so the top row is the move the AI would make.
+        // Ranked by the confidence bound instead, a move the search had looked at
+        // a hundred visits less could sit above the one it spent the budget on:
+        // the list reported certainty rather than attention.
+        if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+        // Equal visits: the engine broke the tie by edge order, and `view.best`
+        // is that choice, so the representative goes first and the row and the
+        // move the AI plays cannot disagree.
+        if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
+        const double lhsRate = displayWinRate(lhs);
+        const double rhsRate = displayWinRate(rhs);
+        return lhsRate > rhsRate;
     });
     return order;
 }

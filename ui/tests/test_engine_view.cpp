@@ -121,8 +121,8 @@ void testRankAnalysisCells() {
     check(parseAnalysis(payload, view, nullptr), "mixed search snapshot parses");
     check(position.play(Move(sq("e3"), 2)), "occupy the stale suggestion's cell");
     check(rankAnalysisCells(view, position) ==
-              std::vector<int>{sq("f5"), sq("c7"), sq("a2"), sq("b1")},
-          "Wilson lower bound beats the engine's best, more visits alone and a lucky sample");
+              std::vector<int>{sq("c7"), sq("f5"), sq("b1"), sq("a2")},
+          "ranks by visits -- the engine's own pick -- not by the confidence bound");
 
     view.cells[sq("d1")].proven = true;
     const auto solvedOrder = rankAnalysisCells(view, position);

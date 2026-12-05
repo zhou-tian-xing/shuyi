@@ -1009,10 +1009,10 @@ private:
     // representative's position, mirrored.
     //
     // Each step takes the move a front end would put first: a solved one outranks
-    // every estimate, and among estimates the highest confidence bound -- the same
-    // rule the panel's 选点 list uses.  Following raw visits instead drew a line
-    // whose first move was sometimes not the move the panel called best, which is
-    // the one thing a preview must not do.
+    // every estimate, and among estimates the most visited -- the rule the panel's
+    // 选点 list now uses and the engine's own pick has always used.  Following the
+    // confidence bound instead drew a line whose first move was sometimes not the
+    // move the panel called best, which is the one thing a preview must not do.
     std::string pvFrom(int node, int symmetry) const {
         if (nodesEmpty() || node < 0 || edgeCount_[node] == 0) return {};
         std::string pv;
@@ -1034,7 +1034,7 @@ private:
                     rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
                                   : (edgeProven(edge)
                                          ? 2.0 + edgeValue(edge)
-                                         : winRateLowerBound(edgeValue(edge), edge.visits));
+                                         : static_cast<double>(edge.visits));
                 }
                 if (best < 0 || rank > bestRank + 1e-12 ||
                     (rank > bestRank - 1e-12 && edge.visits > bestVisits)) {

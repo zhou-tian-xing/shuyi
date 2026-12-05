@@ -2224,9 +2224,15 @@ std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
                               const std::vector<int>& rankedCells) {
     std::vector<int> visible;
     if (rankedCells.empty()) return visible;
-    const double bestRate = displayWinRate(analysis.cells[rankedCells.front()]);
+    // The list is ordered by attention now, so its first row is not necessarily
+    // the highest number on the board: the colour ramp and the window below are
+    // relative to the best *evaluation*, which has to be searched for.
+    double bestRate = 0.0;
     int mostVisits = 0;
-    for (int index : rankedCells) mostVisits = std::max(mostVisits, analysis.cells[index].visits);
+    for (int index : rankedCells) {
+        bestRate = std::max(bestRate, displayWinRate(analysis.cells[index]));
+        mostVisits = std::max(mostVisits, analysis.cells[index].visits);
+    }
     for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
         const int cellIndex = rankedCells[rank];
         const auto& info = analysis.cells[cellIndex];
@@ -2245,7 +2251,8 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     const auto& analysis = currentAnalysis();
     const std::vector<int> visible = visibleMarks(analysis, rankedCells);
     if (visible.empty()) return;
-    const double bestRate = displayWinRate(analysis.cells[visible.front()]);
+    double bestRate = 0.0;
+    for (int index : visible) bestRate = std::max(bestRate, displayWinRate(analysis.cells[index]));
     const int cell = layout.cell;
     const RECT& board = layout.board;
 
