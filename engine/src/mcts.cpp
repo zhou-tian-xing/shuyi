@@ -229,20 +229,23 @@ public:
         const int reportInterval = std::max(1, request.reportIntervalMs);
         const int timeLimit = std::max(0, request.timeLimitMs);
         const int visitLimit = std::max(0, request.visits);
-        // Size the root from the budget: every root move costs one network forward,
-        // so a short search opens a few dozen of them and a long analysis opens
-        // every symmetry orbit (the whole board gets numbers instead of a handful
-        // of marks).  A clock-based search keeps the configured ceiling, and
+        // The root starts narrow and widens with the visits it has actually spent:
+        // every root move costs one network forward, and before PUCT can rank
+        // anything each open move takes one visit.  Sizing that opening from the
+        // *requested* budget opened the whole board for a 10k analysis, so a
+        // paused-at-255-visit panel showed 80 moves at one visit each and no
+        // search.  `spent / 16` keeps the opening at about 6% of the visits spent
+        // at any point.  A clock-based search keeps the configured ceiling, and
         // `search.root_width` pins the number outright for either kind.
         rootWidthCap_ = options_.mctsRootWidth > 0
                             ? options_.mctsRootWidth
-                            : (visitLimit > 0 ? std::max(32, visitLimit / 16)
-                                              : options_.mctsRootChildren);
+                            : (visitLimit > 0 ? kRootOpeningWidth : options_.mctsRootChildren);
         int simulated = 0;
         do {
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
             simulate(position);
             ++simulated;
+            widenRoot(simulated);
             if (options_.proofEveryVisits > 0 && simulated % options_.proofEveryVisits == 0) {
                 proveBestMoves(position);
             }
@@ -713,6 +716,34 @@ private:
         }
         if (valueOut && hasValue) *valueOut = value;
         return hasValue;
+    }
+
+    // Open more root moves as the search spends visits on them.  Every opened move
+    // receives one visit before PUCT can rank it, so an opening that is sized for
+    // the requested budget rather than the visits spent turns a 10k analysis
+    // paused at 255 visits into 80 marks that all read "1" and no search at all.
+    void widenRoot(int spent) {
+        if (options_.mctsRootWidth > 0) return;  // the config pinned the width
+        if (edgeCount_[root_] == 0) return;      // the root has not been expanded yet
+        const int begin = firstEdge_[root_];
+        const int end = begin + static_cast<int>(edgeCount_[root_]);
+        int opened = 0;
+        for (int e = begin; e < end; ++e) {
+            if (edges_[e].searchable) ++opened;
+        }
+        const int desired = std::min(static_cast<int>(edgeCount_[root_]),
+                                     std::max(kRootOpeningWidth, spent / 16));
+        if (desired <= opened) return;
+        std::vector<int> order;
+        order.reserve(static_cast<std::size_t>(end - begin));
+        for (int e = begin; e < end; ++e) {
+            if (edges_[e].representative == e) order.push_back(e);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return edges_[a].prior > edges_[b].prior; });
+        for (std::size_t i = 0; i < order.size() && static_cast<int>(i) < desired; ++i) {
+            edges_[order[i]].searchable = true;
+        }
     }
 
     int chooseUntried(int node) {
@@ -1343,6 +1374,13 @@ private:
             // By symmetry the equivalent move carries the same number at this
             // cell; the transforms preserve stone numbers.
             cellInfo.move = Move(cell, edge.move.number);
+            // A cell the search never opened and the solver did not prove has
+            // nothing to report: it used to ride along in the vector with
+            // `hasData = false` and the serializer dropped it, which made the
+            // protocol and the engine's own view of `cells` disagree.
+            cellInfo.proven = edgeProven(edge);
+            cellInfo.hasData = edge.visits > 0 || cellInfo.proven;
+            if (!cellInfo.hasData) continue;
             // The line the engine expects after this move, starting with the move
             // itself.  A duplicate has no subtree of its own: the representative's
             // was searched on the mirrored position, so `transform` maps it back.
@@ -1356,8 +1394,6 @@ private:
             cellInfo.winrate = edgeValue(edge);
             cellInfo.averageScore = edgeScore(edge);
             cellInfo.hasScore = edgeHasScore(edge);
-            cellInfo.hasData = edge.visits > 0 || cellInfo.proven;
-            cellInfo.proven = edgeProven(edge);
             if (!cellInfo.hasScore && cellInfo.proven) {
                 // Solved without a final margin (see snapshot): the visits to the
                 // proven line are terminal results, so their average is real.
@@ -1418,8 +1454,10 @@ private:
     std::vector<std::uint8_t> symmetry_;
     std::vector<Edge> edges_;
     int root_ = 0;
-    // Root width for the current search, derived from the visit budget.
+    // Root width for the current search: the opening width at the start, then
+    // grown by `widenRoot` to about one move per 16 visits spent.
     int rootWidthCap_ = 64;
+    static constexpr int kRootOpeningWidth = 8;
     std::uint64_t rootKey_ = 0;
     bool rootValid_ = false;
     bool rootNoiseApplied_ = false;
