@@ -24,14 +24,17 @@
 去
 [**Releases**](https://github.com/zhou-tian-xing/shuyi/releases/) 下载**界面包**。
 
-发布页上有**界面包**和两个**引擎包**（CPU / CUDA）——界面和引擎是两个程序，分别下载：
+发布页上有**界面包**和三个**引擎包**（CPU / CUDA / ONNX）——界面和引擎是两个程序，分别下载：
 
 1. 解压界面包。
-2. 把 `shuyi-<版本>-engine-cpu.zip` 或 `shuyi-<版本>-engine-cuda.zip` 解压到同一个目录。
+2. 把 `shuyi-<版本>-engine-cpu.zip`、`shuyi-<版本>-engine-cuda.zip` 或
+   `shuyi-<版本>-engine-onnx.zip` 解压到同一个目录。
 3. 双击 `shuyi.exe`。
 
-两个引擎包里都是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `shuyi-ui.ini` 里用 `engine=` 指到
-别处。权重单独下载（见下文）。
+CPU/CUDA 包里是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `shuyi-ui.ini` 里用 `engine=` 指到
+别处。ONNX 包是另一个程序 `numerith_onnx_engine.exe`，把 `.onnx` 模型放进 `models/` 或 `model/`
+后，界面菜单会列出它并自动选择对应的引擎。界面包的 `models/` 里带着发布时的最强权重，
+解压完就能直接下（见下文）。
 
 左侧是分析的结果（胜率、目差、选点、走势），右侧是棋谱树：用 ↑/↓ 或滚轮回溯、点节点跳过去、
 点走势图上的一点跳到那一步、Delete 删掉一手和它后面的走法。把鼠标停在棋盘的分析标记上，
@@ -90,18 +93,21 @@ tools\build_cuda.bat
 （`SHUYI_CUDA_ROOT` 可改这个位置）。仓库里的 `build-cuda` 是指向该构建树的 junction，
 所以 `../build-cuda` 那套引擎发现和打包脚本照旧。
 
-出安装包（界面包 + 两个引擎包 + 源码包）：
+出安装包（界面包 + 三个引擎包 + 源码包）：
 
 ```bash
-python release/build_packages.py --version 1.4 --tag v1.4
+python release/build_packages.py --version 1.5 --tag v1.5 \
+    --model runs/training/tf2-b4c128nbt-nopass-20261204/gen_018/models/tf2-b4c128nbt-s721707-d12131068.bin
 ```
+
+`--model` 把权重放进界面包的 `models/`（发布时的最强模型随界面包走），引擎包从不带权重。
 
 ONNX 引擎（`numerith_onnx/`）单独构建、单独打包，包内不含模型和 ONNX Runtime：
 
 ```bash
 cmake -S numerith_onnx -B numerith_onnx/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build numerith_onnx/build -j 8
-python release/build_packages.py --version 1.4 --tag v1.4 --no-ui --no-engine-cpu \
+python release/build_packages.py --version 1.5 --tag v1.5 --no-ui --no-engine-cpu \
     --engine-onnx numerith_onnx/build/numerith_onnx_engine.exe
 ```
 
@@ -121,11 +127,18 @@ A 值默认 nopass +0.5、blocking +1.26、classic −0.5，可在界面设置�
 
 ## 权重
 
-权重不随仓库、也不随安装包发布：它只是数据，而且一直在变。
-[Releases](https://github.com/zhou-tian-xing/shuyi/releases) 的资产里有单独的最强模型。
+权重不进仓库：它只是数据，而且一直在变。**发布时的最强模型随界面包走**
+（`shuyi-<版本>-ui.zip` 的 `models/` 里就是），所以下载界面包和任一引擎包就能直接下棋；
+引擎包本身从不带权重，换模型只是换 `models/` 里那个文件。
+[Releases](https://github.com/zhou-tian-xing/shuyi/releases) 里每个版本都记着它带的是哪一代。
 
-把任意 `b<blocks>c<channels>-s<steps>-d<data>.bin` 放进 `models/`，界面菜单会自动列出；
-规则集写在模型头里，不在文件名里。
+把任意 `.bin` 放进 `models/`，界面菜单会自动列出；规则集写在模型头里，不在文件名里。
+文件名按 `tfA-bMcNnbt-sX-dY.bin`（v5/v6 的 nbt+注意力主干）或 `b<blocks>c<channels>-s<steps>-d<data>.bin`
+（ResNet）命名，两种都能读。
+
+ONNX 路由的 `.onnx` 模型也可以直接放进 `models/` 或 `model/`：菜单里标成 `[ONNX]`，
+选中后界面会自动改用 `numerith_onnx_engine.exe`。ONNX 文件没有 SHUYINN 头，界面不猜
+它的规则集。
 
 ## 评测
 
@@ -162,7 +175,9 @@ HOURS=8 MODEL=<起始 .bin> RUN_NAME=<名字> bash training/run_session.sh
 - α-β：迭代加深 + aspiration window + PVS + 置换表，预算按节点数。
 - MCTS：SoA 节点与边、PUCT、根与内部宽度上限；同一局面的树可被后续 `analyze` 复用。
 - 终局按求解处理：剩余 6 手以内精确解算，7 手在搜索后再解一次，8 手只证明少数着法；已证明节点不再展开。
-- 网络：ResNet（策略头 + 价值头 + 可选分数头），CPU 与 CUDA（im2col + cuBLAS）双后端，`--check` 逐位对拍。
+- 网络：两条主干都能读——ResNet（策略头 + 价值头 + 可选分数头）和 v5/v6 的 nbt+注意力主干
+  （4 个瓶颈卷积块 + 2 层注意力、256/128 通道、价值头 81 格均值池化）；格式 5 和 6 都读，
+  CPU 与 CUDA（im2col + cuBLAS，v5/v6 走批量前向）双后端，`--check` 逐位对拍。
 - 界面：选点按**访问量**排序，和引擎落子的规则一致（已解算的优先）；标记上的胜率是 Wilson 95% 置信下界，已解算的按精确值显示目差。
 
 ## 已知限制

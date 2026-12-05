@@ -20,9 +20,10 @@ so unpacking the CUDA one over the CPU one swaps the backend without editing a
 config file; the ONNX route is a different program (`numerith_onnx_engine.exe`)
 and is driven through the protocol, since the UI does not discover `.onnx` models.
 
-Weights are *not* shipped with any of these packages: they are published
-separately, and a package that carries one goes stale the moment a stronger one
-exists.  `--model` is still there for a UI package that should carry one, and
+Weights: since 1.5 the UI package carries the strongest model of the day in its
+`models/` folder (`--model`), so a download of the UI plus one engine package is
+playable without hunting for anything else.  Engine packages never carry one --
+they stay swappable, and a stronger weight only replaces a file next to the UI.
 `--engine-onnx` decides whether the ONNX package exists at all (the older
 versions predate that route).
 """
@@ -62,7 +63,7 @@ COMMON_TAIL = """
 2. 把引擎包也解压到这个目录（见下「引擎」），`shuyi_engine.exe` 要和 shuyi.exe 并排；
    解压工具要是先替你建了个同名子目录，把里面的文件挪出来。
 3. 双击 shuyi.exe。左侧「AI评估」那一行显示这次搜索的量与速度，下面一行是状态；
-   没有权重时它会写「没有模型：把 .bin 放进 models/」。
+   models/ 里这个包自带的权重会自动选中；把它删掉时界面会写「没有模型：把 .bin 放进 models/」。
 4. 点棋盘落子；空格开始 / 暂停分析。开着分析时，落子或翻棋谱都会在新局面接着算；
    暂停时落子，新局面的数字也立刻显示（引擎的树跟着落子走了过去），再按空格从那继续。
 5. 左侧是分析的结果（胜率、目差、选点、整盘棋的走势），右侧是棋谱树：
@@ -116,8 +117,9 @@ CUDA 版的前置条件是 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_1
 UI_README = """数弈 {version}
 =========
 
-双击 shuyi.exe 即可。界面不含任何搜索代码：引擎是旁边的 shuyi_engine.exe，
-由 shuyi-ui.ini 里的 engine= 指定，两个程序只通过文本协议通信。
+双击 shuyi.exe 即可。界面不含任何搜索代码：引擎是旁边的 shuyi_engine.exe
+（ONNX 模型则是 numerith_onnx_engine.exe），由 shuyi-ui.ini 里的 engine= 指定，
+两个程序只通过文本协议通信。
 """ + COMMON_TAIL + """
 包里有什么
 ----------
@@ -129,14 +131,19 @@ UI_README = """数弈 {version}
 * LICENSE              MIT
 * BUILD.txt            这次构建的 tag、commit、时间与每个文件的 sha256
 
-包里没有引擎：它和界面分开发布，下载同版本的 `shuyi-{version}-engine-cpu.zip` 或
-`shuyi-{version}-engine-cuda.zip`，解压到这里就有 `shuyi_engine.exe` 了。
+包里没有引擎：它和界面分开发布，下载同版本的 `shuyi-{version}-engine-cpu.zip`、
+`shuyi-{version}-engine-cuda.zip` 或 `shuyi-{version}-engine-onnx.zip`，解压到这里即可。
+CPU/CUDA 包给主线的 `shuyi_engine.exe`；ONNX 包给 `numerith_onnx_engine.exe`。
 
 换模型
 ------
 把任意 `b<blocks>c<channels>-s<steps>-d<data>.bin` 放进 models/，
 菜单「引擎 → MCTS + 网络」里就会出现，不用重启，也不用改配置。
 规则集必须匹配（nopass 的权重不能用在 classic 上），不匹配的模型会被拒绝加载。
+
+ONNX 模型（`.onnx`）放进 `models/` 或 `model/` 也会出现在同一个菜单里，标成 `[ONNX]`；
+选中它界面会自动改用 `numerith_onnx_engine.exe`，切回 `.bin` 又自动回主线引擎。
+ONNX 文件没有规则集头，界面不猜它训练时用的规则（引擎默认 `nopass`）。
 """
 
 ENGINE_README = """数弈 {version} — 无头引擎
@@ -167,7 +174,8 @@ ENGINE_README = """数弈 {version} — 无头引擎
     set_model models/<name>.bin
     set_engine mcts_nn
 
-权重是数据，不随这些包发布。发布页里有单独的最强模型：
+权重是数据，不随引擎包发布：界面包里带着发布时的最强模型（`models/`），要换就换那一个
+文件，或者从发布页找同名资产：
 https://github.com/zhou-tian-xing/shuyi/releases
 """
 
@@ -186,6 +194,10 @@ ONNX_README = """数弈 {version} — ONNX 引擎后端
 这个包不带模型。引擎吃 `.onnx`：外部 Numerith 的 FP32 网络，或者训练侧按 KataGo
 架构导出的权重都能用。用 `--model` 或协议里的 `set_model` 指过去；默认依次找可执行
 文件旁边的 `model/numerith_fp32.onnx`、当前目录。
+
+和界面一起用时不需要命令行：把 `numerith_onnx_engine.exe` 放在 `shuyi.exe` 旁边，把
+`.onnx` 放进 `models/` 或 `model/`，在「引擎 → MCTS + 网络」里选中它即可；界面会按
+模型后缀自动启动这个引擎。界面不会猜 ONNX 的规则集，菜单里标成 `[ONNX]`。
 
 ONNX Runtime
 ------------
@@ -225,8 +237,8 @@ DLL 是 MSVC 构建的，干净的机器可能还要装 Visual C++ 2015–2022 �
 
 限制
 ----
-* 界面目前只列 `models/*.bin`，不认识 `.onnx`，所以这条路由先用协议驱动。
 * 模型没有规则集输入，引擎无法核对它是给哪套规则训练的；默认 `nopass`，用 `--ruleset` 改。
+  界面因此只把 `.onnx` 标成 `[ONNX]`，不替它声明规则集。
 * 没有对称去重，也不做批量叶评估；CUDA EP 已接，DirectML/ROCm 没有。
 """
 
@@ -311,6 +323,9 @@ def stage(stage_dir: Path, ui: Path | None, engine: Path | None, onnx: bool,
             model_note = "不含权重，见项目发布页"
             (stage_dir / "models" / "README.txt").write_text(
                 "把权重放进这个目录：b<blocks>c<channels>-s<steps>-d<data>.bin\n\n"
+                "ONNX 模型（.onnx）也可以放在这里，或放在旁边的 model/ 目录；界面会把它标成\n"
+                "[ONNX]，选中后自动使用 numerith_onnx_engine.exe。ONNX 文件没有规则集头，\n"
+                "界面不会替它猜规则。\n\n"
                 "模型不随这个包发布，在发布页单独下载：\n"
                 "https://github.com/zhou-tian-xing/shuyi/releases\n\n"
                 "规则集必须和棋局匹配（nopass 的权重不能用 classic 局面），页面上标了每个\n"
@@ -433,8 +448,8 @@ def resolve(path: Path | None) -> Path | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.4", help="version string in names and READMEs")
-    parser.add_argument("--tag", default="v1.4", help="git tag the sources come from")
+    parser.add_argument("--version", default="1.5", help="version string in names and READMEs")
+    parser.add_argument("--tag", default="v1.5", help="git tag the sources come from")
     parser.add_argument("--ui", type=Path, default=Path("build/shuyi.exe"))
     parser.add_argument("--engine-cpu", type=Path, default=Path("build/shuyi_engine.exe"))
     parser.add_argument("--engine-cuda", type=Path, default=None,
