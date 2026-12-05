@@ -148,6 +148,10 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
             if (!toInt(line.value, &count) || count < 1)
                 return fail(lineNumber, "search.root_children needs an integer >= 1");
             options.mctsRootChildren = count;
+        } else if (key == "search.root_width") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.root_width needs an integer >= 0");
+            options.mctsRootWidth = count;
         } else if (key == "search.max_children") {
             if (!toInt(line.value, &count) || count < 1)
                 return fail(lineNumber, "search.max_children needs an integer >= 1");

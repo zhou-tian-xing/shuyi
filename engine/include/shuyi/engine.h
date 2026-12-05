@@ -65,6 +65,12 @@ struct EngineOptions {
     // root itself: one network forward per root move, so a 512-visit search opens
     // 32 of them and a 35k-visit analysis opens every symmetry orbit).
     int mctsRootChildren = 64;
+    // Overrides both of the above: the root searches exactly this many moves,
+    // whatever the budget.  Before PUCT can rank anything every searchable child
+    // is expanded once, so this is also the length of that first pass -- a budget
+    // of 300 with the width at 32 spends a tenth of it on one visit per move.  0
+    // keeps the budget-derived width.
+    int mctsRootWidth = 0;
     // With this many plies left the tree stops pruning its width: exact terminal
     // results are worth more than any network estimate, and a pruned tree may
     // never reach them.  0 disables.

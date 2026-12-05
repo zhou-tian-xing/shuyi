@@ -232,8 +232,12 @@ public:
         // Size the root from the budget: every root move costs one network forward,
         // so a short search opens a few dozen of them and a long analysis opens
         // every symmetry orbit (the whole board gets numbers instead of a handful
-        // of marks).  A clock-based search keeps the configured ceiling.
-        rootWidthCap_ = visitLimit > 0 ? std::max(32, visitLimit / 16) : options_.mctsRootChildren;
+        // of marks).  A clock-based search keeps the configured ceiling, and
+        // `search.root_width` pins the number outright for either kind.
+        rootWidthCap_ = options_.mctsRootWidth > 0
+                            ? options_.mctsRootWidth
+                            : (visitLimit > 0 ? std::max(32, visitLimit / 16)
+                                              : options_.mctsRootChildren);
         int simulated = 0;
         do {
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
