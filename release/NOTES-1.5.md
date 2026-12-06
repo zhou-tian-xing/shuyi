@@ -115,6 +115,7 @@
 
 **截图**
 
-界面外观和 1.4 相同，改的是数字的来历：
+界面外观和 1.4 相同，改的是数字的来历。这张是默认的 512 visits（GPU、`nopass`、A=+0.5）：
+棋盘上每个标记是胜率 / 访问数 / 预期终局分，左侧**选点第一行就是引擎会走的那一手**。
 
-![数弈 1.5](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_3.png)
+![数弈 1.5](https://raw.githubusercontent.com/zhou-tian-xing/shuyi/main/docs/screenshot_1_5.png)
