@@ -29,6 +29,7 @@ public class Drive {
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr h, POINT p, uint flags);
     // The control under a client point, so a click on a button reaches the button.
@@ -192,6 +193,26 @@ foreach ($action in $Actions.Split(';')) {
         'cmd' {
             [void][Drive]::PostMessageW($h, 0x0111, [IntPtr][int]$parts[1], [IntPtr]0)
             Write-Output "cmd $($parts[1])"
+        }
+        # text:ID:VALUE  put text into the child control with that id (an edit box),
+        # so a dialog can be filled without typing at the keyboard.
+        'text' {
+            $child = [Drive]::GetDlgItem($h, [int]$parts[1])
+            if ($child -eq [IntPtr]::Zero) { throw "no control $($parts[1])" }
+            $buffer = [System.Runtime.InteropServices.Marshal]::StringToHGlobalUni($parts[2])
+            try {
+                [void][Drive]::SendMessageW($child, 0x000C, [IntPtr]0, $buffer)  # WM_SETTEXT
+            } finally {
+                [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
+            }
+            Write-Output "text $($parts[1]) = $($parts[2])"
+        }
+        # select:ID:INDEX  choose an entry in a combo box by index.
+        'select' {
+            $child = [Drive]::GetDlgItem($h, [int]$parts[1])
+            if ($child -eq [IntPtr]::Zero) { throw "no control $($parts[1])" }
+            [void][Drive]::SendMessageW($child, 0x014E, [IntPtr][int]$parts[2], [IntPtr]0)  # CB_SETCURSEL
+            Write-Output "select $($parts[1]) = $($parts[2])"
         }
         # Bring the window back without taking the focus: PrintWindow needs it to
         # exist on screen, and a capture must not interrupt whoever is working.

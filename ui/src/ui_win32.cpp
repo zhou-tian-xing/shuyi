@@ -68,6 +68,20 @@ constexpr int ID_GAME_HUMAN_RED = 2007;
 constexpr int ID_GAME_HUMAN_BLACK = 2008;
 constexpr int ID_GAME_ENGINE = 2009; // the engine-kind combo box
 constexpr int ID_GAME_VISITS = 2010; // the per-move budget edit box
+constexpr int ID_GAME_NEW_AI = 2011; // the AI-vs-AI dialog
+
+// The AI-vs-AI dialog's controls: one row per side, then the mode.
+constexpr int ID_AI_START = 2111;
+constexpr int ID_AI_CANCEL = 2112;
+constexpr int ID_AI_RED_ENGINE = 2113;
+constexpr int ID_AI_BLACK_ENGINE = 2114;
+constexpr int ID_AI_RED_BUDGET = 2115;
+constexpr int ID_AI_BLACK_BUDGET = 2116;
+constexpr int ID_AI_RED_UNIT = 2117;
+constexpr int ID_AI_BLACK_UNIT = 2118;
+constexpr int ID_AI_MODE_ANALYSIS = 2119;
+constexpr int ID_AI_MODE_GENMOVE = 2120;
+constexpr int ID_AI_FROM_HERE = 2121;
 
 constexpr int ID_A_PLUS = 3001;
 constexpr int ID_A_MINUS = 3002;
@@ -100,6 +114,7 @@ constexpr const wchar_t* kProjectUrl = L"https://github.com/zhou-tian-xing/shuyi
 constexpr int kDefaultVisits = 512;
 constexpr const wchar_t* kSettingsClass = L"ShuyiSettingsWindow";
 constexpr const wchar_t* kGameClass = L"ShuyiGameWindow";
+constexpr const wchar_t* kAiGameClass = L"ShuyiAiGameWindow";
 
 constexpr UINT WM_APP_RESET = WM_APP + 1;
 
@@ -108,11 +123,33 @@ constexpr UINT WM_APP_RESET = WM_APP + 1;
 enum class GamePhase { Review, Playing, Finished };
 enum class GameEnd { Stones, Resign, Abandon };
 enum class EngineChoice { Off, Mcts, MctsNn };
+// A game is either against the engine or between two engines.  The difference is
+// not cosmetic: with nobody at the board the search's numbers are not advice, so
+// they stay on screen, and the moves come from two separate engine processes.
+enum class GameKind { HumanVsAi, AiVsAi };
+// What the number in a side's budget box counts.
+enum class SideBudget { Visits, TimeMs };
+
+// One machine player.  In an AI-vs-AI game each side has one of these; a spread
+// over both sides is what lets the two processes differ in engine, model, and how
+// much they may think.
+struct SidePlan {
+    EngineChoice choice = EngineChoice::MctsNn;
+    std::string model;                 // .bin / .onnx path, empty for plain MCTS
+    int visits = kDefaultVisits;
+    int timeMs = 1000;
+    SideBudget budget = SideBudget::Visits;
+};
 
 struct GameSession {
     GamePhase phase = GamePhase::Review;
-    Player human = Player::Red;        // the side the user plays
+    GameKind kind = GameKind::HumanVsAi;
+    Player human = Player::Red;        // the side the user plays; unused in an AI game
     int visits = kDefaultVisits;       // the engine's budget for one move
+    // AI vs AI: the two machine sides and how their numbers are produced.
+    SidePlan red;
+    SidePlan black;
+    bool analysisMode = true;          // AI games: publish analyse numbers, or just genmove
     std::wstring stamp;                // local start time, for the record's name
     Outcome result = Outcome::Ongoing; // the verdict once finished
     std::wstring note;                 // "认输" / "结束对局", empty when the stones ran out
@@ -196,6 +233,29 @@ RECT g_chartOnScreen{};
 
 EngineClient g_engineClient;
 EngineChoice g_engineChoice = EngineChoice::Off;
+
+// An AI-vs-AI game runs two engine processes, one per side, so the two models and
+// their trees never share a street.  They exist only for the length of the game:
+// the review engine above is stopped when one starts and restarted when it ends,
+// which keeps the window at two engines instead of three.
+struct AiEngine {
+    EngineClient client;
+    EngineChoice choice = EngineChoice::Off;
+    std::string model;
+    std::wstring path;
+    bool ready = false;
+};
+AiEngine g_ai[2];  // [0] red, [1] black
+// Which engine the search in flight belongs to: 0 the review engine above, 1 and 2
+// the two AI sides.  Every engine line is filed against it, so a late reply from
+// the side that just moved cannot be mistaken for the side that is thinking now.
+int g_searchSlot = 0;
+// A time budget only exists in a search the engine stops by itself (genmove); an
+// analysis with no visit limit has to be stopped from here, so the deadline and
+// the stop it sent are tracked.
+DWORD g_aiDeadline = 0;
+bool g_aiStopPending = false;
+
 bool g_analysisOn = false;
 bool g_analysisFinished = false;
 // A search whose numbers are being stored but not shown: the position the user
@@ -264,6 +324,8 @@ COLORREF mixColor(COLORREF a, COLORREF b, double t) {
 
 void refresh(bool immediate = false);
 void maybeAiMove();
+void aiGameStep();
+void stopEngineProcess();
 void setAValue(double value);
 void syncEngineChecks();
 void syncEnginePosition();
@@ -408,16 +470,19 @@ COLORREF scoreColour(double value) {
     return value > 0.0 ? kRedSoft : (value < 0.0 ? RGB(174, 181, 195) : kGreen);
 }
 
-// Both sides are the user's outside a game; during one, only their own is.
+// Both sides are the user's outside a game; during one, only their own is -- and
+// in a game between two engines, neither is.
 bool humanToMove() {
     if (g_position.gameOver()) return false;
     if (g_game.phase != GamePhase::Playing) return true;
+    if (g_game.kind == GameKind::AiVsAi) return false;
     return g_position.sideToMove() == g_game.human;
 }
 
 bool aiToMove() {
-    return g_game.phase == GamePhase::Playing && !g_position.gameOver() &&
-           g_position.sideToMove() != g_game.human;
+    if (g_game.phase != GamePhase::Playing || g_position.gameOver()) return false;
+    if (g_game.kind == GameKind::AiVsAi) return true;
+    return g_position.sideToMove() != g_game.human;
 }
 
 int firstAvailable(Player player) {
@@ -432,6 +497,13 @@ std::wstring widen(const std::string& text) {
     result.reserve(text.size());
     for (unsigned char c : text) result.push_back(static_cast<wchar_t>(c));
     return result;
+}
+
+// A side's budget as one phrase: the unit is part of the number, because "1000"
+// on its own is either a strong move or a ten-minute one.
+std::wstring budgetText(const SidePlan& plan) {
+    if (plan.budget == SideBudget::TimeMs) return std::to_wstring(std::max(1, plan.timeMs)) + L" 毫秒";
+    return formatVisits(std::max(1, plan.visits)) + L" 次";
 }
 
 // ---------------------------------------------------------------------------
@@ -499,7 +571,7 @@ void clearAnalysisState() {
 
 // Whether the review analysis is a mode that should follow the moves.  True when
 // the user started it and has not stopped it; never during a game, where the
-// engine is the opponent and its numbers are not to be shown.
+// search belongs to whoever is playing it.
 bool studying() {
     return g_game.phase != GamePhase::Playing && (g_analysisOn || g_analysisFinished);
 }
@@ -588,14 +660,26 @@ void recordMove(Move move, Player mover) {
     // also rebuild the tree.  Either way the numbers from here on belong to a new
     // run, and are compared with that run's own figures, not with the old ones.
     ++g_analysisRun;
-    if (g_engineClient.running()) {
+    // Every engine that is following the game has to hear about the move: the
+    // review engine, or both sides of an AI game -- the side that just searched
+    // (whose tree `play` carries into the new position) and the side that will
+    // search next (whose board would otherwise lag behind).
+    const auto announce = [](Player side, Move played) {
+        if (g_game.kind == GameKind::AiVsAi) {
+            for (AiEngine& ai : g_ai) {
+                if (!ai.client.running()) continue;
+                ai.client.send("stop");
+                ai.client.send(playCommand(side, played));
+            }
+            return;
+        }
+        if (!g_engineClient.running()) return;
         g_engineClient.send("stop");
-        g_enginePending = false;
-        g_analysisFinished = false;
-        g_engineClient.send("play " + std::string(mover == Player::Red ? "red" : "black") + " " +
-                            (isPass(move) ? std::string("pass") : squareName(move.cell) + " " +
-                                                                    std::to_string(static_cast<int>(move.number))));
-    }
+        g_engineClient.send(playCommand(side, played));
+    };
+    g_enginePending = false;
+    g_analysisFinished = false;
+    announce(mover, move);
     rebuildPosition();
     // A forced pass is a real move in this game (blocking rule): without a node
     // for it the record could not reproduce the position.
@@ -603,10 +687,7 @@ void recordMove(Move move, Player mover) {
     while (g_position.mustPass() && guard++ < 2) {
         const Player side = g_position.sideToMove();
         id = g_record.play(id, Move(kPassCell, kPassNumber));
-        if (g_engineClient.running()) {
-            g_engineClient.send(std::string("play ") + (side == Player::Red ? "red" : "black") +
-                                " pass");
-        }
+        announce(side, Move(kPassCell, kPassNumber));
         rebuildPosition();
     }
     recordResultIfOver();
@@ -620,6 +701,10 @@ void recordMove(Move move, Player mover) {
     if (g_game.phase == GamePhase::Playing) {
         if (g_position.gameOver()) {
             endGame(GameEnd::Stones);
+        } else if (g_game.kind == GameKind::AiVsAi) {
+            // Two machines: the next one starts as soon as this move is on the
+            // record.  Nothing waits for a human, so nothing has to be asked.
+            aiGameStep();
         } else if (humanToMove()) {
             // The engine just moved: its tree is rooted here, so this search costs
             // what the move already spent on it and runs while the user thinks.
@@ -698,6 +783,46 @@ double liveRate() {
 bool sendEngine(const std::string& line) {
     if (!g_engineClient.running()) return false;
     return g_engineClient.send(line);
+}
+
+// ---------------------------------------------------------------------------
+// Engine slots
+//
+// Three programs can be alive over a session: the review engine (slot 0), and the
+// two sides of an AI-vs-AI game (slots 1 and 2).  Only one of them searches at a
+// time, which is what lets the rest of this file keep one "search in flight" --
+// `g_analysisId`, `g_analysisNode`, `g_pendingReplyId` -- as long as the slot it
+// belongs to travels with it.
+// ---------------------------------------------------------------------------
+EngineClient& clientAt(int slot) {
+    if (slot == 1) return g_ai[0].client;
+    if (slot == 2) return g_ai[1].client;
+    return g_engineClient;
+}
+
+bool sendTo(int slot, const std::string& line) {
+    EngineClient& client = clientAt(slot);
+    return client.running() && client.send(line);
+}
+
+// Whether an AI-vs-AI game is running.  It is the only state in which the two AI
+// engines are alive.
+bool aiGameRunning() {
+    return g_game.kind == GameKind::AiVsAi && g_game.phase == GamePhase::Playing;
+}
+
+// Whether the search's numbers belong on screen.  They are advice while a human
+// plays against the engine, so a human-vs-AI game keeps them off the board; an
+// AI-vs-AI game has nobody to advise, and hiding them was not asked for.
+bool showsAnalysisNow() {
+    if (g_game.phase != GamePhase::Playing) return true;
+    return g_game.kind == GameKind::AiVsAi;
+}
+
+int slotForSide(Player side) { return side == Player::Red ? 1 : 2; }
+
+const SidePlan& planForSide(Player side) {
+    return side == Player::Red ? g_game.red : g_game.black;
 }
 
 void applyEngineAnalysis(int node, const std::string& payload, const std::string& commandId) {
@@ -1562,6 +1687,232 @@ bool startEngineProcess() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// AI vs AI: two engines, one game
+//
+// Each side gets its own process, so a model, a backend, and a tree are never
+// shared between the two players.  The review engine is stopped for the length of
+// the game and started again when it ends; that keeps two engines alive, not
+// three, and its board is rebuilt from the record afterwards anyway.
+// ---------------------------------------------------------------------------
+
+// The program that can run this side: a .onnx model belongs to the ONNX front end
+// and a .bin model to the mainline engine, exactly as in the review engine's own
+// discovery.  The model-free route is the mainline engine's.
+std::wstring enginePathForPlan(const SidePlan& plan) {
+    if (plan.choice == EngineChoice::MctsNn && !plan.model.empty()) {
+        return enginePathForModel(plan.model);
+    }
+    if (!g_enginePath.empty()) {
+        const EngineProbe pinned = probeEngine(g_enginePath);
+        if (pinned.answered && pinned.engine != "numerith_onnx") return g_enginePath;
+    }
+    return chooseEnginePath();
+}
+
+// Starts one side, and leaves it on the right board with the right rules, A
+// value, model and engine.  Every command is checked: a side that cannot be
+// configured is an error the caller shows before a game is started with it.
+bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
+    AiEngine& ai = g_ai[index];
+    ai.client.stop();
+    ai.ready = false;
+    ai.choice = plan.choice;
+    ai.model = plan.model;
+
+    const std::wstring path = enginePathForPlan(plan);
+    if (path.empty()) {
+        *error = L"找不到可用的引擎：把 shuyi_engine.exe 放到程序旁边，或 引擎 → 选择引擎程序…";
+        return false;
+    }
+    const EngineProbe probe = probeEngine(path);
+    if (!probe.answered) {
+        *error = L"这个程序没有回应 capabilities，看起来不是数弈引擎：\n" + path;
+        return false;
+    }
+    if (probe.proto != std::to_string(kUiProtocolVersion)) {
+        *error = L"引擎的协议版本是 " +
+                 widen(probe.proto.empty() ? "?" : probe.proto) + L"，本界面需要 " +
+                 std::to_wstring(kUiProtocolVersion) + L"。\n两者是独立程序，必须使用同一协议版本。";
+        return false;
+    }
+    const bool onnxEngine = probe.engine == "numerith_onnx";
+    if (plan.choice == EngineChoice::MctsNn && isOnnxModelPath(plan.model) != onnxEngine) {
+        *error = onnxEngine ? L"这个 ONNX 引擎不能加载 .bin 模型，请换一个 .onnx 模型"
+                            : L"主线引擎不能加载 .onnx 模型，请换一个 .bin 模型";
+        return false;
+    }
+
+    std::wstring failure;
+    if (!ai.client.start(path, &failure)) {
+        *error = failure.empty() ? L"引擎启动失败：" + path : failure;
+        return false;
+    }
+    ai.path = path;
+
+    // A rejected command has to stop the start-up: a silently half-configured
+    // engine would fail on the first move instead of here.
+    const auto run = [&](const std::string& line, int timeoutMs = 8000) {
+        if (!failure.empty()) return;
+        std::string reply;
+        if (!ai.client.command(line, &reply, timeoutMs)) {
+            failure = L"引擎没有回应 " + widen(line);
+        } else if (!reply.empty() && reply[0] == '?') {
+            failure = L"引擎拒绝 " + widen(line) + L"：\n" + widen(reply.substr(1));
+        }
+    };
+    run("boardsize 9");
+    run(std::string("ruleset ") + rulesetName(g_ruleset));
+    run("set_a " + formatAValue(g_aValue));
+    if (plan.choice == EngineChoice::MctsNn) {
+        run("set_model " + plan.model, onnxEngine ? 30000 : 8000);
+    }
+    run(std::string("set_engine ") + engineChoiceName(plan.choice));
+    if (!onnxEngine) run("set_backend auto");
+    // The budgets are the side's own; `genmove` with no visit limit falls back to
+    // the clock, `analyze` with no limit is stopped from here.
+    run("set_visits " + std::to_string(std::max(1, plan.visits)));
+    run("set_time " + std::to_string(std::max(1, plan.timeMs)));
+    run("clear_board");
+    if (!failure.empty()) {
+        ai.client.stop();
+        ai.ready = false;
+        *error = failure;
+        return false;
+    }
+    ai.ready = true;
+    return true;
+}
+
+void stopAiEngines() {
+    for (AiEngine& ai : g_ai) {
+        ai.client.stop();
+        ai.ready = false;
+        ai.choice = EngineChoice::Off;
+        ai.model.clear();
+        ai.path.clear();
+    }
+    g_aiDeadline = 0;
+    g_aiStopPending = false;
+    if (g_searchSlot != 0) g_searchSlot = 0;
+}
+
+// The board the two engines share: every move of the game so far, in order.  The
+// record is the source of truth, so both sides see the same position the window
+// does -- a game continued from a position on screen starts from that line.
+void syncAiBoards() {
+    for (int i = 0; i < 2; ++i) {
+        if (!g_ai[i].ready) continue;
+        g_ai[i].client.send("stop");
+        g_ai[i].client.send("clear_board");
+    }
+    ++g_analysisRun;
+    for (int id : g_record.line(g_record.current())) {
+        const int ply = g_record.depth(id) - 1;
+        const char* side = (ply % 2 == 0) ? "red" : "black";
+        const Move move = g_record.node(id).move;
+        const std::string line =
+            std::string("play ") + side + " " +
+            (isPass(move) ? std::string("pass")
+                          : squareName(move.cell) + " " +
+                                std::to_string(static_cast<int>(move.number)));
+        for (int i = 0; i < 2; ++i) {
+            if (g_ai[i].ready) g_ai[i].client.send(line);
+        }
+    }
+}
+
+// The move the search is recommending.  `best` is the engine's own answer; the
+// ranked cells are what the panel's first row shows, so falling back to them keeps
+// "the move the numbers point at" and "the move that gets played" the same thing
+// even in a snapshot that arrived without a `best` field.
+Move aiGameChoice() {
+    const EngineAnalysisView& view = currentAnalysis();
+    if (!view.valid) return Move{};
+    if (view.best.valid() && g_position.isLegal(view.best)) return view.best;
+    for (int cell : rankAnalysisCells(view, g_position)) {
+        if (!view.hasCell[cell]) continue;
+        const Move move = view.cells[cell].move;
+        if (move.valid() && g_position.isLegal(move)) return move;
+    }
+    return Move{};
+}
+
+// The search for this side is over: play what it concluded, then let the other
+// side think.  A side with nothing to play ends the game rather than stalling it.
+void aiGamePlayBest() {
+    g_thinking = false;
+    g_analysisOn = false;
+    g_aiDeadline = 0;
+    if (!aiGameRunning()) return;
+    if (g_position.gameOver()) {
+        endGame(GameEnd::Stones);
+        return;
+    }
+    Move move = aiGameChoice();
+    if (!move.valid() && g_position.mustPass()) move = Move(kPassCell, kPassNumber);
+    if (!move.valid()) {
+        g_engineMessage = L"这一侧没有给出可走的着法";
+        g_game.note = L"没有着法";
+        endGame(GameEnd::Abandon);
+        return;
+    }
+    recordMove(move, g_position.sideToMove());
+}
+
+// One machine move: ask the side to move for its search, with that side's budget.
+// Analysis mode streams the numbers to the panel and plays the move they point at
+// when the budget is spent; genmove asks for the move alone and publishes nothing.
+void aiGameStep() {
+    if (!aiGameRunning() || g_thinking || g_enginePending) return;
+    if (g_position.gameOver()) {
+        endGame(GameEnd::Stones);
+        return;
+    }
+    const Player side = g_position.sideToMove();
+    const int slot = slotForSide(side);
+    const SidePlan& plan = planForSide(side);
+    if (!g_ai[slot - 1].ready) {
+        g_engineMessage = L"这一侧的引擎没有准备好";
+        endGame(GameEnd::Abandon);
+        return;
+    }
+    const std::string turn = side == Player::Red ? "red" : "black";
+    const int visits = plan.budget == SideBudget::Visits ? std::max(1, plan.visits) : 0;
+
+    g_searchSlot = slot;
+    g_analysisNode = g_record.current();
+    g_analysisId = std::to_string(++g_commandId);
+    g_analysisFinished = false;
+    g_silentAnalysis = false;
+    g_snapshot = false;
+    g_thinking = true;
+    g_engineMessage = side == Player::Red ? L"红方思考中…" : L"黑方思考中…";
+    sendTo(slot, "stop");
+
+    if (g_game.analysisMode) {
+        g_analysisOn = true;
+        g_aiStopPending = false;
+        // An analysis with no visit limit is not stopped by the engine's clock, so
+        // a time budget means: search until the deadline, then stop it here.
+        g_aiDeadline = plan.budget == SideBudget::TimeMs ? GetTickCount() + std::max(50, plan.timeMs)
+                                                         : 0;
+        sendTo(slot, g_analysisId + " analyze " + turn + " " + std::to_string(visits));
+    } else {
+        // genmove: the engine answers with a move and the window keeps no numbers.
+        g_analysisOn = false;
+        g_analysisNode = -1;
+        g_aiDeadline = 0;
+        g_enginePending = true;
+        g_pendingReplyId = g_analysisId;
+        if (plan.budget == SideBudget::TimeMs) {
+            sendTo(slot, "set_time " + std::to_string(std::max(50, plan.timeMs)));
+        }
+        sendTo(slot, g_pendingReplyId + " genmove " + turn + " " + std::to_string(visits));
+    }
+    refresh(true);
+}
+
 // ---------------------------------------------------------------- settings ---
 HWND g_settingsWnd = nullptr;
 HWND g_settingsAnalysisEdit = nullptr;
@@ -1787,7 +2138,10 @@ void setEngineChoice(EngineChoice choice) {
     refresh();
 }
 
-void handleEngineLine(const std::string& raw) {
+void handleEngineLine(int slot, const std::string& raw) {
+    // Only the engine that is searching now may speak: an answer from the side
+    // that just moved is about a position the window has already left.
+    if (slot != g_searchSlot) return;
     std::string line = raw;
     std::string commandId;
     const std::size_t space = line.find(' ');
@@ -1812,10 +2166,23 @@ void handleEngineLine(const std::string& raw) {
         if ((g_analysisOn || g_enginePending || g_silentAnalysis || g_snapshot) &&
             g_analysisNode >= 0 && commandId == running) {
             applyEngineAnalysis(g_analysisNode, line.substr(5), commandId);
+            // Who is thinking is the one thing the panel cannot read off the
+            // analysis of a position both sides could have produced.
+            if (aiGameRunning()) {
+                g_engineMessage = g_position.sideToMove() == Player::Red ? L"红方思考中…"
+                                                                       : L"黑方思考中…";
+            }
         }
         return;
     }
     if (line.rfind("= done", 0) == 0) {
+        // An AI game's move was one search: its budget is spent, so the position
+        // has its analysis and the move that analysis recommends is the move.
+        if (aiGameRunning()) {
+            if (commandId != g_analysisId) return;
+            aiGamePlayBest();
+            return;
+        }
         // The analysis ran out of budget on its own.  The numbers stay on screen
         // and the tree stays in the engine, so Space can extend it.  A budget that
         // ends late belongs to a search that is no longer the one on screen
@@ -1841,13 +2208,29 @@ void handleEngineLine(const std::string& raw) {
         refresh();
         return;
     }
-    if (line.rfind("= stopped", 0) == 0) return;
+    if (line.rfind("= stopped", 0) == 0) {
+        // A time budget in an AI game's analysis mode is a stop sent from here
+        // (the engine only bounds a search by the clock in `genmove`), so the
+        // reply is the moment the numbers are final and the move can be played.
+        if (g_aiStopPending) {
+            g_aiStopPending = false;
+            if (aiGameRunning() && commandId == g_analysisId) aiGamePlayBest();
+        }
+        return;
+    }
     if (!line.empty() && line[0] == '?') {
         const bool wasPending = g_enginePending;
         g_engineMessage = L"引擎错误：" + widen(line.substr(1));
         g_enginePending = false;
         g_pendingReplyId.clear();
         g_thinking = false;
+        // An AI game cannot carry on without the side that refused: leave the
+        // record as it stands rather than sit on a position nobody will move.
+        if (aiGameRunning()) {
+            g_game.note = L"引擎错误";
+            endGame(GameEnd::Abandon);
+            return;
+        }
         if (wasPending) refresh();
         return;
     }
@@ -1899,7 +2282,10 @@ void handleEngineLine(const std::string& raw) {
 }
 
 void drainEngineLines() {
-    for (const std::string& line : g_engineClient.drain()) handleEngineLine(line);
+    for (const std::string& line : g_engineClient.drain()) handleEngineLine(0, line);
+    for (int i = 0; i < 2; ++i) {
+        for (const std::string& line : g_ai[i].client.drain()) handleEngineLine(i + 1, line);
+    }
 }
 
 void syncRulesetChecks() {
@@ -1977,10 +2363,11 @@ Layout computeLayout(HWND hwnd) {
     const int bottom = result.client.bottom - barHeight - scale(8);
     const int slotHeight = bottom - top;
 
-    // During a game the analysis panel is not drawn at all: the board and the
-    // record get the room back, and there is no panel to read the engine's
-    // numbers off while it is the opponent.
-    result.analysisPanel = g_game.phase != GamePhase::Playing;
+    // During a game against the engine the analysis panel is not drawn at all: the
+    // board and the record get the room back, and there is no panel to read the
+    // engine's numbers off while it is the opponent.  A game between two engines
+    // has nobody to advise, so its numbers stay.
+    result.analysisPanel = showsAnalysisNow();
     const int leftMin = result.analysisPanel ? scale(292) : 0;
     const int rightMin = scale(246);
     // A panel has no use beyond a certain width -- these hold at full screen and
@@ -2733,8 +3120,18 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         const COLORREF sideColour = side == Player::Red ? kRed : RGB(15, 17, 22);
         filledCircle(dc, x + scale(8), y + scale(11), scale(6), sideColour,
                      side == Player::Red ? RGB(244, 164, 150) : kBlackSoft, 1);
-        const std::wstring turn = g_thinking ? std::wstring(L"电脑思考中…")
-                                             : (side == Player::Red ? L"红方行棋" : L"黑方行棋");
+        // Who is thinking: against a human it is "the computer", between two
+        // machines it is one of them, and the board alone does not say which.
+        std::wstring turn;
+        if (g_thinking) {
+            if (g_game.kind == GameKind::AiVsAi) {
+                turn = side == Player::Red ? L"红方思考中…" : L"黑方思考中…";
+            } else {
+                turn = L"电脑思考中…";
+            }
+        } else {
+            turn = side == Player::Red ? L"红方行棋" : L"黑方行棋";
+        }
         drawTextAt(dc, turn, x + scale(22), y, width - scale(22), scale(24), g_fontTurn, kText,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
@@ -2939,10 +3336,11 @@ void drawRecordTree(HDC dc, const Layout& layout) {
         // of the row, never the row's own colour.  A fill reads as "this row is
         // tagged", a block reads as "this move scored x", and it stays visible
         // under the selection, which is exactly when you are looking at the move in
-        // question.  During a game it is off: a colour that says which moves were
-        // good is an evaluation, and the opponent is the machine.
+        // question.  Against a human it is off: a colour that says which moves were
+        // good is an evaluation, and the opponent is the machine.  Between two
+        // machines there is nobody to help, so it stays.
         MoveVerdict verdict;
-        const bool hasVerdict = g_game.phase != GamePhase::Playing && node.parent >= 0 &&
+        const bool hasVerdict = showsAnalysisNow() && node.parent >= 0 &&
                                 moveVerdict(g_record.node(node.parent), node, &verdict);
         if (hasVerdict) {
             // A clear gain is a find (blue): the position turned out better than the
@@ -3073,7 +3471,12 @@ void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         std::wstring line;
         if (g_thinking) {
-            line = L"电脑思考中…";
+            line = g_game.kind == GameKind::AiVsAi
+                       ? (g_position.sideToMove() == Player::Red ? L"红方思考中…"
+                                                                 : L"黑方思考中…")
+                       : L"电脑思考中…";
+        } else if (g_game.kind == GameKind::AiVsAi) {
+            line = L"AI 对局 · 红 " + budgetText(g_game.red) + L" / 黑 " + budgetText(g_game.black);
         } else {
             line = g_game.human == Player::Red ? L"人机 · 你执红" : L"人机 · 你执黑";
             line += L" · 每步 " + formatVisits(g_game.visits) + L" 次";
@@ -3090,9 +3493,10 @@ void paintAll(HDC dc, const RECT& client) {
     const Chrome chrome = computeChrome(layout);
     const auto& analysis = currentAnalysis();
     // A position that carries an analysis shows it, engine running or not: a
-    // record saved with numbers is the case this rule is for.  During a game the
-    // analysis is in the record all the same -- only not on screen.
-    const auto rankedCells = (analysis.valid && g_game.phase != GamePhase::Playing)
+    // record saved with numbers is the case this rule is for.  Against a human, a
+    // game's analysis is in the record all the same -- only not on screen; between
+    // two engines it is exactly what the panel is there to watch.
+    const auto rankedCells = (analysis.valid && showsAnalysisNow())
                                  ? rankAnalysisCells(analysis, g_position)
                                  : std::vector<int>{};
     drawBoard(dc, layout, rankedCells);
@@ -3112,7 +3516,10 @@ void refresh(bool immediate) {
 void syncGameMenu() {
     if (!g_gameMenu) return;
     const bool playing = g_game.phase == GamePhase::Playing;
-    EnableMenuItem(g_gameMenu, ID_GAME_RESIGN, MF_BYCOMMAND | (playing ? MF_ENABLED : MF_GRAYED));
+    // Resigning is a human's way out; in a game between two engines there is
+    // nobody to resign.
+    const bool resignable = playing && g_game.kind == GameKind::HumanVsAi;
+    EnableMenuItem(g_gameMenu, ID_GAME_RESIGN, MF_BYCOMMAND | (resignable ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(g_gameMenu, ID_GAME_END, MF_BYCOMMAND | (playing ? MF_ENABLED : MF_GRAYED));
 }
 
@@ -3170,6 +3577,12 @@ void needEngine(const wchar_t* detail) {
 // is a review surface and moves come from the mouse.
 void maybeAiMove() {
     if (!aiToMove() || g_thinking || g_enginePending) return;
+    // A game between two engines has its own two processes and its own budget per
+    // side; nothing here applies to it.
+    if (g_game.kind == GameKind::AiVsAi) {
+        aiGameStep();
+        return;
+    }
     if (g_engineChoice != EngineChoice::Off && g_engineReady && g_engineClient.running()) {
         g_enginePending = true;
         g_thinking = true;
@@ -3210,6 +3623,11 @@ std::wstring gamesFolder() {
 }
 
 std::wstring gameRecordName() {
+    if (g_game.kind == GameKind::AiVsAi) {
+        // Nobody played a colour here, so the side the user "had" says nothing;
+        // what identifies the file is that two engines played it.
+        return g_game.stamp + L" AI对局 " + outcomeText(g_game.result);
+    }
     const wchar_t* side = g_game.human == Player::Red ? L"执红" : L"执黑";
     return g_game.stamp + L" " + side + L" " + outcomeText(g_game.result);
 }
@@ -3277,6 +3695,16 @@ void endGame(GameEnd reason, bool notify) {
     g_pendingReplyId.clear();
     g_thinking = false;
     sendEngineStopIfRunning();
+    if (g_game.kind == GameKind::AiVsAi) {
+        // The game's two processes have no further use, and the review engine is
+        // the one the window needs back -- on the position the game ended on, so
+        // Space and the panel work again.
+        stopAiEngines();
+        if (g_engineChoice != EngineChoice::Off) {
+            g_engineReady = false;
+            startEngineProcess();
+        }
+    }
     syncGameMenu();
     g_engineMessage = L"对局结束";
     if (notify) {
@@ -3358,6 +3786,37 @@ void startGame(EngineChoice choice, const std::string& model, Player human, int 
     refresh(true);
     if (aiToMove()) maybeAiMove();
     else startSilentAnalysis();
+}
+
+// Two machines play; nobody sits at the board.  Both engines are configured
+// before the record is touched, because a side that cannot start is a dialog
+// error, not a game that stops after one move.
+void startAiGame(const SidePlan& red, const SidePlan& black, bool analysisMode, bool fromHere) {
+    if (g_game.phase == GamePhase::Playing) endGame(GameEnd::Abandon);
+    stopEngineProcess();
+    std::wstring error;
+    const bool redStarted = startAiEngine(0, red, &error);
+    const bool blackStarted = redStarted && startAiEngine(1, black, &error);
+    if (!redStarted || !blackStarted) {
+        stopAiEngines();
+        if (g_engineChoice != EngineChoice::Off) startEngineProcess();
+        MessageBoxW(g_hwnd, error.c_str(), L"新建 AI 对局", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!fromHere) resetGame();
+    g_game = GameSession();
+    g_game.kind = GameKind::AiVsAi;
+    g_game.phase = GamePhase::Playing;
+    g_game.analysisMode = analysisMode;
+    g_game.red = red;
+    g_game.black = black;
+    g_game.stamp = localStamp();
+    clearAnalysisState();
+    syncAiBoards();
+    syncGameMenu();
+    g_engineMessage = L"AI 对局开始";
+    refresh(true);
+    aiGameStep();
 }
 
 void acceptGameDialog() {
@@ -3580,6 +4039,327 @@ void openGameDialog() {
     ShowWindow(g_gameWnd, SW_SHOW);
     SetForegroundWindow(g_gameWnd);
     SetFocus(g_gameEngineBox);
+}
+
+// ---------------------------------------------------------------------------
+// 新建 AI 对局
+//
+// Two machine players, each with its own engine process and its own budget, and a
+// choice of how a move is produced: an analysis (so the numbers on screen are the
+// ones the move came from) or a bare genmove (no analysis at all).  The game runs
+// by itself from there -- this dialog is the only place anything is decided.
+// ---------------------------------------------------------------------------
+HWND g_aiGameWnd = nullptr;
+HWND g_aiEngineBox[2] = {nullptr, nullptr};
+HWND g_aiBudgetBox[2] = {nullptr, nullptr};
+HWND g_aiUnitBox[2] = {nullptr, nullptr};
+HWND g_aiAnalysisRadio = nullptr;
+HWND g_aiGenmoveRadio = nullptr;
+HWND g_aiFromHereCheck = nullptr;
+// Parallel to each combo box's entries: entry 0 is plain MCTS, then one per model.
+std::vector<std::pair<EngineChoice, std::string>> g_aiEngineItems[2];
+// Remembered between openings: a second game usually wants the same two engines.
+SidePlan g_aiPlan[2];
+bool g_aiPlanValid = false;
+bool g_aiAnalysisMode = true;
+
+SidePlan defaultSidePlan() {
+    SidePlan plan;
+    plan.visits = std::max(1, g_playVisits);
+    plan.timeMs = 1000;
+    std::string model = g_nnModelPath;
+    if (model.empty() && !g_modelList.empty()) model = g_modelList.front().enginePath;
+    if (!model.empty()) {
+        plan.choice = EngineChoice::MctsNn;
+        plan.model = model;
+    } else {
+        plan.choice = EngineChoice::Mcts;
+    }
+    return plan;
+}
+
+void closeAiGameDialog() {
+    if (!g_aiGameWnd) return;
+    EnableWindow(g_hwnd, TRUE);
+    DestroyWindow(g_aiGameWnd);
+    g_aiGameWnd = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        g_aiEngineBox[i] = nullptr;
+        g_aiBudgetBox[i] = nullptr;
+        g_aiUnitBox[i] = nullptr;
+        g_aiEngineItems[i].clear();
+    }
+    g_aiAnalysisRadio = nullptr;
+    g_aiGenmoveRadio = nullptr;
+    g_aiFromHereCheck = nullptr;
+    SetForegroundWindow(g_hwnd);
+    refresh();
+}
+
+// A model is trained for one rule set; a side that would fail on its first search
+// is refused here, where the choice was made.
+bool aiPlanRulesetOk(const SidePlan& plan) {
+    if (plan.choice != EngineChoice::MctsNn) return true;
+    const int index = modelIndexFor(plan.model);
+    if (index < 0) return true;
+    const ModelEntry& entry = g_modelList[static_cast<std::size_t>(index)];
+    if (entry.onnx) return true;
+    if (entry.ruleset >= 0 && rulesetCompatible(static_cast<Ruleset>(entry.ruleset), g_ruleset)) {
+        return true;
+    }
+    std::wstring text = L"这个模型是用“";
+    text += modelRulesetHint(entry);
+    text += L"规则”训练的，当前是“";
+    text += rulesetLabel(g_ruleset);
+    text += L"规则”。";
+    MessageBoxW(g_hwnd, text.c_str(), L"模型与规则不匹配", MB_OK | MB_ICONINFORMATION);
+    return false;
+}
+
+void acceptAiGameDialog() {
+    if (!g_aiGameWnd) return;
+    SidePlan plans[2];
+    for (int i = 0; i < 2; ++i) {
+        int index = static_cast<int>(SendMessageW(g_aiEngineBox[i], CB_GETCURSEL, 0, 0));
+        if (index < 0 || index >= static_cast<int>(g_aiEngineItems[i].size())) index = 0;
+        const auto& item = g_aiEngineItems[i][static_cast<std::size_t>(index)];
+        plans[i].choice = item.first;
+        plans[i].model = item.second;
+        wchar_t buffer[32]{};
+        GetWindowTextW(g_aiBudgetBox[i], buffer, 32);
+        wchar_t* end = nullptr;
+        const long value = std::wcstol(buffer, &end, 10);
+        const int unit = static_cast<int>(SendMessageW(g_aiUnitBox[i], CB_GETCURSEL, 0, 0));
+        if (unit == 1) {
+            // A clock budget has a floor: below a few tens of milliseconds a
+            // search has not visited enough to have an opinion at all.
+            plans[i].budget = SideBudget::TimeMs;
+            plans[i].timeMs = static_cast<int>(std::clamp<long>(value, 50, 3600000));
+            plans[i].visits = std::max(1, g_aiPlan[i].visits);
+        } else {
+            plans[i].budget = SideBudget::Visits;
+            plans[i].visits = static_cast<int>(std::clamp<long>(value, 1, 50000000));
+            plans[i].timeMs = std::max(50, g_aiPlan[i].timeMs);
+        }
+    }
+    const bool analysisMode = SendMessageW(g_aiAnalysisRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool fromHere = SendMessageW(g_aiFromHereCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (fromHere && g_position.gameOver()) return;
+    if (!aiPlanRulesetOk(plans[0]) || !aiPlanRulesetOk(plans[1])) return;
+    // 开始 without "from the position on screen" replaces the record; asking before
+    // closing keeps the answer "no, keep it" from starting the game anyway.
+    if (!fromHere && !confirmDiscard()) return;
+    g_aiPlan[0] = plans[0];
+    g_aiPlan[1] = plans[1];
+    g_aiAnalysisMode = analysisMode;
+    closeAiGameDialog();
+    startAiGame(plans[0], plans[1], analysisMode, fromHere);
+}
+
+LRESULT CALLBACK aiGameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_ERASEBKGND: {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        fillRectColor(reinterpret_cast<HDC>(wParam), client, kPanel);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kText);
+        return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_AI_START: acceptAiGameDialog(); return 0;
+        case ID_AI_CANCEL: closeAiGameDialog(); return 0;
+        // Two plain radio buttons are not a dialog's radio group: whichever one
+        // was clicked, the pair is set here so exactly one is ever checked.
+        case ID_AI_MODE_ANALYSIS:
+        case ID_AI_MODE_GENMOVE: {
+            const bool analysis = LOWORD(wParam) == ID_AI_MODE_ANALYSIS;
+            SendMessageW(g_aiAnalysisRadio, BM_SETCHECK,
+                         analysis ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(g_aiGenmoveRadio, BM_SETCHECK,
+                         analysis ? BST_UNCHECKED : BST_CHECKED, 0);
+            return 0;
+        }
+        default: return 0;
+        }
+    case WM_CLOSE:
+        closeAiGameDialog();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            closeAiGameDialog();
+            return 0;
+        }
+        if (wParam == VK_RETURN) {
+            acceptAiGameDialog();
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void fillAiEngineBox(int side, const SidePlan& plan) {
+    HWND box = g_aiEngineBox[side];
+    SendMessageW(box, CB_RESETCONTENT, 0, 0);
+    g_aiEngineItems[side].clear();
+    SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
+    g_aiEngineItems[side].emplace_back(EngineChoice::Mcts, std::string());
+    int picked = 0;
+    if (g_modelList.empty()) scanModels();
+    for (const ModelEntry& entry : g_modelList) {
+        const std::wstring text = L"网络 · " + entry.label + L"（" + modelRulesetHint(entry) + L"）";
+        SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        g_aiEngineItems[side].emplace_back(EngineChoice::MctsNn, entry.enginePath);
+        if (plan.choice == EngineChoice::MctsNn && plan.model == entry.enginePath) {
+            picked = static_cast<int>(g_aiEngineItems[side].size()) - 1;
+        }
+    }
+    SendMessageW(box, CB_SETCURSEL, picked, 0);
+}
+
+void openAiGameDialog() {
+    if (g_aiGameWnd) {
+        SetForegroundWindow(g_aiGameWnd);
+        return;
+    }
+    if (g_game.phase == GamePhase::Playing) endGame(GameEnd::Abandon);
+    if (!g_aiPlanValid) {
+        g_aiPlan[0] = defaultSidePlan();
+        g_aiPlan[1] = defaultSidePlan();
+        g_aiPlanValid = true;
+    }
+    RECT main{};
+    GetWindowRect(g_hwnd, &main);
+    // The window is sized so the *client* is what the layout below assumes: a
+    // caption's worth of extra height would otherwise push the buttons out of the
+    // dialog, which is what happens when the two numbers are assumed equal.
+    const int clientWidth = scale(600);
+    const int clientHeight = scale(360);
+    RECT frame{0, 0, clientWidth, clientHeight};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    const int width = frame.right - frame.left;
+    const int height = frame.bottom - frame.top;
+    const int x = main.left + ((main.right - main.left) - width) / 2;
+    const int y = main.top + ((main.bottom - main.top) - height) / 2;
+    g_aiGameWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kAiGameClass, L"新建 AI 对局",
+                                  WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height, g_hwnd,
+                                  nullptr, g_instance, nullptr);
+    if (!g_aiGameWnd) return;
+
+    const auto label = [&](const std::wstring& text, int left, int top, int boxWidth,
+                           HFONT font = nullptr) {
+        HWND item = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                    left, top, boxWidth, scale(20), g_aiGameWnd, nullptr,
+                                    g_instance, nullptr);
+        SendMessageW(item, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(font ? font : g_fontUi), TRUE);
+        return item;
+    };
+
+    const wchar_t* sideNames[2] = {L"红方", L"黑方"};
+    const int comboTop[2] = {scale(18), scale(94)};
+    const int budgetTop[2] = {scale(54), scale(130)};
+    for (int side = 0; side < 2; ++side) {
+        label(sideNames[side], scale(16), comboTop[side] + scale(3), scale(70));
+        g_aiEngineBox[side] = CreateWindowExW(
+            0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+            scale(96), comboTop[side], scale(470), scale(288), g_aiGameWnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(side == 0 ? ID_AI_RED_ENGINE
+                                                                   : ID_AI_BLACK_ENGINE)),
+            g_instance, nullptr);
+        SendMessageW(g_aiEngineBox[side], WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+
+        label(L"每步预算", scale(16), budgetTop[side] + scale(3), scale(76));
+        g_aiBudgetBox[side] = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER |
+                                               ES_AUTOHSCROLL,
+            scale(96), budgetTop[side], scale(92), scale(24), g_aiGameWnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(side == 0 ? ID_AI_RED_BUDGET
+                                                                   : ID_AI_BLACK_BUDGET)),
+            g_instance, nullptr);
+        SendMessageW(g_aiBudgetBox[side], WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+
+        g_aiUnitBox[side] = CreateWindowExW(
+            0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            scale(192), budgetTop[side] - scale(2), scale(160), scale(120), g_aiGameWnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(side == 0 ? ID_AI_RED_UNIT
+                                                                   : ID_AI_BLACK_UNIT)),
+            g_instance, nullptr);
+        SendMessageW(g_aiUnitBox[side], WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(L"次访问（越多越强）"));
+        SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(L"毫秒（每步时间）"));
+
+        const SidePlan& plan = g_aiPlan[side];
+        const bool byTime = plan.budget == SideBudget::TimeMs;
+        SendMessageW(g_aiUnitBox[side], CB_SETCURSEL, byTime ? 1 : 0, 0);
+        wchar_t text[24]{};
+        std::swprintf(text, 24, L"%d", byTime ? std::max(50, plan.timeMs)
+                                              : std::max(1, plan.visits));
+        SetWindowTextW(g_aiBudgetBox[side], text);
+        fillAiEngineBox(side, plan);
+    }
+
+    label(L"对局方式", scale(16), scale(172), scale(76));
+    const auto radio = [&](const wchar_t* text, int top, UINT id, bool checked) {
+        HWND item = CreateWindowExW(0, L"BUTTON", text,
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP,
+                                    scale(96), top, scale(470), scale(22), g_aiGameWnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance,
+                                    nullptr);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        SendMessageW(item, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        return item;
+    };
+    g_aiAnalysisRadio = radio(L"分析模式：每步给出胜率与选点，落它推荐的第一手", scale(196),
+                              ID_AI_MODE_ANALYSIS, g_aiAnalysisMode);
+    g_aiGenmoveRadio = radio(L"genmove：只要着法，不产生分析数据", scale(220),
+                             ID_AI_MODE_GENMOVE, !g_aiAnalysisMode);
+
+    g_aiFromHereCheck =
+        CreateWindowExW(0, L"BUTTON", L"从当前局面开始（保留现在的棋谱到对局里）",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(250),
+                        scale(560), scale(22), g_aiGameWnd,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AI_FROM_HERE)), g_instance,
+                        nullptr);
+    SendMessageW(g_aiFromHereCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    if (g_position.gameOver()) {
+        EnableWindow(g_aiFromHereCheck, FALSE);
+    }
+
+    {
+        std::wstring hint = L"两侧各用一个独立的引擎进程；对局自动进行，";
+        hint += L"对局 → 结束对局 可以提前停下并保存棋谱。";
+        label(hint, scale(16), scale(276), scale(568), g_fontSmall);
+    }
+
+    const int buttonTop = clientHeight - scale(46);
+    HWND start = CreateWindowExW(0, L"BUTTON", L"开始",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 scale(404), buttonTop, scale(80), scale(28), g_aiGameWnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AI_START)),
+                                 g_instance, nullptr);
+    HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  scale(492), buttonTop, scale(80), scale(28), g_aiGameWnd,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AI_CANCEL)),
+                                  g_instance, nullptr);
+    for (HWND child : {start, cancel}) {
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    }
+
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(g_aiGameWnd, SW_SHOW);
+    SetForegroundWindow(g_aiGameWnd);
+    SetFocus(g_aiEngineBox[0]);
 }
 
 void handleBoardClick(int cell) {
@@ -3847,9 +4627,13 @@ void showGuide() {
     text += L"· 点击棋盘：落子。没有对局时两边都由你落，电脑不会自己走。\n";
     text += L"· 对局 → 新建人机对局：选引擎、AI 每步预算、你执红还是执黑、是否从当前局面开始。"
             L"对局中只有轮到你时才能落子；左侧面板不画，但当前分值（局面分 + A值）画在底部栏。\n";
-    text += L"· 对局 → 认输 / 结束对局：认输判你负，结束对局按当前局面判胜负。"
+    text += L"· 对局 → 新建 AI 对局：两台引擎自己下完整盘棋，不用你动手。红黑两侧各选引擎和模型、"
+            L"各自的每步预算（按访问量，或按每步毫秒数），再选对局方式——分析模式每步跑一次分析，"
+            L"屏幕上的胜率、选点和主变就是这一手的来历；genmove 只要着法，不产生分析数据。"
+            L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示。\n";
+    text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
             L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
-            L"（文件名是开始时间 + 你执哪方 + 结果）。\n";
+            L"（文件名是开始时间 + 你执哪方 + 结果；AI 对局写 AI对局）。\n";
     text += L"· 空格：开始 / 暂停分析；分析到上限后再按一次会继续，不再限量。开着分析落子，"
             L"会在新局面自动接着算（到过上限也一样）。对局中空格不做事。\n";
     text += L"· ↑ / ↓ 或鼠标滚轮：在棋谱里上一步 / 下一步（↓ 走主干；滚轮在棋谱面板上是滚动那一列，"
@@ -3862,9 +4646,9 @@ void showGuide() {
             L"开始”的新对局。关窗口时棋谱没存会问要不要保存（是 = 存完再退，取消 = 不退）。\n";
     text += L"· 左侧面板是分析的产物，右侧是棋谱：每一着一行，换个走法会在那一手下面缩进出一段变着"
             L"（行首的 ⌞ 紧贴这一行的手数，上端停在分叉那一行的下面），实际走的下一手排在变着之后；"
-            L"回到旧行时原来的分析还在。对局中左侧不显示，局面上的分析标记也不画——"
-            L"那些数字就是建议。\n";
-    text += L"· 对局中棋谱每行的评估色块也不显示；对局一结束，面板、标记和色块一起回来，"
+            L"回到旧行时原来的分析还在。人机对局中左侧不显示，局面上的分析标记也不画——"
+            L"那些数字就是建议；两台引擎对下时没人可建议，面板和标记照常显示。\n";
+    text += L"· 人机对局中棋谱每行的评估色块也不显示；对局一结束，面板、标记和色块一起回来，"
             L"整盘的分析都在：AI 每一步的搜索就是那个局面的分析，落子后又顺着同一棵搜索树"
             L"接着算你在想的这个局面，所以两边都不白算。\n";
     text += L"· 左侧走势折线画整盘棋：实线走主干（每处分叉优先左侧），只在当前点的分叉处另画一支"
@@ -3961,6 +4745,7 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(rulesetMenu, MF_STRING, ID_RULESET_CLASSIC, L"现行规则（无阻挡）");
 
     AppendMenuW(game, MF_STRING, ID_GAME_NEW, L"新建人机对局…\tCtrl+N");
+    AppendMenuW(game, MF_STRING, ID_GAME_NEW_AI, L"新建 AI 对局…（两台引擎自动对下）");
     AppendMenuW(game, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_RESIGN, L"认输");
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_END, L"结束对局");
@@ -4023,7 +4808,18 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_TIMER:
         if (wParam == 1) {
             drainEngineLines();
-            if (g_engineChoice != EngineChoice::Off && (g_analysisOn || g_enginePending)) refresh();
+            // A side with a time budget asked for a search the engine will not end
+            // by itself (an analysis has no clock), so the deadline turns into the
+            // `stop` that ends it, and the reply carries the final numbers.
+            if (g_aiDeadline != 0 && !g_aiStopPending &&
+                static_cast<int>(GetTickCount() - g_aiDeadline) >= 0) {
+                g_aiStopPending = true;
+                sendTo(g_searchSlot, "stop");
+            }
+            if ((g_engineChoice != EngineChoice::Off || aiGameRunning()) &&
+                (g_analysisOn || g_enginePending)) {
+                refresh();
+            }
         }
         return 0;
 
@@ -4151,6 +4947,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_SAVE_RECORD: saveRecordToFile(); return 0;
         case ID_LOAD_RECORD: loadRecordFromFile(); return 0;
         case ID_GAME_NEW: openGameDialog(); return 0;
+        case ID_GAME_NEW_AI: openAiGameDialog(); return 0;
         case ID_GAME_RESIGN: endGame(GameEnd::Resign); return 0;
         case ID_GAME_END: endGame(GameEnd::Abandon); return 0;
         case ID_RULESET_CLASSIC: setRuleset(Ruleset::Classic); return 0;
@@ -4192,6 +4989,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         KillTimer(hwnd, 1);
         g_engineClient.stop();
+        stopAiEngines();
         destroyFonts();
         PostQuitMessage(0);
         return 0;
@@ -4385,6 +5183,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     gameClass.lpfnWndProc = gameProc;
     gameClass.lpszClassName = kGameClass;
     if (!RegisterClassExW(&gameClass)) return 1;
+
+    // And for the AI-vs-AI one.
+    WNDCLASSEXW aiGameClass = windowClass;
+    aiGameClass.lpfnWndProc = aiGameProc;
+    aiGameClass.lpszClassName = kAiGameClass;
+    if (!RegisterClassExW(&aiGameClass)) return 1;
 
     RECT windowRect{0, 0, scale(1120), scale(800)};
     AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, TRUE, 0);
