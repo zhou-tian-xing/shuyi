@@ -837,10 +837,63 @@ void testNoPassUsesTheModel() {
     CHECK(blocking.best.number == nopass.best.number);
 }
 
+// A search with no visit budget -- a clock, or an analysis a front end stops --
+// has to open its root the same way a budgeted one does: a handful of moves that
+// grows with the visits spent.  Sizing that opening from the configured ceiling
+// instead opened every selectable move at once, so the first ~64 visits went one
+// each to a different move and every number on the board read "1" -- the shape a
+// per-move *time* budget ran into, because a clock search has no requested budget
+// to size the opening from.
+//
+// The two halves are the same search stopped by the same rule; the second pins the
+// width to the old ceiling with `search.root_width`, so it reproduces the flat
+// profile and proves the assertion would catch it.
+void testRootOpeningWithoutVisits() {
+    struct Profile {
+        int opened = 0;   // cells the search opened (symmetry duplicates included)
+        int most = 0;     // the busiest cell: 1 means the first pass ate the visits
+    };
+    const auto profile = [](int pinnedWidth) {
+        EngineOptions options = optionsFor(90210);
+        options.mctsRootWidth = pinnedWidth;  // 0 = progressive opening
+        auto engine = makeEngine(EngineKind::Mcts, options);
+        Position position = classicStart();
+        std::atomic<bool> stop{false};
+        SearchRequest request;
+        request.visits = 0;       // no visit budget: it runs until it is stopped
+        request.timeLimitMs = 0;  // and not until a clock either
+        request.stop = &stop;
+        request.reportIntervalMs = 1;
+        request.onUpdate = [&](const Analysis& snapshot) {
+            if (snapshot.visits >= 24) stop.store(true, std::memory_order_relaxed);
+        };
+        const Analysis analysis = engine->search(position, request);
+        CHECK(analysis.valid);
+        CHECK(analysis.visits >= 8);  // the stop rule was reached at all
+        Profile result;
+        for (const CellAnalysis& cell : analysis.cells) {
+            if (!cell.hasData || cell.visits <= 0) continue;
+            ++result.opened;
+            result.most = std::max(result.most, cell.visits);
+        }
+        return result;
+    };
+
+    const Profile progressive = profile(0);
+    const Profile pinned = profile(64);
+    // The pinned search is the old behaviour: every opened move got exactly one
+    // visit before the stop, so no cell is ahead of any other.
+    CHECK(pinned.most == 1);
+    // The progressive one spends its visits: the opening is a fraction of them,
+    // and the move PUCT prefers collects the rest.
+    CHECK(progressive.most >= 2);
+    CHECK(progressive.opened > 0);
+    CHECK(progressive.opened < pinned.opened);
+}
+
 } // namespace
 
-int runEngineTests() {
-    testEngineKinds();
+int runEngineTests() {    testEngineKinds();
     testDirichletRoot();
     testNnModel();
     testEndgameExactScore();
@@ -856,5 +909,6 @@ int runEngineTests() {
     testExactEndgamePublished();
     testSymmetryReport();
     testVisitBudget();
+    testRootOpeningWithoutVisits();
     return failures;
 }

@@ -235,11 +235,12 @@ public:
         // *requested* budget opened the whole board for a 10k analysis, so a
         // paused-at-255-visit panel showed 80 moves at one visit each and no
         // search.  `spent / 16` keeps the opening at about 6% of the visits spent
-        // at any point.  A clock-based search keeps the configured ceiling, and
-        // `search.root_width` pins the number outright for either kind.
-        rootWidthCap_ = options_.mctsRootWidth > 0
-                            ? options_.mctsRootWidth
-                            : (visitLimit > 0 ? kRootOpeningWidth : options_.mctsRootChildren);
+        // at any point.  A search with no visit budget (a clock, or `analyze ... 0`
+        // until stopped) has no requested budget to size it from either -- it used
+        // to fall back to the configured ceiling and open 64 moves at once, which
+        // is the same shape the progressive opening exists to avoid.
+        // `search.root_width` pins the number outright.
+        rootWidthCap_ = options_.mctsRootWidth > 0 ? options_.mctsRootWidth : kRootOpeningWidth;
         int simulated = 0;
         do {
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
