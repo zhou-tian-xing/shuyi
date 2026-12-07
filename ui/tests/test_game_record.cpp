@@ -354,6 +354,47 @@ void testLabels() {
     check(!parseMoveLabel("a4-0", move), "number 0 is refused");
 }
 
+void testPlayers() {
+    // Who played each side is optional metadata: the window writes what it knows
+    // when a game starts, the file keeps it, and a record that predates the lines
+    // simply has neither.
+    GameRecord record;
+    record.play(0, moveAt("a4-2"));
+    record.setPlayers("you (red)", "tf2-b4c128nbt-s721707.bin");
+    const std::string text = record.save(Ruleset::NoPass);
+    check(text.find("#red you (red)\n") != std::string::npos, "the red side is written");
+    check(text.find("#black tf2-b4c128nbt-s721707.bin\n") != std::string::npos,
+          "the black side is written");
+
+    GameRecord loaded;
+    Ruleset ruleset = Ruleset::Classic;
+    std::string error;
+    check(loaded.load(text, &ruleset, &error), "a record with players loads");
+    check(loaded.redName() == "you (red)" && loaded.blackName() == "tf2-b4c128nbt-s721707.bin",
+          "both names come back whole, spaces included");
+
+    // A record from before these lines existed: no `#red` / `#black`, so both stay
+    // empty and the window draws nothing rather than guessing.
+    const std::string without =
+        "# shuyi record v2\nruleset nopass\nmoves a4:2 b2:5\n";
+    GameRecord old;
+    check(old.load(without, &ruleset, &error), "an older record still loads");
+    check(old.redName().empty() && old.blackName().empty(), "an older record has no players");
+
+    // One side can be known without the other: a human game against an engine that
+    // was started before the window knew which model it would load.
+    GameRecord half;
+    check(half.load("# shuyi record v2\nruleset nopass\n#red you\nmoves a4:2\n", &ruleset,
+                    &error),
+          "a half-annotated record loads");
+    check(half.redName() == "you" && half.blackName().empty(), "only the side that was set");
+
+    // Loading clears whatever the record held before: a second load must not keep
+    // the first file's names.
+    check(half.load(without, &ruleset, &error), "a second load works");
+    check(half.redName().empty() && half.blackName().empty(), "loading forgets the old names");
+}
+
 } // namespace
 
 int main() {
@@ -381,6 +422,8 @@ int main() {
     testVerdictCost();
     step("labels");
     testLabels();
+    step("players");
+    testPlayers();
     if (failures == 0) std::printf("game record tests passed\n");
     return failures == 0 ? 0 : 1;
 }

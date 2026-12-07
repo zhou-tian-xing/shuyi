@@ -218,6 +218,11 @@ void GameRecord::setAnalysis(int id, EngineAnalysisView analysis, int run) {
     node.run = run;
 }
 
+void GameRecord::setPlayers(std::string red, std::string black) {
+    redName_ = std::move(red);
+    blackName_ = std::move(black);
+}
+
 void GameRecord::writeLineText(std::string& out, int node) const {
     const auto& children = childrenOf(node);
     if (children.empty()) return;
@@ -238,10 +243,16 @@ void GameRecord::writeLineText(std::string& out, int node) const {
 //
 //   # shuyi record v2
 //   ruleset blocking
+//   #red 你
+//   #black tf2-b4c128nbt-s721707-d12131068.bin
 //   moves a4:2 b2:5 (c3:1 ) d4:7
 //   #node <path> wr <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|->
 //   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|-> [<line>]
 //   #cand <path> <move> <wr> <visits> <score>
+//
+// `#red` and `#black` are optional: who played each side, as the window knew it
+// when the game started.  A record that does not say simply has neither line, and
+// every reader so far skips `#`-prefixed lines it does not recognise.
 //
 // `<line>` (optional, appended) is the line the engine expects after that move,
 // comma separated, the move itself first: it is what the board previews when the
@@ -257,6 +268,18 @@ std::string GameRecord::save(Ruleset ruleset) const {
     out += "ruleset ";
     out += rulesetName(ruleset);
     out += '\n';
+    // Optional, and only when known: an empty line would claim the side is called
+    // nothing.
+    if (!redName_.empty()) {
+        out += "#red ";
+        out += redName_;
+        out += '\n';
+    }
+    if (!blackName_.empty()) {
+        out += "#black ";
+        out += blackName_;
+        out += '\n';
+    }
     out += "moves ";
     writeLineText(out, 0);
     while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
@@ -344,12 +367,24 @@ bool GameRecord::load(const std::string& text, Ruleset* ruleset, std::string* er
     Ruleset parsedRuleset = ruleset ? *ruleset : kDefaultRuleset;
     std::string moves;
     std::vector<std::string> analysisLines;
+    redName_.clear();
+    blackName_.clear();
     std::istringstream lines(text);
     std::string line;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const std::string trimmed = trim(line);
         if (trimmed.empty()) continue;
+        // Who played, when the file says.  Read before the generic `#` skip below,
+        // which is what lets every other reader ignore these lines.
+        if (trimmed.rfind("#red ", 0) == 0) {
+            redName_ = trim(trimmed.substr(5));
+            continue;
+        }
+        if (trimmed.rfind("#black ", 0) == 0) {
+            blackName_ = trim(trimmed.substr(7));
+            continue;
+        }
         // Analysis lines are comments to a reader that does not know them, which is
         // what keeps a record written by this version readable by an older one.
         if (trimmed.rfind("#node ", 0) == 0 || trimmed.rfind("#cell ", 0) == 0 ||

@@ -88,6 +88,15 @@ public:
 
     void setAnalysis(int id, EngineAnalysisView analysis, int run = -1);
 
+    // Who played the two sides.  Optional free text: the window writes what it
+    // knows when a game starts (你 for the human, the model's file name for an
+    // engine) and a loaded record brings its own two names back.  Nothing in the
+    // tree depends on them, and a record that does not say loads with both empty.
+    // UTF-8, because the file is text and the window converts at the edge.
+    const std::string& redName() const { return redName_; }
+    const std::string& blackName() const { return blackName_; }
+    void setPlayers(std::string red, std::string black);
+
     // PGN-like text: a header line, the rule set, then the moves.  Variations are
     // written inline in parentheses, right after the move they replace.  The rule
     // set is part of the record: replaying it under another rule set would produce
@@ -108,6 +117,11 @@ private:
 
     std::vector<RecordNode> nodes_;
     int current_ = 0;
+    // Who played, as the file's optional `#red` / `#black` lines say.  Empty means
+    // the record does not know, which is the state of every record written before
+    // those lines existed.
+    std::string redName_;
+    std::string blackName_;
 };
 
 // What a move did to the position it was played from, in the mover's own terms:

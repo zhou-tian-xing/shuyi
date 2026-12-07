@@ -71,20 +71,25 @@ COMMON_TAIL = """
 6. 文件菜单：新棋谱（清空）/ 保存棋谱（Ctrl+S）/ 载入棋谱 / 退出。棋谱是文本，分析一起存。
    会清空棋谱的操作都会先问一句（默认停在「否」）；关窗口时没保存的棋谱会问要不要存。
 7. 对局菜单：新建人机对局（Ctrl+N，选引擎、每步预算、执红还是执黑、是否从当前局面开始）、
-   认输、结束对局。对局中不画左侧面板，当前分值（局面分 + A值）画在底部栏；对局结束会弹窗，
+   新建 AI 对局（两台引擎自己下棋：红黑各选引擎与模型，各给自己的每步预算——次访问或毫秒——
+   再选「分析模式」或 genmove；整盘自动进行，不需要人）、认输、结束对局。人机对局中不画左侧
+   面板，当前分值（局面分 + A值）画在底部栏；AI 对局里面板和标记照常显示。对局结束会弹窗，
    并把带分析的棋谱存进 对局 文件夹。
+8. 底部栏右侧写着这一局的双方：(红方) 红块 vs 黑块 (黑方)，块里是这一侧的引擎或模型名，
+   人机对局里你那一侧写「你」。这条信息存在棋谱里，所以重开一盘旧棋谱也还看得见。
 
 引擎
 ----
-界面不含搜索代码：搜索在引擎里，两个程序只通过文本协议通信。发布页上和界面包并排有两个
-引擎包，里面的 `shuyi_engine.exe` 要和 shuyi.exe 并排：
+界面不含搜索代码：搜索在引擎里，两个程序只通过文本协议通信。发布页上和界面包并排有三个
+引擎包，主线的两个里面是 `shuyi_engine.exe`，要和 shuyi.exe 并排：
 
     shuyi-{version}-engine-cpu.zip    CPU 引擎，任何 x64 Windows 都能跑，无需额外组件
     shuyi-{version}-engine-cuda.zip   CUDA 引擎，需要 NVIDIA 驱动和 CUDA 12 运行时
+    shuyi-{version}-engine-onnx.zip   ONNX 引擎（numerith_onnx_engine.exe），另选
 
-两个包里都是 `shuyi_engine.exe`：先解压 CPU 的，想换 GPU 就把 CUDA 的覆盖上去。也可以把
-引擎放在别处，在 shuyi-ui.ini 里写 engine=<路径>。任何实现了 ENGINE_PROTOCOL.md 的程序都能
-配上——协议是纯文本的。
+CPU/CUDA 两个包里都是 `shuyi_engine.exe`：先解压 CPU 的，想换 GPU 就把 CUDA 的覆盖上去。
+也可以把引擎放在别处，在 shuyi-ui.ini 里写 engine=<路径>。任何实现了 ENGINE_PROTOCOL.md 的
+程序都能配上——协议是纯文本的。
 
 CUDA 版的前置条件是 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 在 PATH 或
 引擎旁边（装 CUDA Toolkit 12.x 即可），VC++ 运行库随包附带。

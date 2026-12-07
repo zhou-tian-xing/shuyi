@@ -730,6 +730,17 @@ std::wstring fileNameOf(const std::string& path) {
     return widen(name);
 }
 
+// What the record calls the machine on one side: the model it loaded, or the
+// model-free route's own name.  The human's side is 你, which is not a file.
+std::wstring engineSideName(EngineChoice choice, const std::string& model) {
+    if (choice == EngineChoice::Mcts) return L"MCTS";
+    if (choice == EngineChoice::MctsNn) {
+        if (model.empty()) return L"MCTS + 网络";
+        return fileNameOf(model);
+    }
+    return L"—";
+}
+
 // What the search has spent on this position, and how fast it is spending it.
 // The model is the user's own choice, so naming it in the panel told them nothing
 // they had not just selected; the effort is the number that changes while they
@@ -3397,6 +3408,90 @@ void drawRecordTree(HDC dc, const Layout& layout) {
 // ---------------------------------------------------------------------------
 // Bottom bar
 // ---------------------------------------------------------------------------
+// How wide the text is in a given font: the players strip is laid out from the
+// right edge, so every part of it needs its own width before it is drawn.
+int textWidth(HDC dc, const std::wstring& text, HFONT font) {
+    HGDIOBJ previous = SelectObject(dc, font);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
+    SelectObject(dc, previous);
+    return extent.cx;
+}
+
+// A name that does not fit, elided in the middle: model file names differ in their
+// tail (`-s<steps>-d<data>`), so cutting the end would leave two sides looking
+// identical -- which is exactly what the strip is there to tell apart.
+std::wstring ellipsizeMiddle(HDC dc, const std::wstring& text, HFONT font, int width) {
+    if (width <= 0) return std::wstring();
+    if (textWidth(dc, text, font) <= width) return text;
+    std::wstring best = L"…";
+    std::size_t low = 0;
+    std::size_t high = text.size();
+    while (low <= high) {
+        const std::size_t keep = (low + high) / 2;
+        const std::size_t head = (keep + 1) / 2;
+        const std::size_t tail = keep - head;
+        std::wstring candidate = text.substr(0, head) + L"…" + text.substr(text.size() - tail);
+        if (textWidth(dc, candidate, font) <= width) {
+            best = candidate;
+            low = keep + 1;
+        } else {
+            if (keep == 0) break;
+            high = keep - 1;
+        }
+    }
+    return best;
+}
+
+// Who plays red and who plays black, right-aligned: (红方) [你] vs [model.bin]
+// (黑方).  The blocks carry the sides' colours, so which name belongs to which
+// side is the colour itself and the parentheses only label the ends of the row.
+// The names come from the record, which saves them: a game re-opened from a file
+// shows its players too, and a record that never said draws nothing.
+// Returns the left edge of what was drawn, so the caller can put the game's status
+// in front of it.
+int drawPlayers(HDC dc, const Layout& layout, int top) {
+    const int height = scale(20);
+    const int gap = scale(6);
+    int right = layout.bottom.right - scale(16);
+    // Two labels, "vs", and the gaps are fixed; what is left is split between the
+    // two name blocks, which matter more than the status line ahead of them -- so
+    // the blocks get their room first and the status takes what remains.
+    const int fixed = scale(120);
+    const int statusRoom = scale(95);
+    const int blockMax = std::clamp((right - scale(470) - fixed - statusRoom) / 2, scale(56),
+                                    scale(210));
+    const auto quote = [&](const wchar_t* label) {
+        const int width = textWidth(dc, label, g_fontSmall) + scale(8);
+        right -= width;
+        drawTextAt(dc, label, right, top, width, height, g_fontSmall, kMuted,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
+    const auto block = [&](const std::wstring& text, COLORREF fill, COLORREF border) {
+        const std::wstring full = text.empty() ? std::wstring(L"—") : text;
+        const int width = std::min(blockMax, textWidth(dc, full, g_fontSmall) + scale(16));
+        right -= width;
+        const RECT box{right, top, right + width, top + height};
+        roundRect(dc, box, scale(4), fill, border);
+        const std::wstring shown = ellipsizeMiddle(dc, full, g_fontSmall, width - scale(12));
+        drawTextAt(dc, shown, box.left + scale(6), top, width - scale(12), height, g_fontSmall,
+                   kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        right -= gap;
+    };
+    quote(L"(黑方)");
+    block(widenUtf8(g_record.blackName()), RGB(26, 28, 34), RGB(104, 110, 122));
+    {
+        const int width = textWidth(dc, L"vs", g_fontSmall) + scale(6);
+        right -= width;
+        drawTextAt(dc, L"vs", right, top, width, height, g_fontSmall, kMuted,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        right -= gap;
+    }
+    block(widenUtf8(g_record.redName()), kRed, kRedSoft);
+    quote(L"(红方)");
+    return right;
+}
+
 void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
     fillRectColor(dc, layout.bottom, kPanel);
     line(dc, 0, layout.bottom.top, layout.bottom.right, layout.bottom.top, RGB(48, 54, 65));
@@ -3456,7 +3551,7 @@ void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
     drawTextAt(dc, ply, layout.bottom.right - scale(120), barTop + scale(11), scale(100), scale(20),
                g_fontSmall, kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     // During a game the left panel is gone, so this is the only place that says
-    // whose turn it is and what the game was set to.
+    // what the position is worth.
     if (g_game.phase == GamePhase::Playing) {
         // 当前分值: what the board is worth as it stands -- board score plus the A
         // value, which the rules decide.  The panel that carries it is not drawn
@@ -3469,21 +3564,34 @@ void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
         drawTextAt(dc, signedDecimal(total), layout.bottom.right - scale(190), barTop + scale(9),
                    scale(64), scale(24), g_fontBig, scoreColour(total),
                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        std::wstring line;
+    }
+
+    // Second row: who is playing, right-aligned, then the game's status in front of
+    // it.  The strip is drawn from the record, so it is there while a game runs, when
+    // it ends, and when a saved game is opened.
+    int stripLeft = layout.bottom.right - scale(16);
+    if (!g_record.redName().empty() || !g_record.blackName().empty()) {
+        stripLeft = drawPlayers(dc, layout, barTop + scale(30));
+    }
+    if (g_game.phase == GamePhase::Playing) {
+        std::wstring status;
         if (g_thinking) {
-            line = g_game.kind == GameKind::AiVsAi
-                       ? (g_position.sideToMove() == Player::Red ? L"红方思考中…"
-                                                                 : L"黑方思考中…")
-                       : L"电脑思考中…";
+            status = g_game.kind == GameKind::AiVsAi
+                         ? (g_position.sideToMove() == Player::Red ? L"红方思考中…"
+                                                                   : L"黑方思考中…")
+                         : L"电脑思考中…";
         } else if (g_game.kind == GameKind::AiVsAi) {
-            line = L"AI 对局 · 红 " + budgetText(g_game.red) + L" / 黑 " + budgetText(g_game.black);
+            status = L"红 " + budgetText(g_game.red) + L" / 黑 " + budgetText(g_game.black);
         } else {
-            line = g_game.human == Player::Red ? L"人机 · 你执红" : L"人机 · 你执黑";
-            line += L" · 每步 " + formatVisits(g_game.visits) + L" 次";
+            status = L"每步 " + formatVisits(g_game.visits) + L" 次";
         }
-        drawTextAt(dc, line, layout.bottom.right - scale(296), barTop + scale(31), scale(276),
-                   scale(18), g_fontSmall, g_thinking ? kCyan : RGB(206, 176, 112),
-                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        const int textLeft = scale(470);
+        const int textRight = stripLeft - scale(12);
+        if (textRight > textLeft) {
+            drawTextAt(dc, status, textLeft, barTop + scale(30), textRight - textLeft, scale(20),
+                       g_fontSmall, g_thinking ? kCyan : RGB(206, 176, 112),
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
     }
 }
 
@@ -3781,6 +3889,15 @@ void startGame(EngineChoice choice, const std::string& model, Player human, int 
     }
     clearAnalysisState();
     g_engineMessage = L"对局开始";
+    // Who is playing goes into the record: the bottom bar reads it from there, and
+    // the saved file keeps it, so a game re-opened next week still says who sat on
+    // which side.
+    {
+        const std::wstring engineName = engineSideName(choice, model);
+        const std::wstring redName = human == Player::Red ? std::wstring(L"你") : engineName;
+        const std::wstring blackName = human == Player::Red ? engineName : std::wstring(L"你");
+        g_record.setPlayers(narrowUtf8(redName), narrowUtf8(blackName));
+    }
     syncGameMenu();
     if (g_engineClient.running()) syncEnginePosition();
     refresh(true);
@@ -3812,6 +3929,8 @@ void startAiGame(const SidePlan& red, const SidePlan& black, bool analysisMode, 
     g_game.black = black;
     g_game.stamp = localStamp();
     clearAnalysisState();
+    g_record.setPlayers(narrowUtf8(engineSideName(red.choice, red.model)),
+                        narrowUtf8(engineSideName(black.choice, black.model)));
     syncAiBoards();
     syncGameMenu();
     g_engineMessage = L"AI 对局开始";
@@ -4634,6 +4753,9 @@ void showGuide() {
     text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
             L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
             L"（文件名是开始时间 + 你执哪方 + 结果；AI 对局写 AI对局）。\n";
+    text += L"· 底部栏右侧是这一局的双方：(红方) 红块 vs 黑块 (黑方)，块里写这一侧的引擎或模型名，"
+            L"人机对局里你那一侧写「你」。这条信息随棋谱保存，所以重开一份旧棋谱也还看得见；"
+            L"没有记录的棋谱不画。\n";
     text += L"· 空格：开始 / 暂停分析；分析到上限后再按一次会继续，不再限量。开着分析落子，"
             L"会在新局面自动接着算（到过上限也一样）。对局中空格不做事。\n";
     text += L"· ↑ / ↓ 或鼠标滚轮：在棋谱里上一步 / 下一步（↓ 走主干；滚轮在棋谱面板上是滚动那一列，"
