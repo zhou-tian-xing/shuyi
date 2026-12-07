@@ -69,6 +69,7 @@ constexpr int ID_GAME_HUMAN_BLACK = 2008;
 constexpr int ID_GAME_ENGINE = 2009; // the engine-kind combo box
 constexpr int ID_GAME_VISITS = 2010; // the per-move budget edit box
 constexpr int ID_GAME_NEW_AI = 2011; // the AI-vs-AI dialog
+constexpr int ID_GAME_UNIT = 2012;   // what that number counts: seconds or visits
 
 // The AI-vs-AI dialog's controls: one row per side, then the mode.
 constexpr int ID_AI_START = 2111;
@@ -112,6 +113,8 @@ constexpr const wchar_t* kProjectUrl = L"https://github.com/zhou-tian-xing/shuyi
 // budget is the only machine-independent unit: 512 visits is 512 visits on the
 // laptop and on the GPU, so two runs of the same position are comparable.
 constexpr int kDefaultVisits = 512;
+// A budget counted in time is entered in whole seconds per move.
+constexpr int kMaxTimeSec = 3600;
 constexpr const wchar_t* kSettingsClass = L"ShuyiSettingsWindow";
 constexpr const wchar_t* kGameClass = L"ShuyiGameWindow";
 constexpr const wchar_t* kAiGameClass = L"ShuyiAiGameWindow";
@@ -145,7 +148,9 @@ struct GameSession {
     GamePhase phase = GamePhase::Review;
     GameKind kind = GameKind::HumanVsAi;
     Player human = Player::Red;        // the side the user plays; unused in an AI game
-    int visits = kDefaultVisits;       // the engine's budget for one move
+    int visits = kDefaultVisits;       // the engine's budget for one move, in visits
+    SideBudget budget = SideBudget::Visits;
+    int timeMs = 1000;                 // the same budget when it is counted in time
     // AI vs AI: the two machine sides and how their numbers are produced.
     SidePlan red;
     SidePlan black;
@@ -497,13 +502,6 @@ std::wstring widen(const std::string& text) {
     result.reserve(text.size());
     for (unsigned char c : text) result.push_back(static_cast<wchar_t>(c));
     return result;
-}
-
-// A side's budget as one phrase: the unit is part of the number, because "1000"
-// on its own is either a strong move or a ten-minute one.
-std::wstring budgetText(const SidePlan& plan) {
-    if (plan.budget == SideBudget::TimeMs) return std::to_wstring(std::max(1, plan.timeMs)) + L" 毫秒";
-    return formatVisits(std::max(1, plan.visits)) + L" 次";
 }
 
 // ---------------------------------------------------------------------------
@@ -937,9 +935,12 @@ void startSilentAnalysis() {
     g_silentAnalysis = true;
     g_analysisNode = g_record.current();
     g_analysisId = std::to_string(++g_commandId);
+    // A clock-budgeted game has no visit count for this search to stop at: it runs
+    // while the user thinks, and the move itself is what stops it.
+    const int limit = g_game.budget == SideBudget::TimeMs ? 0 : std::max(1, g_game.visits);
     sendEngine(g_analysisId + " analyze " +
                std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
-               std::to_string(std::max(1, g_game.visits)));
+               std::to_string(limit));
 }
 
 void stopEngineAnalysis() {
@@ -3418,10 +3419,10 @@ int textWidth(HDC dc, const std::wstring& text, HFONT font) {
     return extent.cx;
 }
 
-// A name that does not fit, elided in the middle: model file names differ in their
-// tail (`-s<steps>-d<data>`), so cutting the end would leave two sides looking
-// identical -- which is exactly what the strip is there to tell apart.
-std::wstring ellipsizeMiddle(HDC dc, const std::wstring& text, HFONT font, int width) {
+// A name that does not fit is cut at its end, not in its middle: a model file name
+// leads with what identifies it -- the shape, then the training steps -- while the
+// data size and the ".bin" at the end say the least of it.
+std::wstring ellipsizeTail(HDC dc, const std::wstring& text, HFONT font, int width) {
     if (width <= 0) return std::wstring();
     if (textWidth(dc, text, font) <= width) return text;
     std::wstring best = L"…";
@@ -3429,9 +3430,7 @@ std::wstring ellipsizeMiddle(HDC dc, const std::wstring& text, HFONT font, int w
     std::size_t high = text.size();
     while (low <= high) {
         const std::size_t keep = (low + high) / 2;
-        const std::size_t head = (keep + 1) / 2;
-        const std::size_t tail = keep - head;
-        std::wstring candidate = text.substr(0, head) + L"…" + text.substr(text.size() - tail);
+        std::wstring candidate = text.substr(0, keep) + L"…";
         if (textWidth(dc, candidate, font) <= width) {
             best = candidate;
             low = keep + 1;
@@ -3443,53 +3442,47 @@ std::wstring ellipsizeMiddle(HDC dc, const std::wstring& text, HFONT font, int w
     return best;
 }
 
-// Who plays red and who plays black, right-aligned: (红方) [你] vs [model.bin]
-// (黑方).  The blocks carry the sides' colours, so which name belongs to which
-// side is the colour itself and the parentheses only label the ends of the row.
+// Who plays red and who plays black, right-aligned: [red block] vs [black block].
+// The blocks carry the sides' colours, so nothing here is labelled in words, and
+// the side to move is the block with the gold outline -- which is also what is
+// happening ("red is thinking") while the other side waits.
 // The names come from the record, which saves them: a game re-opened from a file
 // shows its players too, and a record that never said draws nothing.
-// Returns the left edge of what was drawn, so the caller can put the game's status
-// in front of it.
-int drawPlayers(HDC dc, const Layout& layout, int top) {
+void drawPlayers(HDC dc, const Layout& layout, int top) {
     const int height = scale(20);
     const int gap = scale(6);
     int right = layout.bottom.right - scale(16);
-    // Two labels, "vs", and the gaps are fixed; what is left is split between the
-    // two name blocks, which matter more than the status line ahead of them -- so
-    // the blocks get their room first and the status takes what remains.
-    const int fixed = scale(120);
-    const int statusRoom = scale(95);
-    const int blockMax = std::clamp((right - scale(470) - fixed - statusRoom) / 2, scale(56),
-                                    scale(210));
-    const auto quote = [&](const wchar_t* label) {
-        const int width = textWidth(dc, label, g_fontSmall) + scale(8);
-        right -= width;
-        drawTextAt(dc, label, right, top, width, height, g_fontSmall, kMuted,
-                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    };
-    const auto block = [&](const std::wstring& text, COLORREF fill, COLORREF border) {
+    const int vsWidth = textWidth(dc, L"vs", g_fontSmall) + scale(6);
+    // The row of pieces ends at scale(474) on this same line; the strip must not
+    // grow into it, so what is left of the bar is split between the two blocks.
+    // They matter more than anything else that could sit on this row -- so they
+    // take the room first and the row ends where they end.
+    const int leftLimit = scale(482);
+    const int blockMax = std::clamp((right - leftLimit - vsWidth - 2 * gap) / 2, scale(56),
+                                    scale(320));
+    const bool live = g_game.phase == GamePhase::Playing;
+    const auto block = [&](const std::wstring& text, COLORREF fill, COLORREF border,
+                           bool toMove) {
         const std::wstring full = text.empty() ? std::wstring(L"—") : text;
         const int width = std::min(blockMax, textWidth(dc, full, g_fontSmall) + scale(16));
         right -= width;
         const RECT box{right, top, right + width, top + height};
-        roundRect(dc, box, scale(4), fill, border);
-        const std::wstring shown = ellipsizeMiddle(dc, full, g_fontSmall, width - scale(12));
+        roundRect(dc, box, scale(4), fill, toMove ? kGold : border, toMove ? 2 : 1);
+        const std::wstring shown = ellipsizeTail(dc, full, g_fontSmall, width - scale(12));
         drawTextAt(dc, shown, box.left + scale(6), top, width - scale(12), height, g_fontSmall,
                    kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         right -= gap;
     };
-    quote(L"(黑方)");
-    block(widenUtf8(g_record.blackName()), RGB(26, 28, 34), RGB(104, 110, 122));
+    block(widenUtf8(g_record.blackName()), RGB(26, 28, 34), RGB(104, 110, 122),
+          live && g_position.sideToMove() == Player::Black);
     {
-        const int width = textWidth(dc, L"vs", g_fontSmall) + scale(6);
-        right -= width;
-        drawTextAt(dc, L"vs", right, top, width, height, g_fontSmall, kMuted,
+        right -= vsWidth;
+        drawTextAt(dc, L"vs", right, top, vsWidth, height, g_fontSmall, kMuted,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         right -= gap;
     }
-    block(widenUtf8(g_record.redName()), kRed, kRedSoft);
-    quote(L"(红方)");
-    return right;
+    block(widenUtf8(g_record.redName()), kRed, kRedSoft,
+          live && g_position.sideToMove() == Player::Red);
 }
 
 void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
@@ -3566,32 +3559,11 @@ void drawBottomBar(HDC dc, const Layout& layout, const Chrome& chrome) {
                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Second row: who is playing, right-aligned, then the game's status in front of
-    // it.  The strip is drawn from the record, so it is there while a game runs, when
-    // it ends, and when a saved game is opened.
-    int stripLeft = layout.bottom.right - scale(16);
+    // Second row: who is playing, right-aligned.  The strip is drawn from the
+    // record, so it is there while a game runs, when it ends, and when a saved game
+    // is opened.
     if (!g_record.redName().empty() || !g_record.blackName().empty()) {
-        stripLeft = drawPlayers(dc, layout, barTop + scale(30));
-    }
-    if (g_game.phase == GamePhase::Playing) {
-        std::wstring status;
-        if (g_thinking) {
-            status = g_game.kind == GameKind::AiVsAi
-                         ? (g_position.sideToMove() == Player::Red ? L"红方思考中…"
-                                                                   : L"黑方思考中…")
-                         : L"电脑思考中…";
-        } else if (g_game.kind == GameKind::AiVsAi) {
-            status = L"红 " + budgetText(g_game.red) + L" / 黑 " + budgetText(g_game.black);
-        } else {
-            status = L"每步 " + formatVisits(g_game.visits) + L" 次";
-        }
-        const int textLeft = scale(470);
-        const int textRight = stripLeft - scale(12);
-        if (textRight > textLeft) {
-            drawTextAt(dc, status, textLeft, barTop + scale(30), textRight - textLeft, scale(20),
-                       g_fontSmall, g_thinking ? kCyan : RGB(206, 176, 112),
-                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
+        drawPlayers(dc, layout, barTop + scale(30));
     }
 }
 
@@ -3701,9 +3673,13 @@ void maybeAiMove() {
         g_engineMessage = L"引擎思考中…";
         sendEngine("stop");
         g_pendingReplyId = std::to_string(++g_commandId);
+        // A clock budget is the engine's own: `genmove` with no visit limit runs
+        // until `set_time` is spent and answers with the move it found.
+        const bool byTime = g_game.budget == SideBudget::TimeMs;
+        if (byTime) sendEngine("set_time " + std::to_string(std::max(1000, g_game.timeMs)));
         sendEngine(g_pendingReplyId + " genmove " +
                    std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
-                   std::to_string(std::max(1, g_game.visits)));
+                   std::to_string(byTime ? 0 : std::max(1, g_game.visits)));
         refresh(true);
         return;
     }
@@ -3844,9 +3820,13 @@ void endGame(GameEnd reason, bool notify) {
 HWND g_gameWnd = nullptr;
 HWND g_gameEngineBox = nullptr;
 HWND g_gameVisitsBox = nullptr;
+HWND g_gameUnitBox = nullptr;
 HWND g_gameRedRadio = nullptr;
 HWND g_gameBlackRadio = nullptr;
 HWND g_gameFromHereCheck = nullptr;
+// Remembered between games: a second game usually wants the same kind of budget.
+SideBudget g_gameBudget = SideBudget::Visits;
+int g_gameTimeSec = 1;
 // Parallel to the combo box's entries: entry 0 is plain MCTS, then one per model.
 std::vector<std::pair<EngineChoice, std::string>> g_gameEngineItems;
 
@@ -3857,6 +3837,7 @@ void closeGameDialog() {
     g_gameWnd = nullptr;
     g_gameEngineBox = nullptr;
     g_gameVisitsBox = nullptr;
+    g_gameUnitBox = nullptr;
     g_gameRedRadio = nullptr;
     g_gameBlackRadio = nullptr;
     g_gameFromHereCheck = nullptr;
@@ -3865,20 +3846,22 @@ void closeGameDialog() {
     refresh();
 }
 
-void startGame(EngineChoice choice, const std::string& model, Player human, int visits,
-               bool fromHere) {
+void startGame(const SidePlan& plan, Player human, bool fromHere) {
     if (!fromHere) resetGame();
     // The rules decide what a game is: no ruleset switch once it is running.
     g_game = GameSession();
     g_game.phase = GamePhase::Playing;
     g_game.human = human;
-    g_game.visits = std::max(1, visits);
+    g_game.visits = std::max(1, plan.visits);
+    g_game.budget = plan.budget;
+    g_game.timeMs = std::max(1000, plan.timeMs);
     g_game.stamp = localStamp();
-    if (choice == EngineChoice::MctsNn) g_nnModelPath = model;
-    const bool running = g_engineChoice == choice && g_engineReady && g_engineClient.running() &&
-                         (choice != EngineChoice::MctsNn || g_nnModelPath == model);
+    if (plan.choice == EngineChoice::MctsNn) g_nnModelPath = plan.model;
+    const bool running = g_engineChoice == plan.choice && g_engineReady &&
+                         g_engineClient.running() &&
+                         (plan.choice != EngineChoice::MctsNn || g_nnModelPath == plan.model);
     if (!running) {
-        setEngineChoice(choice);
+        setEngineChoice(plan.choice);
         if (!g_engineReady) {
             // The game never started; the dialog already said why.
             g_game = GameSession();
@@ -3893,7 +3876,7 @@ void startGame(EngineChoice choice, const std::string& model, Player human, int 
     // the saved file keeps it, so a game re-opened next week still says who sat on
     // which side.
     {
-        const std::wstring engineName = engineSideName(choice, model);
+        const std::wstring engineName = engineSideName(plan.choice, plan.model);
         const std::wstring redName = human == Player::Red ? std::wstring(L"你") : engineName;
         const std::wstring blackName = human == Player::Red ? engineName : std::wstring(L"你");
         g_record.setPlayers(narrowUtf8(redName), narrowUtf8(blackName));
@@ -3949,9 +3932,25 @@ void acceptGameDialog() {
     wchar_t buffer[32]{};
     GetWindowTextW(g_gameVisitsBox, buffer, 32);
     wchar_t* end = nullptr;
-    long visits = std::wcstol(buffer, &end, 10);
-    if (end == buffer) visits = g_playVisits;
-    visits = std::clamp<long>(visits, 1, 50000000);
+    long amount = std::wcstol(buffer, &end, 10);
+    // The unit says what the number counts; without it the same "1000" is either a
+    // strong move or a ten-minute one.
+    const bool byTime = SendMessageW(g_gameUnitBox, CB_GETCURSEL, 0, 0) == 1;
+    if (end == buffer) amount = byTime ? g_gameTimeSec : g_playVisits;
+    SidePlan plan;
+    plan.choice = engine.first;
+    plan.model = engine.second;
+    if (byTime) {
+        plan.budget = SideBudget::TimeMs;
+        plan.timeMs = static_cast<int>(std::clamp<long>(amount, 1, kMaxTimeSec)) * 1000;
+        plan.visits = std::max(1, g_playVisits);
+        g_gameTimeSec = plan.timeMs / 1000;
+    } else {
+        plan.budget = SideBudget::Visits;
+        plan.visits = static_cast<int>(std::clamp<long>(amount, 1, 50000000));
+        plan.timeMs = std::max(1, g_gameTimeSec) * 1000;
+    }
+    g_gameBudget = plan.budget;
 
     const bool red = SendMessageW(g_gameRedRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool fromHere = SendMessageW(g_gameFromHereCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -3963,8 +3962,8 @@ void acceptGameDialog() {
 
     // A model is trained for one rule set; playing it under another would fail on
     // the first search, so it is refused here, where the choice was made.
-    if (engine.first == EngineChoice::MctsNn) {
-        const int modelIndex = modelIndexFor(engine.second);
+    if (plan.choice == EngineChoice::MctsNn) {
+        const int modelIndex = modelIndexFor(plan.model);
         if (modelIndex >= 0) {
             const ModelEntry& entry = g_modelList[static_cast<std::size_t>(modelIndex)];
             if (!entry.onnx &&
@@ -3982,7 +3981,7 @@ void acceptGameDialog() {
     }
     const Player human = red ? Player::Red : Player::Black;
     closeGameDialog();
-    startGame(engine.first, engine.second, human, static_cast<int>(visits), fromHere);
+    startGame(plan, human, fromHere);
 }
 
 LRESULT CALLBACK gameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -4005,6 +4004,18 @@ LRESULT CALLBACK gameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         switch (LOWORD(wParam)) {
         case ID_GAME_START: acceptGameDialog(); return 0;
         case ID_GAME_CANCEL: closeGameDialog(); return 0;
+        // "512" means 512 visits or 512 seconds depending on the unit, so picking a
+        // unit puts that unit's own number back instead of re-reading the old one.
+        case ID_GAME_UNIT: {
+            if (HIWORD(wParam) != CBN_SELCHANGE) return 0;
+            const bool byTime = SendMessageW(g_gameUnitBox, CB_GETCURSEL, 0, 0) == 1;
+            wchar_t text[24]{};
+            std::swprintf(text, 24, L"%d", byTime ? std::max(1, g_gameTimeSec)
+                                                  : std::max(1, g_playVisits));
+            SetWindowTextW(g_gameVisitsBox, text);
+            SendMessageW(g_gameVisitsBox, EM_SETSEL, 0, -1);
+            return 0;
+        }
         // Two plain radio buttons are not a dialog's radio group: whichever one
         // was clicked, the pair is set here so exactly one is ever checked.
         case ID_GAME_HUMAN_RED:
@@ -4046,8 +4057,15 @@ void openGameDialog() {
     }
     RECT main{};
     GetWindowRect(g_hwnd, &main);
-    const int width = scale(470);
-    const int height = scale(286);
+    // The layout below is in client coordinates, so the frame is added to the size
+    // instead of taken out of it: the caption alone would otherwise push the
+    // buttons past the bottom of the dialog.
+    const int clientWidth = scale(470);
+    const int clientHeight = scale(216);
+    RECT frame{0, 0, clientWidth, clientHeight};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    const int width = frame.right - frame.left;
+    const int height = frame.bottom - frame.top;
     const int x = main.left + ((main.right - main.left) - width) / 2;
     const int y = main.top + ((main.bottom - main.top) - height) / 2;
     g_gameWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kGameClass, L"新建人机对局",
@@ -4086,61 +4104,59 @@ void openGameDialog() {
     }
     SendMessageW(g_gameEngineBox, CB_SETCURSEL, picked, 0);
 
-    label(L"AI 每步预算", scale(16), scale(62), scale(100));
+    label(L"每步预算", scale(16), scale(62), scale(76));
     g_gameVisitsBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER |
                                           ES_AUTOHSCROLL,
-                                      scale(124), scale(58), scale(96), scale(24), g_gameWnd,
+                                      scale(96), scale(58), scale(96), scale(24), g_gameWnd,
                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_VISITS)),
                                       g_instance, nullptr);
     SendMessageW(g_gameVisitsBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    // The number means whatever the box beside it says, so the unit is a choice and
+    // not a word after the number.
+    g_gameUnitBox = CreateWindowExW(0, L"COMBOBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                    scale(200), scale(56), scale(180), scale(120), g_gameWnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_UNIT)),
+                                    g_instance, nullptr);
+    SendMessageW(g_gameUnitBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    SendMessageW(g_gameUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"计算量：visits/步"));
+    SendMessageW(g_gameUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"时间：s/步"));
+    SendMessageW(g_gameUnitBox, CB_SETCURSEL, g_gameBudget == SideBudget::TimeMs ? 1 : 0, 0);
     {
         wchar_t text[24]{};
-        std::swprintf(text, 24, L"%d", std::max(1, g_playVisits));
+        std::swprintf(text, 24, L"%d", g_gameBudget == SideBudget::TimeMs
+                                          ? std::max(1, g_gameTimeSec)
+                                          : std::max(1, g_playVisits));
         SetWindowTextW(g_gameVisitsBox, text);
         SendMessageW(g_gameVisitsBox, EM_SETSEL, 0, -1);
     }
-    label(L"次访问（越多越强，也越慢）", scale(228), scale(62), scale(220));
 
     label(L"我执", scale(16), scale(102), scale(70));
     const auto radio = [&](const wchar_t* text, int left, UINT id, bool checked) {
         HWND item = CreateWindowExW(0, L"BUTTON", text,
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON |
                                         WS_GROUP,
-                                    left, scale(100), scale(110), scale(22), g_gameWnd,
+                                    left, scale(100), scale(64), scale(22), g_gameWnd,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance,
                                     nullptr);
         SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
         SendMessageW(item, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
         return item;
     };
-    g_gameRedRadio = radio(L"红（先手）", scale(96), ID_GAME_HUMAN_RED, true);
-    g_gameBlackRadio = radio(L"黑（后手）", scale(214), ID_GAME_HUMAN_BLACK, false);
+    g_gameRedRadio = radio(L"红", scale(96), ID_GAME_HUMAN_RED, true);
+    g_gameBlackRadio = radio(L"黑", scale(172), ID_GAME_HUMAN_BLACK, false);
 
     g_gameFromHereCheck =
-        CreateWindowExW(0, L"BUTTON", L"从当前局面开始（保留现在的棋谱到对局里）",
+        CreateWindowExW(0, L"BUTTON", L"从当前局面开始",
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(136),
-                        scale(420), scale(22), g_gameWnd,
+                        scale(260), scale(22), g_gameWnd,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_FROM_HERE)), g_instance,
                         nullptr);
     SendMessageW(g_gameFromHereCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
-    if (g_position.gameOver()) {
-        EnableWindow(g_gameFromHereCheck, FALSE);
-        label(L"当前局面已经终局，只能开新局。", scale(16), scale(160), scale(420));
-    } else if (g_record.current() != g_record.root()) {
-        // Built by concatenation: MinGW's swprintf reads a wide "%s" as a narrow
-        // one and the sentence would come out as mojibake.
-        std::wstring text = L"当前：第 ";
-        text += std::to_wstring(g_position.ply());
-        text += L" 手，";
-        text += g_position.sideToMove() == Player::Red ? L"红方" : L"黑方";
-        text += L"行棋。";
-        label(text.c_str(), scale(16), scale(160), scale(420));
-    } else {
-        label(L"当前是空棋盘：勾不勾都一样。", scale(16), scale(160), scale(420));
-    }
+    if (g_position.gameOver()) EnableWindow(g_gameFromHereCheck, FALSE);
 
-    const int buttonTop = height - scale(50);
+    const int buttonTop = scale(176);
     HWND start = CreateWindowExW(0, L"BUTTON", L"开始",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                  scale(276), buttonTop, scale(80), scale(28), g_gameWnd,
@@ -4247,18 +4263,19 @@ void acceptAiGameDialog() {
         wchar_t buffer[32]{};
         GetWindowTextW(g_aiBudgetBox[i], buffer, 32);
         wchar_t* end = nullptr;
-        const long value = std::wcstol(buffer, &end, 10);
+        long value = std::wcstol(buffer, &end, 10);
         const int unit = static_cast<int>(SendMessageW(g_aiUnitBox[i], CB_GETCURSEL, 0, 0));
+        if (end == buffer) {
+            value = unit == 1 ? std::max(1, g_aiPlan[i].timeMs / 1000) : g_aiPlan[i].visits;
+        }
         if (unit == 1) {
-            // A clock budget has a floor: below a few tens of milliseconds a
-            // search has not visited enough to have an opinion at all.
             plans[i].budget = SideBudget::TimeMs;
-            plans[i].timeMs = static_cast<int>(std::clamp<long>(value, 50, 3600000));
+            plans[i].timeMs = static_cast<int>(std::clamp<long>(value, 1, kMaxTimeSec)) * 1000;
             plans[i].visits = std::max(1, g_aiPlan[i].visits);
         } else {
             plans[i].budget = SideBudget::Visits;
             plans[i].visits = static_cast<int>(std::clamp<long>(value, 1, 50000000));
-            plans[i].timeMs = std::max(50, g_aiPlan[i].timeMs);
+            plans[i].timeMs = std::max(1000, g_aiPlan[i].timeMs);
         }
     }
     const bool analysisMode = SendMessageW(g_aiAnalysisRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -4293,6 +4310,20 @@ LRESULT CALLBACK aiGameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         switch (LOWORD(wParam)) {
         case ID_AI_START: acceptAiGameDialog(); return 0;
         case ID_AI_CANCEL: closeAiGameDialog(); return 0;
+        // Same as the human dialog: the number in the box is in the unit it is read
+        // with, so switching units brings that unit's own number back.
+        case ID_AI_RED_UNIT:
+        case ID_AI_BLACK_UNIT: {
+            if (HIWORD(wParam) != CBN_SELCHANGE) return 0;
+            const int side = LOWORD(wParam) == ID_AI_RED_UNIT ? 0 : 1;
+            const bool byTime = SendMessageW(g_aiUnitBox[side], CB_GETCURSEL, 0, 0) == 1;
+            wchar_t text[24]{};
+            std::swprintf(text, 24, L"%d", byTime ? std::max(1, g_aiPlan[side].timeMs / 1000)
+                                                  : std::max(1, g_aiPlan[side].visits));
+            SetWindowTextW(g_aiBudgetBox[side], text);
+            SendMessageW(g_aiBudgetBox[side], EM_SETSEL, 0, -1);
+            return 0;
+        }
         // Two plain radio buttons are not a dialog's radio group: whichever one
         // was clicked, the pair is set here so exactly one is ever checked.
         case ID_AI_MODE_ANALYSIS:
@@ -4361,7 +4392,7 @@ void openAiGameDialog() {
     // caption's worth of extra height would otherwise push the buttons out of the
     // dialog, which is what happens when the two numbers are assumed equal.
     const int clientWidth = scale(600);
-    const int clientHeight = scale(360);
+    const int clientHeight = scale(320);
     RECT frame{0, 0, clientWidth, clientHeight};
     AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     const int width = frame.right - frame.left;
@@ -4373,13 +4404,11 @@ void openAiGameDialog() {
                                   nullptr, g_instance, nullptr);
     if (!g_aiGameWnd) return;
 
-    const auto label = [&](const std::wstring& text, int left, int top, int boxWidth,
-                           HFONT font = nullptr) {
+    const auto label = [&](const std::wstring& text, int left, int top, int boxWidth) {
         HWND item = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT,
                                     left, top, boxWidth, scale(20), g_aiGameWnd, nullptr,
                                     g_instance, nullptr);
-        SendMessageW(item, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(font ? font : g_fontUi), TRUE);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
         return item;
     };
 
@@ -4414,15 +4443,15 @@ void openAiGameDialog() {
             g_instance, nullptr);
         SendMessageW(g_aiUnitBox[side], WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
         SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(L"次访问（越多越强）"));
+                     reinterpret_cast<LPARAM>(L"计算量：visits/步"));
         SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(L"毫秒（每步时间）"));
+                     reinterpret_cast<LPARAM>(L"时间：s/步"));
 
         const SidePlan& plan = g_aiPlan[side];
         const bool byTime = plan.budget == SideBudget::TimeMs;
         SendMessageW(g_aiUnitBox[side], CB_SETCURSEL, byTime ? 1 : 0, 0);
         wchar_t text[24]{};
-        std::swprintf(text, 24, L"%d", byTime ? std::max(50, plan.timeMs)
+        std::swprintf(text, 24, L"%d", byTime ? std::max(1, plan.timeMs / 1000)
                                               : std::max(1, plan.visits));
         SetWindowTextW(g_aiBudgetBox[side], text);
         fillAiEngineBox(side, plan);
@@ -4439,26 +4468,19 @@ void openAiGameDialog() {
         SendMessageW(item, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
         return item;
     };
-    g_aiAnalysisRadio = radio(L"分析模式：每步给出胜率与选点，落它推荐的第一手", scale(196),
-                              ID_AI_MODE_ANALYSIS, g_aiAnalysisMode);
-    g_aiGenmoveRadio = radio(L"genmove：只要着法，不产生分析数据", scale(220),
-                             ID_AI_MODE_GENMOVE, !g_aiAnalysisMode);
+    g_aiAnalysisRadio =
+        radio(L"分析模式", scale(192), ID_AI_MODE_ANALYSIS, g_aiAnalysisMode);
+    g_aiGenmoveRadio = radio(L"genmove", scale(216), ID_AI_MODE_GENMOVE, !g_aiAnalysisMode);
 
     g_aiFromHereCheck =
-        CreateWindowExW(0, L"BUTTON", L"从当前局面开始（保留现在的棋谱到对局里）",
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(250),
+        CreateWindowExW(0, L"BUTTON", L"从当前局面开始",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(244),
                         scale(560), scale(22), g_aiGameWnd,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AI_FROM_HERE)), g_instance,
                         nullptr);
     SendMessageW(g_aiFromHereCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
     if (g_position.gameOver()) {
         EnableWindow(g_aiFromHereCheck, FALSE);
-    }
-
-    {
-        std::wstring hint = L"两侧各用一个独立的引擎进程；对局自动进行，";
-        hint += L"对局 → 结束对局 可以提前停下并保存棋谱。";
-        label(hint, scale(16), scale(276), scale(568), g_fontSmall);
     }
 
     const int buttonTop = clientHeight - scale(46);
@@ -4744,18 +4766,18 @@ void showGuide() {
     text += L"操作\n\n";
     text += L"· 数字键 1–9：选择落子的数字（也可以点下方棋子）。\n";
     text += L"· 点击棋盘：落子。没有对局时两边都由你落，电脑不会自己走。\n";
-    text += L"· 对局 → 新建人机对局：选引擎、AI 每步预算、你执红还是执黑、是否从当前局面开始。"
-            L"对局中只有轮到你时才能落子；左侧面板不画，但当前分值（局面分 + A值）画在底部栏。\n";
+    text += L"· 对局 → 新建人机对局：选引擎、每步预算（时间 s/步 或 visits/步）、你执红还是执黑、"
+            L"是否从当前局面开始。对局中只有轮到你时才能落子；左侧面板不画，但当前分值"
+            L"（局面分 + A值）画在底部栏。\n";
     text += L"· 对局 → 新建 AI 对局：两台引擎自己下完整盘棋，不用你动手。红黑两侧各选引擎和模型、"
-            L"各自的每步预算（按访问量，或按每步毫秒数），再选对局方式——分析模式每步跑一次分析，"
-            L"屏幕上的胜率、选点和主变就是这一手的来历；genmove 只要着法，不产生分析数据。"
+            L"各自的每步预算（时间 s/步 或 visits/步），再选分析模式或 genmove。"
             L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示。\n";
     text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
             L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
             L"（文件名是开始时间 + 你执哪方 + 结果；AI 对局写 AI对局）。\n";
-    text += L"· 底部栏右侧是这一局的双方：(红方) 红块 vs 黑块 (黑方)，块里写这一侧的引擎或模型名，"
-            L"人机对局里你那一侧写「你」。这条信息随棋谱保存，所以重开一份旧棋谱也还看得见；"
-            L"没有记录的棋谱不画。\n";
+    text += L"· 底部栏右侧是这一局的双方：红块 vs 黑块，块里写这一侧的引擎或模型名，轮到哪一方走，"
+            L"那一块就有金色边。人机对局里你那一侧写「你」。这条信息随棋谱保存，所以重开一份旧棋谱"
+            L"也还看得见；没有记录的棋谱不画。\n";
     text += L"· 空格：开始 / 暂停分析；分析到上限后再按一次会继续，不再限量。开着分析落子，"
             L"会在新局面自动接着算（到过上限也一样）。对局中空格不做事。\n";
     text += L"· ↑ / ↓ 或鼠标滚轮：在棋谱里上一步 / 下一步（↓ 走主干；滚轮在棋谱面板上是滚动那一列，"
@@ -4867,7 +4889,7 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(rulesetMenu, MF_STRING, ID_RULESET_CLASSIC, L"现行规则（无阻挡）");
 
     AppendMenuW(game, MF_STRING, ID_GAME_NEW, L"新建人机对局…\tCtrl+N");
-    AppendMenuW(game, MF_STRING, ID_GAME_NEW_AI, L"新建 AI 对局…（两台引擎自动对下）");
+    AppendMenuW(game, MF_STRING, ID_GAME_NEW_AI, L"新建 AI 对局…");
     AppendMenuW(game, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_RESIGN, L"认输");
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_END, L"结束对局");
