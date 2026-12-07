@@ -235,12 +235,17 @@ public:
         // *requested* budget opened the whole board for a 10k analysis, so a
         // paused-at-255-visit panel showed 80 moves at one visit each and no
         // search.  `spent / 16` keeps the opening at about 6% of the visits spent
-        // at any point.  A search with no visit budget (a clock, or `analyze ... 0`
-        // until stopped) has no requested budget to size it from either -- it used
-        // to fall back to the configured ceiling and open 64 moves at once, which
-        // is the same shape the progressive opening exists to avoid.
-        // `search.root_width` pins the number outright.
-        rootWidthCap_ = options_.mctsRootWidth > 0 ? options_.mctsRootWidth : kRootOpeningWidth;
+        // at any point, which is the same rule for every command: a visit budget,
+        // a clock, or `analyze ... 0` stopped by the front end.  Nothing here
+        // expands a root move just because it exists -- a move is opened when the
+        // widening reaches it and searched when a visit lands on it.
+        // `search.root_children` caps how wide the opening may grow, and
+        // `search.root_width` pins it outright.
+        const int rootCeiling =
+            std::min(std::max(1, options_.mctsRootChildren), kMaxRootChildrenCeiling);
+        rootWidthCap_ = options_.mctsRootWidth > 0
+                            ? options_.mctsRootWidth
+                            : std::min(kRootOpeningWidth, rootCeiling);
         int simulated = 0;
         do {
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
@@ -732,8 +737,11 @@ private:
         for (int e = begin; e < end; ++e) {
             if (edges_[e].searchable) ++opened;
         }
-        const int desired = std::min(static_cast<int>(edgeCount_[root_]),
-                                     std::max(kRootOpeningWidth, spent / 16));
+        const int ceiling = std::min(static_cast<int>(edgeCount_[root_]),
+                                     std::min(std::max(1, options_.mctsRootChildren),
+                                              kMaxRootChildrenCeiling));
+        const int desired =
+            std::min(ceiling, std::max(kRootOpeningWidth, spent / 16));
         if (desired <= opened) return;
         std::vector<int> order;
         order.reserve(static_cast<std::size_t>(end - begin));
@@ -1456,9 +1464,14 @@ private:
     std::vector<Edge> edges_;
     int root_ = 0;
     // Root width for the current search: the opening width at the start, then
-    // grown by `widenRoot` to about one move per 16 visits spent.
-    int rootWidthCap_ = 64;
+    // grown by `widenRoot` to about one move per 16 visits spent, up to
+    // `search.root_children`.  `rootWidthCap_` is what the root expansion hands to
+    // `chooseChildren`; the widening moves that number itself.
+    int rootWidthCap_ = 8;
     static constexpr int kRootOpeningWidth = 8;
+    // A sanity bound on `search.root_children`: a typo must not turn the root into
+    // a list of every legal move and spend the whole budget on the first pass.
+    static constexpr int kMaxRootChildrenCeiling = 4096;
     std::uint64_t rootKey_ = 0;
     bool rootValid_ = false;
     bool rootNoiseApplied_ = false;

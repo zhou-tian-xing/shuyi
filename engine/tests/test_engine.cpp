@@ -891,6 +891,31 @@ void testRootOpeningWithoutVisits() {
     CHECK(progressive.opened < pinned.opened);
 }
 
+// `search.root_children` is a ceiling on that growth, not the width itself: a
+// small value keeps the root narrow however many visits the search spends, and the
+// default only binds once the opening would have grown past it.
+void testRootCeiling() {
+    const auto cellsSearched = [](int rootChildren) {
+        EngineOptions options = optionsFor(777);
+        options.mctsRootChildren = rootChildren;
+        auto engine = makeEngine(EngineKind::Mcts, options);
+        Position position = classicStart();
+        SearchRequest request;
+        request.visits = 96;
+        const Analysis analysis = engine->search(position, request);
+        CHECK(analysis.valid);
+        int cells = 0;
+        for (const CellAnalysis& cell : analysis.cells) {
+            if (cell.hasData) ++cells;
+        }
+        return cells;
+    };
+    const int narrow = cellsSearched(2);
+    const int normal = cellsSearched(64);
+    CHECK(narrow > 0);
+    CHECK(narrow < normal);
+}
+
 } // namespace
 
 int runEngineTests() {    testEngineKinds();
@@ -910,5 +935,6 @@ int runEngineTests() {    testEngineKinds();
     testSymmetryReport();
     testVisitBudget();
     testRootOpeningWithoutVisits();
+    testRootCeiling();
     return failures;
 }

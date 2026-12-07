@@ -61,15 +61,17 @@ struct EngineOptions {
     // 0 explicitly (protocol: `set_visits 0`) to fall back to the clock.
     int visits = 512;
     int mctsMaxChildren = 48;
-    // Root width ceiling when searching against a clock (a visit budget sizes the
-    // root itself: one network forward per root move, so a 512-visit search opens
-    // 32 of them and a 35k-visit analysis opens every symmetry orbit).
+    // The widest the root may get.  The root opens `kRootOpeningWidth` moves and
+    // grows by about one per 16 visits spent, for every kind of search -- a visit
+    // budget, a clock, or an analysis the front end stops -- so this is a ceiling
+    // on that growth, not the width itself.  Nothing expands a root move before a
+    // visit lands on it.
     int mctsRootChildren = 64;
-    // Overrides both of the above: the root searches exactly this many moves,
-    // whatever the budget.  Before PUCT can rank anything every searchable child
-    // is expanded once, so this is also the length of that first pass -- a budget
-    // of 300 with the width at 32 spends a tenth of it on one visit per move.  0
-    // keeps the budget-derived width.
+    // Pins the root width instead of growing it: the root searches exactly this
+    // many moves, whatever the budget.  Every searchable child is expanded once
+    // before PUCT can rank anything, so this is also the length of that first pass
+    // -- a budget of 300 with the width at 32 spends a tenth of it on one visit
+    // per move.  0 keeps the progressive opening above.
     int mctsRootWidth = 0;
     // With this many plies left the tree stops pruning its width: exact terminal
     // results are worth more than any network estimate, and a pruned tree may
