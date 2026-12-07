@@ -232,6 +232,13 @@ public:
     virtual std::string modelName() const { return {}; }
     virtual std::vector<PolicyVisit> rootPolicy() const { return {}; }
     virtual Analysis search(const Position& position, const SearchRequest& request) = 0;
+    // What the tree already holds for this position, without a simulation.  An
+    // invalid Analysis means "nothing" (a rebuilt tree, or an engine whose tree
+    // cannot be read); it never means "search it".  A front end that wants to look
+    // at the tree it just played into uses this instead of `search`, whose budget
+    // is a total the search must reach -- asking it for a number the tree has not
+    // spent would spend it.
+    virtual Analysis report(const Position&) { return Analysis{}; }
 
     Move genmove(const Position& position, const SearchRequest& request);
 };

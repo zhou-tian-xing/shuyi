@@ -70,6 +70,10 @@ constexpr int ID_GAME_ENGINE = 2009; // the engine-kind combo box
 constexpr int ID_GAME_VISITS = 2010; // the per-move budget edit box
 constexpr int ID_GAME_NEW_AI = 2011; // the AI-vs-AI dialog
 constexpr int ID_GAME_UNIT = 2012;   // what that number counts: seconds or visits
+// How the engine plays its side: an analysis the window plays from, or a bare
+// genmove that leaves no numbers behind.
+constexpr int ID_GAME_MODE_ANALYSIS = 2013;
+constexpr int ID_GAME_MODE_GENMOVE = 2014;
 
 // The AI-vs-AI dialog's controls: one row per side, then the mode.
 constexpr int ID_AI_START = 2111;
@@ -83,6 +87,15 @@ constexpr int ID_AI_BLACK_UNIT = 2118;
 constexpr int ID_AI_MODE_ANALYSIS = 2119;
 constexpr int ID_AI_MODE_GENMOVE = 2120;
 constexpr int ID_AI_FROM_HERE = 2121;
+
+// 自动分析 dialog.
+constexpr int ID_AUTO_FROM = 2211;
+constexpr int ID_AUTO_TO = 2212;
+constexpr int ID_AUTO_UNIT = 2213;
+constexpr int ID_AUTO_VALUE = 2214;
+constexpr int ID_AUTO_START = 2215;
+constexpr int ID_AUTO_CANCEL = 2216;
+constexpr int ID_AUTO_ANALYSIS = 5221; // 分析 → 自动分析…
 
 constexpr int ID_A_PLUS = 3001;
 constexpr int ID_A_MINUS = 3002;
@@ -118,6 +131,7 @@ constexpr int kMaxTimeSec = 3600;
 constexpr const wchar_t* kSettingsClass = L"ShuyiSettingsWindow";
 constexpr const wchar_t* kGameClass = L"ShuyiGameWindow";
 constexpr const wchar_t* kAiGameClass = L"ShuyiAiGameWindow";
+constexpr const wchar_t* kAutoClass = L"ShuyiAutoAnalysisWindow";
 
 constexpr UINT WM_APP_RESET = WM_APP + 1;
 
@@ -258,8 +272,30 @@ int g_searchSlot = 0;
 // A time budget only exists in a search the engine stops by itself (genmove); an
 // analysis with no visit limit has to be stopped from here, so the deadline and
 // the stop it sent are tracked.
-DWORD g_aiDeadline = 0;
-bool g_aiStopPending = false;
+DWORD g_gameDeadline = 0;
+bool g_gameStopPending = false;
+
+// 自动分析: one search per position on the main line, in order.  The run is a
+// sequencer, not a mode: it starts a search, waits for it to end, and moves one
+// ply on.  Every user action ends it (a click, a key, a menu item), and it never
+// survives a navigation the user made.
+enum class AutoBudget {
+    Visits,    // a visit budget per point
+    TimeMs,    // a clock the window enforces (analyze has none)
+    TopVisits, // until the first candidate holds this many visits
+};
+struct AutoRun {
+    bool active = false;
+    AutoBudget budget = AutoBudget::Visits;
+    int visits = 0;
+    int timeMs = 0;
+    int topVisits = 0;
+    std::vector<int> nodes;
+    std::size_t next = 0;
+    DWORD deadline = 0;
+    bool stopPending = false;
+};
+AutoRun g_auto;
 
 bool g_analysisOn = false;
 bool g_analysisFinished = false;
@@ -275,6 +311,11 @@ std::string g_pendingReplyId;
 int g_commandId = 0;
 std::wstring g_engineMessage = L"引擎未启用";
 bool g_engineReady = false;
+// Whether this binary advertises `report`: publishing the tree it still holds for
+// the position on the board without searching.  Without it the window simply does
+// not ask -- stepping through a record then shows only the analyses the record
+// already has, which is the honest answer.
+bool g_engineReports = false;
 Ruleset g_ruleset = kDefaultRuleset;
 // A record given on the command line is loaded once the window exists.  Loading it
 // before the message loop runs would be undone by the queued reset.
@@ -341,8 +382,11 @@ void sendEngineStopIfRunning();
 bool sendEngine(const std::string& line);
 void startEngineAnalysis();
 void startSilentAnalysis();
-void requestAnalysisSnapshot(int visits);
-int inheritedVisits(int parent, Move move);
+void requestAnalysisSnapshot();
+void humanGamePlayBest();
+void autoAnalysisStep();
+void autoAnalysisAdvance();
+void stopAutoAnalysis();
 
 void endGame(GameEnd reason, bool notify = true);
 void syncGameMenu();
@@ -628,10 +672,13 @@ void goToNode(int id) {
         }
     }
     refresh(true);
+    // 自动分析 drives the search of every point itself; starting another one here
+    // would double it up.
+    if (g_auto.active) return;
     if (wasAnalyzing && !g_position.gameOver()) startEngineAnalysis();
     // One step forward is a `play` too, so the engine's tree moved with it: a
     // paused analysis shows the numbers it already has for the child.
-    else if (forward) requestAnalysisSnapshot(inheritedVisits(from, move));
+    else if (forward) requestAnalysisSnapshot();
 }
 
 void sendEngineStopIfRunning() {
@@ -648,9 +695,6 @@ void recordMove(Move move, Player mover) {
     // During a game there is no analysis to continue: the engine is the opponent.
     const bool wasAnalyzing = studying();
     const int from = g_record.current();
-    // Read before the record moves: the parent's analysis of this move is the
-    // subtree the engine will root at the child.
-    const int childVisits = inheritedVisits(from, move);
     int id = g_record.play(from, move);
     g_recordDirty = true;
     // `play` may carry the subtree of this move over into the new position, in
@@ -695,7 +739,7 @@ void recordMove(Move move, Player mover) {
     if (wasAnalyzing && !g_position.gameOver() && !g_enginePending) startEngineAnalysis();
     // A paused analysis still shows what the engine knows about the position the
     // move led to: `play` carried its subtree there.
-    else if (g_game.phase != GamePhase::Playing) requestAnalysisSnapshot(childVisits);
+    else if (g_game.phase != GamePhase::Playing) requestAnalysisSnapshot();
     if (g_game.phase == GamePhase::Playing) {
         if (g_position.gameOver()) {
             endGame(GameEnd::Stones);
@@ -843,13 +887,23 @@ void applyEngineAnalysis(int node, const std::string& payload, const std::string
     }
     noteSnapshotRate(commandId, view);
     // A snapshot is not a search: it must not claim to be analysing a position the
-    // user paused.
-    if (!g_snapshot) g_engineMessage = g_enginePending ? L"引擎思考中…" : L"分析中…";
+    // user paused.  An automatic run keeps its own "自动分析 k/n" line instead of
+    // "分析中", which would only say what the run already implies.
+    if (!g_snapshot && !g_auto.active) {
+        g_engineMessage = g_enginePending ? L"引擎思考中…" : L"分析中…";
+    }
     if (!g_record.contains(node)) return;
     // An empty tree says nothing: a snapshot of a position the engine never searched
     // must not wipe the numbers already cached for it.
     if (view.visits <= 0 && !view.proven) return;
     RecordNode& target = g_record.node(node);
+    // A report is what the tree happens to hold, not new work: it must not replace
+    // a deeper analysis the record already carries (from a file, or from a search
+    // whose tree was rebuilt since).
+    if (g_snapshot && target.analysis.valid &&
+        (target.analysis.proven || view.visits < target.analysis.visits)) {
+        return;
+    }
     if (!analysisReplaces(view, g_analysisRun, target.analysis, target.run)) return;
     g_record.setAnalysis(node, std::move(view), g_analysisRun);
     g_recordDirty = true;
@@ -862,6 +916,7 @@ void startEngineAnalysis(int visits) {
     g_enginePending = false;
     sendEngine("stop");
     g_silentAnalysis = false;
+    g_snapshot = false;
     g_analysisOn = true;
     g_analysisFinished = false;
     g_analysisNode = g_record.current();
@@ -878,46 +933,24 @@ void startEngineAnalysis(int visits) {
 
 void startEngineAnalysis() { startEngineAnalysis(g_analysisVisits); }
 
-// The visits the position after `move` already has, according to the search of the
-// position it was played from: the move's own entry in that analysis *is* the
-// child's subtree.  Zero when that search never touched the move.
-int inheritedVisits(int parent, Move move) {
-    if (!g_record.contains(parent)) return 0;
-    const EngineAnalysisView& view = g_record.node(parent).analysis;
-    if (!view.valid) return 0;
-    if (!isPass(move) && move.cell < kCells && view.hasCell[move.cell] &&
-        view.cells[move.cell].move == move) {
-        return view.cells[move.cell].visits;
-    }
-    for (const AnalysisCandidateView& candidate : view.candidates) {
-        if (candidate.move == move) return candidate.visits;
-    }
-    return 0;
-}
-
 // Publishes what the engine's tree already says about the position on screen.
 // `play` carries the searched subtree into the child, so after a move the engine
-// holds numbers for the new position even while the analysis is paused.  A budget
-// the tree has already spent costs no search: the engine reports the tree as it
-// stands, and the position shows its analysis at once instead of waiting for the
-// next Space.
-void requestAnalysisSnapshot(int visits) {
-    if (visits <= 0) return;
+// holds numbers for the new position even while the analysis is paused.  The
+// request is `report`, not `analyze`: an analysis budget is a total to reach, so a
+// budget the tree has not spent is a budget to search -- that is how stepping
+// through a record used to spend visits with the analysis switched off.  `report`
+// answers with the tree as it stands and nothing else; when there is no tree for
+// this position the numbers already in the record stay, which is the truth.
+void requestAnalysisSnapshot() {
+    if (!g_engineReports) return;
     if (g_game.phase == GamePhase::Playing) return;
     if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
     if (g_position.gameOver()) return;
     if (g_analysisOn || g_enginePending || g_silentAnalysis) return;
-    // Nothing to fetch when this position already carries a deeper analysis: a
-    // variation that was studied before, or a record read from a file.  A solved
-    // one is exact, and no sample is going to improve on it.
-    const EngineAnalysisView& cached = currentAnalysis();
-    if (cached.valid && (cached.proven || cached.visits >= visits)) return;
     g_analysisNode = g_record.current();
     g_analysisId = std::to_string(++g_commandId);
     g_snapshot = true;
-    sendEngine(g_analysisId + " analyze " +
-               std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
-               std::to_string(visits));
+    sendEngine(g_analysisId + " report");
 }
 
 // A game's own search, run while the user is to move.  Nothing is drawn from it:
@@ -933,6 +966,7 @@ void startSilentAnalysis() {
     g_analysisOn = false;
     g_analysisFinished = false;
     g_silentAnalysis = true;
+    g_snapshot = false;
     g_analysisNode = g_record.current();
     g_analysisId = std::to_string(++g_commandId);
     // A clock-budgeted game has no visit count for this search to stop at: it runs
@@ -968,6 +1002,140 @@ void toggleAnalysis() {
     startEngineAnalysis(g_analysisFinished ? 0 : g_analysisVisits);
 }
 
+// ---------------------------------------------------------------------------
+// 自动分析
+// ---------------------------------------------------------------------------
+// One search per position on the main line, in order.  The tree is inherited as a
+// matter of course: stepping forward is a `play`, and the engine carries the
+// searched subtree into the child, so every point starts from what the previous
+// one found instead of from nothing.
+int autoTopVisits(const EngineAnalysisView& view) {
+    int top = 0;
+    for (const AnalysisCandidateView& candidate : view.candidates) {
+        top = std::max(top, candidate.visits);
+    }
+    for (int cell = 0; cell < kCells; ++cell) {
+        if (view.hasCell[cell]) top = std::max(top, view.cells[cell].visits);
+    }
+    return top;
+}
+
+void autoAnalysisStep() {
+    if (!g_auto.active) return;
+    if (g_auto.next >= g_auto.nodes.size()) {
+        g_auto.active = false;
+        g_auto.nodes.clear();
+        g_analysisOn = false;
+        g_analysisFinished = true;
+        g_engineMessage = L"自动分析完成";
+        refresh();
+        return;
+    }
+    const int node = g_auto.nodes[g_auto.next];
+    if (!g_record.contains(node)) {
+        stopAutoAnalysis();
+        return;
+    }
+    if (node != g_record.current()) {
+        goToNode(node);
+        if (g_record.current() != node) {
+            stopAutoAnalysis();
+            return;
+        }
+    }
+    if (g_position.gameOver()) {
+        // A finished position has no search: the rules already decided its value.
+        ++g_auto.next;
+        autoAnalysisStep();
+        return;
+    }
+    g_analysisNode = node;
+    g_analysisId = std::to_string(++g_commandId);
+    g_analysisOn = true;
+    g_analysisFinished = false;
+    g_silentAnalysis = false;
+    g_snapshot = false;
+    g_auto.stopPending = false;
+    g_auto.deadline = 0;
+    const std::string turn = g_position.sideToMove() == Player::Red ? "red" : "black";
+    switch (g_auto.budget) {
+    case AutoBudget::Visits:
+        sendEngine(g_analysisId + " analyze " + turn + " " +
+                   std::to_string(std::max(1, g_auto.visits)));
+        break;
+    case AutoBudget::TimeMs:
+        // The engine has no clock for an analysis, so the deadline stops it.
+        g_auto.deadline = GetTickCount() + std::max(50, g_auto.timeMs);
+        sendEngine(g_analysisId + " analyze " + turn + " 0");
+        break;
+    case AutoBudget::TopVisits:
+        // No visit total is known in advance: the first candidate's count is what
+        // ends this point.
+        sendEngine(g_analysisId + " analyze " + turn + " 0");
+        break;
+    }
+    g_engineMessage = L"自动分析 " + std::to_wstring(g_auto.next + 1) + L"/" +
+                      std::to_wstring(g_auto.nodes.size());
+    refresh();
+}
+
+void autoAnalysisAdvance() {
+    if (!g_auto.active) return;
+    ++g_auto.next;
+    autoAnalysisStep();
+}
+
+void stopAutoAnalysis() {
+    if (!g_auto.active) return;
+    g_auto.active = false;
+    g_auto.nodes.clear();
+    g_auto.deadline = 0;
+    g_auto.stopPending = false;
+    // The run owns the search it started: leaving it going would be the same trick
+    // this mode exists to avoid -- work nobody asked for.
+    if (g_analysisOn) sendEngineStopIfRunning();
+    g_analysisOn = false;
+    g_analysisFinished = false;
+    g_engineMessage = L"自动分析已停止";
+    refresh();
+}
+
+// A range of plies on the trunk, and how much search each of them gets.  `value`
+// is visits for Visits and TopVisits, seconds per point for TimeMs.
+void startAutoAnalysis(int from, int to, AutoBudget budget, int value) {
+    if (g_game.phase == GamePhase::Playing) return;
+    if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) {
+        g_engineMessage = L"自动分析需要引擎：在 引擎 菜单里选一个";
+        refresh();
+        return;
+    }
+    std::vector<int> nodes;
+    nodes.push_back(g_record.root());
+    for (int id : g_record.mainLine(g_record.root())) nodes.push_back(id);
+    g_auto.nodes.clear();
+    for (int id : nodes) {
+        const int ply = g_record.depth(id);
+        if (ply >= from && ply <= to) g_auto.nodes.push_back(id);
+    }
+    if (g_auto.nodes.empty()) {
+        g_engineMessage = L"自动分析：这个范围里没有可分析的局面";
+        refresh();
+        return;
+    }
+    g_auto.active = true;
+    g_auto.budget = budget;
+    g_auto.visits = std::max(1, value);
+    g_auto.topVisits = std::max(1, value);
+    g_auto.timeMs = std::max(50, value * 1000);
+    g_auto.next = 0;
+    g_auto.deadline = 0;
+    g_auto.stopPending = false;
+    sendEngineStopIfRunning();
+    g_analysisFinished = false;
+    g_analysisOn = false;
+    autoAnalysisStep();
+}
+
 void syncEnginePosition() {
     if (!g_engineClient.running()) return;
     g_enginePending = false;
@@ -997,6 +1165,7 @@ void syncEnginePosition() {
 void stopEngineProcess() {
     g_engineClient.stop();
     g_engineReady = false;
+    g_engineReports = false;
     g_analysisOn = false;
     g_silentAnalysis = false;
     g_enginePending = false;
@@ -1678,12 +1847,17 @@ bool startEngineProcess() {
     } else {
         run("set_time 650");
     }
-    if (failure.empty() && g_engineChoice == EngineChoice::MctsNn) {
-        std::string capabilities;
-        if (!g_engineClient.command("capabilities", &capabilities, 3000) ||
-            capabilities.find("model=1") == std::string::npos) {
-            failure = L"引擎没有加载到模型：\n" + widen(g_nnModelPath);
-        }
+    // Two optional facts, one probe: whether this binary can answer `report`
+    // (publish its tree without searching), and, for a network engine, whether the
+    // model it was told to load is really in it.
+    std::string capabilities;
+    if (failure.empty() && !g_engineClient.command("capabilities", &capabilities, 3000)) {
+        failure = L"引擎没有回应 capabilities";
+    }
+    g_engineReports = failure.empty() && capabilities.find("report=1") != std::string::npos;
+    if (failure.empty() && g_engineChoice == EngineChoice::MctsNn &&
+        capabilities.find("model=1") == std::string::npos) {
+        failure = L"引擎没有加载到模型：\n" + widen(g_nnModelPath);
     }
     if (!failure.empty()) {
         stopEngineProcess();
@@ -1804,8 +1978,8 @@ void stopAiEngines() {
         ai.model.clear();
         ai.path.clear();
     }
-    g_aiDeadline = 0;
-    g_aiStopPending = false;
+    g_gameDeadline = 0;
+    g_gameStopPending = false;
     if (g_searchSlot != 0) g_searchSlot = 0;
 }
 
@@ -1838,7 +2012,7 @@ void syncAiBoards() {
 // ranked cells are what the panel's first row shows, so falling back to them keeps
 // "the move the numbers point at" and "the move that gets played" the same thing
 // even in a snapshot that arrived without a `best` field.
-Move aiGameChoice() {
+Move analysisChoice() {
     const EngineAnalysisView& view = currentAnalysis();
     if (!view.valid) return Move{};
     if (view.best.valid() && g_position.isLegal(view.best)) return view.best;
@@ -1855,13 +2029,13 @@ Move aiGameChoice() {
 void aiGamePlayBest() {
     g_thinking = false;
     g_analysisOn = false;
-    g_aiDeadline = 0;
+    g_gameDeadline = 0;
     if (!aiGameRunning()) return;
     if (g_position.gameOver()) {
         endGame(GameEnd::Stones);
         return;
     }
-    Move move = aiGameChoice();
+    Move move = analysisChoice();
     if (!move.valid() && g_position.mustPass()) move = Move(kPassCell, kPassNumber);
     if (!move.valid()) {
         g_engineMessage = L"这一侧没有给出可走的着法";
@@ -1904,17 +2078,17 @@ void aiGameStep() {
 
     if (g_game.analysisMode) {
         g_analysisOn = true;
-        g_aiStopPending = false;
+        g_gameStopPending = false;
         // An analysis with no visit limit is not stopped by the engine's clock, so
         // a time budget means: search until the deadline, then stop it here.
-        g_aiDeadline = plan.budget == SideBudget::TimeMs ? GetTickCount() + std::max(50, plan.timeMs)
+        g_gameDeadline = plan.budget == SideBudget::TimeMs ? GetTickCount() + std::max(50, plan.timeMs)
                                                          : 0;
         sendTo(slot, g_analysisId + " analyze " + turn + " " + std::to_string(visits));
     } else {
         // genmove: the engine answers with a move and the window keeps no numbers.
         g_analysisOn = false;
         g_analysisNode = -1;
-        g_aiDeadline = 0;
+        g_gameDeadline = 0;
         g_enginePending = true;
         g_pendingReplyId = g_analysisId;
         if (plan.budget == SideBudget::TimeMs) {
@@ -2184,6 +2358,14 @@ void handleEngineLine(int slot, const std::string& raw) {
                 g_engineMessage = g_position.sideToMove() == Player::Red ? L"红方思考中…"
                                                                        : L"黑方思考中…";
             }
+            // 一选分析量: the point is done when the first candidate itself has the
+            // visits asked for, which is not the root total.
+            if (g_auto.active && g_auto.budget == AutoBudget::TopVisits && !g_auto.stopPending &&
+                commandId == g_analysisId &&
+                autoTopVisits(currentAnalysis()) >= g_auto.topVisits) {
+                g_auto.stopPending = true;
+                sendEngine("stop");
+            }
         }
         return;
     }
@@ -2208,6 +2390,17 @@ void handleEngineLine(int slot, const std::string& raw) {
             refresh();
             return;
         }
+        if (g_auto.active) {
+            autoAnalysisAdvance();
+            return;
+        }
+        // A human game's analysis-mode move: the numbers are final, so the move
+        // they point at is played and the turn passes.
+        if (g_thinking && g_game.kind == GameKind::HumanVsAi &&
+            g_game.phase == GamePhase::Playing) {
+            humanGamePlayBest();
+            return;
+        }
         g_analysisOn = false;
         g_analysisFinished = true;
         if (g_silentAnalysis) {
@@ -2221,12 +2414,22 @@ void handleEngineLine(int slot, const std::string& raw) {
         return;
     }
     if (line.rfind("= stopped", 0) == 0) {
-        // A time budget in an AI game's analysis mode is a stop sent from here
-        // (the engine only bounds a search by the clock in `genmove`), so the
-        // reply is the moment the numbers are final and the move can be played.
-        if (g_aiStopPending) {
-            g_aiStopPending = false;
-            if (aiGameRunning() && commandId == g_analysisId) aiGamePlayBest();
+        // A time budget in an analysis-mode move is a stop sent from here (the
+        // engine only bounds a search by the clock in `genmove`), so the reply is
+        // the moment the numbers are final and the move can be played.
+        if (g_gameStopPending) {
+            g_gameStopPending = false;
+            if (commandId == g_analysisId) {
+                if (aiGameRunning()) aiGamePlayBest();
+                else if (g_thinking && g_game.kind == GameKind::HumanVsAi &&
+                         g_game.phase == GamePhase::Playing) humanGamePlayBest();
+            }
+            return;
+        }
+        // 自动分析 stops its own time budget the same way.
+        if (g_auto.active && g_auto.stopPending && commandId == g_analysisId) {
+            g_auto.stopPending = false;
+            autoAnalysisAdvance();
         }
         return;
     }
@@ -2741,8 +2944,12 @@ void drawNextMoves(HDC dc, const Layout& layout) {
 // one the panel would put first at every step.  It replaces the marks while it is
 // shown: once the question is "and then what", the numbers are the clutter.
 const std::vector<Move>* hoveredLine(const std::vector<int>& rankedCells) {
-    if (g_game.phase == GamePhase::Playing) return nullptr;
-    if (g_hoverCell < 0 || !humanToMove() || g_thinking) return nullptr;
+    // Where the numbers are on screen they can be inspected, including an AI game
+    // whose search is still running: its rejected moves are exactly the branches
+    // nobody can play, so looking at them is the only way to see them.  Against the
+    // engine the numbers are advice and not drawn, so there is nothing to hover.
+    if (!showsAnalysisNow()) return nullptr;
+    if (g_hoverCell < 0) return nullptr;
     const auto& analysis = currentAnalysis();
     if (!analysis.valid || !analysis.hasCell[g_hoverCell]) return nullptr;
     // Only a mark that is on the board can be hovered.
@@ -3654,7 +3861,9 @@ void needEngine(const wchar_t* detail) {
 }
 
 // The engine's move.  It only ever happens inside a game: outside one the window
-// is a review surface and moves come from the mouse.
+// is a review surface and moves come from the mouse.  In analysis mode the window
+// plays what the final numbers point at; in genmove mode the engine answers with a
+// move and the window keeps no numbers at all for that position.
 void maybeAiMove() {
     if (!aiToMove() || g_thinking || g_enginePending) return;
     // A game between two engines has its own two processes and its own budget per
@@ -3664,26 +3873,66 @@ void maybeAiMove() {
         return;
     }
     if (g_engineChoice != EngineChoice::Off && g_engineReady && g_engineClient.running()) {
-        g_enginePending = true;
         g_thinking = true;
-        // The genmove reply streams its own `info` lines, and they are the analysis
-        // of this very position: keep them on this node.  They are not shown while
-        // the game runs, but the record keeps them for the review afterwards.
-        g_analysisNode = g_record.current();
         g_engineMessage = L"引擎思考中…";
         sendEngine("stop");
-        g_pendingReplyId = std::to_string(++g_commandId);
-        // A clock budget is the engine's own: `genmove` with no visit limit runs
-        // until `set_time` is spent and answers with the move it found.
+        g_analysisFinished = false;
+        g_snapshot = false;
+        g_analysisNode = g_record.current();
+        g_analysisId = std::to_string(++g_commandId);
+        g_gameStopPending = false;
         const bool byTime = g_game.budget == SideBudget::TimeMs;
-        if (byTime) sendEngine("set_time " + std::to_string(std::max(1000, g_game.timeMs)));
-        sendEngine(g_pendingReplyId + " genmove " +
-                   std::string(g_position.sideToMove() == Player::Red ? "red" : "black") + " " +
-                   std::to_string(byTime ? 0 : std::max(1, g_game.visits)));
+        const std::string turn = g_position.sideToMove() == Player::Red ? "red" : "black";
+        if (g_game.analysisMode) {
+            // An analysis the window has to stop itself: `analyze` has no clock, so
+            // a time budget is a deadline here, and the numbers are final when the
+            // reply says so.
+            g_analysisOn = true;
+            g_gameDeadline =
+                byTime ? GetTickCount() + std::max(50, g_game.timeMs) : 0;
+            sendEngine(g_analysisId + " analyze " + turn + " " +
+                       std::to_string(byTime ? 0 : std::max(1, g_game.visits)));
+        } else {
+            // genmove: the numbers are not kept.  This is the mode where the
+            // position the engine thought about has no analysis afterwards.
+            g_analysisOn = false;
+            g_analysisNode = -1;
+            g_gameDeadline = 0;
+            g_enginePending = true;
+            g_pendingReplyId = g_analysisId;
+            if (byTime) sendEngine("set_time " + std::to_string(std::max(1000, g_game.timeMs)));
+            sendEngine(g_pendingReplyId + " genmove " + turn + " " +
+                       std::to_string(byTime ? 0 : std::max(1, g_game.visits)));
+        }
         refresh(true);
         return;
     }
     needEngine(nullptr);
+}
+
+// The analysis-mode move is over: play what it concluded.  The reply that ends the
+// search (done, or the stopped the deadline asked for) calls this; the move is the
+// same one the panel would put first.
+void humanGamePlayBest() {
+    g_thinking = false;
+    g_analysisOn = false;
+    g_gameDeadline = 0;
+    if (g_game.phase != GamePhase::Playing || g_game.kind != GameKind::HumanVsAi) return;
+    if (g_position.gameOver()) {
+        endGame(GameEnd::Stones);
+        return;
+    }
+    Move move = analysisChoice();
+    if (!move.valid() && g_position.mustPass()) move = Move(kPassCell, kPassNumber);
+    if (!move.valid()) {
+        g_engineMessage = L"引擎没有给出可走的着法";
+        g_game.note = L"没有着法";
+        endGame(GameEnd::Abandon);
+        return;
+    }
+    g_engineMessage = L"引擎已落子";
+    recordMove(move, g_position.sideToMove());
+    refresh();
 }
 
 // ---------------------------------------------------------------------------
@@ -3823,7 +4072,11 @@ HWND g_gameVisitsBox = nullptr;
 HWND g_gameUnitBox = nullptr;
 HWND g_gameRedRadio = nullptr;
 HWND g_gameBlackRadio = nullptr;
+HWND g_gameAnalysisRadio = nullptr;
+HWND g_gameGenmoveRadio = nullptr;
 HWND g_gameFromHereCheck = nullptr;
+// Remembered between games: analysis is the mode that leaves a usable record.
+bool g_gameAnalysisMode = true;
 // Remembered between games: a second game usually wants the same kind of budget.
 SideBudget g_gameBudget = SideBudget::Visits;
 int g_gameTimeSec = 1;
@@ -3840,18 +4093,21 @@ void closeGameDialog() {
     g_gameUnitBox = nullptr;
     g_gameRedRadio = nullptr;
     g_gameBlackRadio = nullptr;
+    g_gameAnalysisRadio = nullptr;
+    g_gameGenmoveRadio = nullptr;
     g_gameFromHereCheck = nullptr;
     g_gameEngineItems.clear();
     SetForegroundWindow(g_hwnd);
     refresh();
 }
 
-void startGame(const SidePlan& plan, Player human, bool fromHere) {
+void startGame(const SidePlan& plan, Player human, bool fromHere, bool analysisMode) {
     if (!fromHere) resetGame();
     // The rules decide what a game is: no ruleset switch once it is running.
     g_game = GameSession();
     g_game.phase = GamePhase::Playing;
     g_game.human = human;
+    g_game.analysisMode = analysisMode;
     g_game.visits = std::max(1, plan.visits);
     g_game.budget = plan.budget;
     g_game.timeMs = std::max(1000, plan.timeMs);
@@ -3980,8 +4236,10 @@ void acceptGameDialog() {
         }
     }
     const Player human = red ? Player::Red : Player::Black;
+    const bool analysisMode = SendMessageW(g_gameAnalysisRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_gameAnalysisMode = analysisMode;
     closeGameDialog();
-    startGame(plan, human, fromHere);
+    startGame(plan, human, fromHere, analysisMode);
 }
 
 LRESULT CALLBACK gameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -4025,6 +4283,15 @@ LRESULT CALLBACK gameProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             SendMessageW(g_gameBlackRadio, BM_SETCHECK, red ? BST_UNCHECKED : BST_CHECKED, 0);
             return 0;
         }
+        case ID_GAME_MODE_ANALYSIS:
+        case ID_GAME_MODE_GENMOVE: {
+            const bool analysis = LOWORD(wParam) == ID_GAME_MODE_ANALYSIS;
+            SendMessageW(g_gameAnalysisRadio, BM_SETCHECK,
+                         analysis ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(g_gameGenmoveRadio, BM_SETCHECK,
+                         analysis ? BST_UNCHECKED : BST_CHECKED, 0);
+            return 0;
+        }
         default: return 0;
         }
     case WM_CLOSE:
@@ -4061,7 +4328,7 @@ void openGameDialog() {
     // instead of taken out of it: the caption alone would otherwise push the
     // buttons past the bottom of the dialog.
     const int clientWidth = scale(470);
-    const int clientHeight = scale(216);
+    const int clientHeight = scale(252);
     RECT frame{0, 0, clientWidth, clientHeight};
     AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     const int width = frame.right - frame.left;
@@ -4133,30 +4400,36 @@ void openGameDialog() {
     }
 
     label(L"我执", scale(16), scale(102), scale(70));
-    const auto radio = [&](const wchar_t* text, int left, UINT id, bool checked) {
+    const auto radio = [&](const wchar_t* text, int left, int top, UINT id, bool checked) {
         HWND item = CreateWindowExW(0, L"BUTTON", text,
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON |
                                         WS_GROUP,
-                                    left, scale(100), scale(64), scale(22), g_gameWnd,
+                                    left, top, scale(88), scale(22), g_gameWnd,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance,
                                     nullptr);
         SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
         SendMessageW(item, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
         return item;
     };
-    g_gameRedRadio = radio(L"红", scale(96), ID_GAME_HUMAN_RED, true);
-    g_gameBlackRadio = radio(L"黑", scale(172), ID_GAME_HUMAN_BLACK, false);
+    g_gameRedRadio = radio(L"红", scale(96), scale(100), ID_GAME_HUMAN_RED, true);
+    g_gameBlackRadio = radio(L"黑", scale(172), scale(100), ID_GAME_HUMAN_BLACK, false);
+
+    label(L"对局方式", scale(16), scale(140), scale(76));
+    g_gameAnalysisRadio =
+        radio(L"分析模式", scale(96), scale(138), ID_GAME_MODE_ANALYSIS, g_gameAnalysisMode);
+    g_gameGenmoveRadio =
+        radio(L"genmove", scale(196), scale(138), ID_GAME_MODE_GENMOVE, !g_gameAnalysisMode);
 
     g_gameFromHereCheck =
         CreateWindowExW(0, L"BUTTON", L"从当前局面开始",
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(136),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, scale(16), scale(174),
                         scale(260), scale(22), g_gameWnd,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_FROM_HERE)), g_instance,
                         nullptr);
     SendMessageW(g_gameFromHereCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
     if (g_position.gameOver()) EnableWindow(g_gameFromHereCheck, FALSE);
 
-    const int buttonTop = scale(176);
+    const int buttonTop = scale(204);
     HWND start = CreateWindowExW(0, L"BUTTON", L"开始",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                  scale(276), buttonTop, scale(80), scale(28), g_gameWnd,
@@ -4503,6 +4776,220 @@ void openAiGameDialog() {
     SetFocus(g_aiEngineBox[0]);
 }
 
+// ---------------------------------------------------------------------------
+// 自动分析: the dialog
+// ---------------------------------------------------------------------------
+HWND g_autoWnd = nullptr;
+HWND g_autoFromBox = nullptr;
+HWND g_autoToBox = nullptr;
+HWND g_autoUnitBox = nullptr;
+HWND g_autoValueBox = nullptr;
+// Remembered between openings, one number per unit: "2000" visits is not two
+// thousand seconds, and switching units must not read it that way.
+int g_autoVisits = 0;   // 0 = the analysis budget
+int g_autoSeconds = 1;
+int g_autoTops = 50;
+AutoBudget g_autoUnit = AutoBudget::Visits;
+
+int autoMaxPly() {
+    const std::vector<int> line = g_record.mainLine(g_record.root());
+    return line.empty() ? 0 : g_record.depth(line.back());
+}
+
+int autoBudgetValue(AutoBudget budget) {
+    switch (budget) {
+    case AutoBudget::TimeMs: return std::max(1, g_autoSeconds);
+    case AutoBudget::TopVisits: return std::max(1, g_autoTops);
+    case AutoBudget::Visits: break;
+    }
+    return g_autoVisits > 0 ? g_autoVisits : std::max(1, g_analysisVisits);
+}
+
+AutoBudget autoBudgetAt(int index) {
+    if (index == 1) return AutoBudget::TimeMs;
+    if (index == 2) return AutoBudget::TopVisits;
+    return AutoBudget::Visits;
+}
+
+void closeAutoDialog() {
+    if (!g_autoWnd) return;
+    EnableWindow(g_hwnd, TRUE);
+    DestroyWindow(g_autoWnd);
+    g_autoWnd = nullptr;
+    g_autoFromBox = nullptr;
+    g_autoToBox = nullptr;
+    g_autoUnitBox = nullptr;
+    g_autoValueBox = nullptr;
+    SetForegroundWindow(g_hwnd);
+    refresh();
+}
+
+void acceptAutoDialog() {
+    if (!g_autoWnd) return;
+    const auto readInt = [](HWND box, int fallback) {
+        wchar_t buffer[32]{};
+        GetWindowTextW(box, buffer, 32);
+        wchar_t* end = nullptr;
+        const long value = std::wcstol(buffer, &end, 10);
+        if (end == buffer) return fallback;
+        return static_cast<int>(std::clamp<long>(value, 0, 50000000));
+    };
+    const int last = autoMaxPly();
+    int from = std::min(readInt(g_autoFromBox, 0), last);
+    int to = std::min(readInt(g_autoToBox, last), last);
+    if (to < from) std::swap(from, to);
+    const AutoBudget budget =
+        autoBudgetAt(static_cast<int>(SendMessageW(g_autoUnitBox, CB_GETCURSEL, 0, 0)));
+    int value = readInt(g_autoValueBox, autoBudgetValue(budget));
+    value = budget == AutoBudget::TimeMs ? std::clamp(value, 1, kMaxTimeSec)
+                                         : std::clamp(value, 1, 50000000);
+    g_autoUnit = budget;
+    switch (budget) {
+    case AutoBudget::TimeMs: g_autoSeconds = value; break;
+    case AutoBudget::TopVisits: g_autoTops = value; break;
+    case AutoBudget::Visits: g_autoVisits = value; break;
+    }
+    closeAutoDialog();
+    startAutoAnalysis(from, to, budget, value);
+}
+
+LRESULT CALLBACK autoProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_ERASEBKGND: {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        fillRectColor(reinterpret_cast<HDC>(wParam), client, kPanel);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kText);
+        return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_AUTO_START: acceptAutoDialog(); return 0;
+        case ID_AUTO_CANCEL: closeAutoDialog(); return 0;
+        // The number means whatever the unit says, so picking a unit brings that
+        // unit's own number back instead of re-reading "2000" as half an hour.
+        case ID_AUTO_UNIT: {
+            if (HIWORD(wParam) != CBN_SELCHANGE) return 0;
+            const AutoBudget budget = autoBudgetAt(
+                static_cast<int>(SendMessageW(g_autoUnitBox, CB_GETCURSEL, 0, 0)));
+            const std::wstring text = std::to_wstring(autoBudgetValue(budget));
+            SetWindowTextW(g_autoValueBox, text.c_str());
+            SendMessageW(g_autoValueBox, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        default: return 0;
+        }
+    case WM_CLOSE:
+        closeAutoDialog();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            closeAutoDialog();
+            return 0;
+        }
+        if (wParam == VK_RETURN) {
+            acceptAutoDialog();
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void openAutoAnalysisDialog() {
+    if (g_autoWnd) {
+        SetForegroundWindow(g_autoWnd);
+        return;
+    }
+    if (g_game.phase == GamePhase::Playing) {
+        MessageBoxW(g_hwnd, L"对局进行中：先 对局 → 结束对局，再自动分析。", L"自动分析",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    RECT main{};
+    GetWindowRect(g_hwnd, &main);
+    const int clientWidth = scale(470);
+    const int clientHeight = scale(152);
+    RECT frame{0, 0, clientWidth, clientHeight};
+    AdjustWindowRectEx(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
+    const int width = frame.right - frame.left;
+    const int height = frame.bottom - frame.top;
+    const int x = main.left + ((main.right - main.left) - width) / 2;
+    const int y = main.top + ((main.bottom - main.top) - height) / 2;
+    g_autoWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kAutoClass, L"自动分析",
+                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height, g_hwnd,
+                                nullptr, g_instance, nullptr);
+    if (!g_autoWnd) return;
+
+    const auto label = [&](const wchar_t* text, int left, int top, int boxWidth) {
+        HWND item = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, left, top,
+                                    boxWidth, scale(20), g_autoWnd, nullptr, g_instance, nullptr);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        return item;
+    };
+    const auto edit = [&](UINT id, int left, int top, int boxWidth, int value) {
+        HWND item = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                    left, top, boxWidth, scale(24), g_autoWnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance,
+                                    nullptr);
+        SendMessageW(item, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+        const std::wstring text = std::to_wstring(value);
+        SetWindowTextW(item, text.c_str());
+        SendMessageW(item, EM_SETSEL, 0, -1);
+        return item;
+    };
+
+    label(L"起始手", scale(16), scale(21), scale(48));
+    g_autoFromBox = edit(ID_AUTO_FROM, scale(68), scale(18), scale(60), 0);
+    label(L"结束手", scale(150), scale(21), scale(48));
+    g_autoToBox = edit(ID_AUTO_TO, scale(202), scale(18), scale(60), autoMaxPly());
+
+    label(L"预算", scale(16), scale(61), scale(40));
+    g_autoUnitBox = CreateWindowExW(0, L"COMBOBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                    scale(68), scale(59), scale(250), scale(160), g_autoWnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AUTO_UNIT)),
+                                    g_instance, nullptr);
+    SendMessageW(g_autoUnitBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"分析量：visits/点"));
+    SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"时间：s/点"));
+    SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(L"一选分析量：visits/点"));
+    SendMessageW(g_autoUnitBox, CB_SETCURSEL,
+                 g_autoUnit == AutoBudget::TimeMs ? 1 : (g_autoUnit == AutoBudget::TopVisits ? 2 : 0),
+                 0);
+    g_autoValueBox = edit(ID_AUTO_VALUE, scale(326), scale(58), scale(120),
+                          autoBudgetValue(g_autoUnit));
+
+    const int buttonTop = clientHeight - scale(46);
+    HWND start = CreateWindowExW(0, L"BUTTON", L"开始",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 scale(276), buttonTop, scale(80), scale(28), g_autoWnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AUTO_START)),
+                                 g_instance, nullptr);
+    HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  scale(366), buttonTop, scale(80), scale(28), g_autoWnd,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_AUTO_CANCEL)),
+                                  g_instance, nullptr);
+    for (HWND child : {start, cancel}) {
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
+    }
+
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(g_autoWnd, SW_SHOW);
+    SetForegroundWindow(g_autoWnd);
+    SetFocus(g_autoFromBox);
+}
+
 void handleBoardClick(int cell) {
     if (g_thinking || !humanToMove() || g_position.gameOver()) return;
     if (g_position.stoneAt(cell) != 0) {
@@ -4767,11 +5254,16 @@ void showGuide() {
     text += L"· 数字键 1–9：选择落子的数字（也可以点下方棋子）。\n";
     text += L"· 点击棋盘：落子。没有对局时两边都由你落，电脑不会自己走。\n";
     text += L"· 对局 → 新建人机对局：选引擎、每步预算（时间 s/步 或 visits/步）、你执红还是执黑、"
-            L"是否从当前局面开始。对局中只有轮到你时才能落子；左侧面板不画，但当前分值"
-            L"（局面分 + A值）画在底部栏。\n";
+            L"对局方式（分析模式 / genmove）、是否从当前局面开始。分析模式下机器的每一手先跑一次"
+            L"搜索，数字进棋谱；genmove 只要着法，那个局面的棋谱里就没有数字。对局中只有轮到你时"
+            L"才能落子；左侧面板不画，但当前分值（局面分 + A值）画在底部栏。\n";
     text += L"· 对局 → 新建 AI 对局：两台引擎自己下完整盘棋，不用你动手。红黑两侧各选引擎和模型、"
             L"各自的每步预算（时间 s/步 或 visits/步），再选分析模式或 genmove。"
-            L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示。\n";
+            L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示，"
+            L"鼠标停在标记上照样能看那一手之后的主变。\n";
+    text += L"· 分析 → 自动分析：给一个手数范围和预算（分析量 visits/点、时间 s/点、一选分析量 "
+            L"visits/点——算到第一推荐拿到这么多访问为止），窗口从起始手一路算到结束手，"
+            L"每一步都接着上一步的搜索树。任何操作（落子、按键、点菜单）都会停下它并退出。\n";
     text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
             L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
             L"（文件名是开始时间 + 你执哪方 + 结果；AI 对局写 AI对局）。\n";
@@ -4872,6 +5364,7 @@ void createMenuBar(HWND hwnd) {
     HMENU game = CreatePopupMenu();
     HMENU engine = CreatePopupMenu();
     HMENU rulesetMenu = CreatePopupMenu();
+    HMENU analyse = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
     HMENU model = CreatePopupMenu();
 
@@ -4894,6 +5387,8 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_RESIGN, L"认输");
     AppendMenuW(game, MF_STRING | MF_GRAYED, ID_GAME_END, L"结束对局");
 
+    AppendMenuW(analyse, MF_STRING, ID_AUTO_ANALYSIS, L"自动分析…");
+
     AppendMenuW(engine, MF_STRING, ID_ENGINE_OFF, L"不使用外部引擎");
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(engine, MF_STRING, ID_ENGINE_MCTS, L"MCTS（无网络）");
@@ -4915,6 +5410,7 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件(&F)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(game), L"对局(&G)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rulesetMenu), L"规则(&R)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(analyse), L"分析(&A)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(engine), L"引擎(&E)");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(help), L"帮助(&H)");
     SetMenu(hwnd, menu);
@@ -4955,12 +5451,18 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             // A side with a time budget asked for a search the engine will not end
             // by itself (an analysis has no clock), so the deadline turns into the
             // `stop` that ends it, and the reply carries the final numbers.
-            if (g_aiDeadline != 0 && !g_aiStopPending &&
-                static_cast<int>(GetTickCount() - g_aiDeadline) >= 0) {
-                g_aiStopPending = true;
+            if (g_gameDeadline != 0 && !g_gameStopPending &&
+                static_cast<int>(GetTickCount() - g_gameDeadline) >= 0) {
+                g_gameStopPending = true;
                 sendTo(g_searchSlot, "stop");
             }
-            if ((g_engineChoice != EngineChoice::Off || aiGameRunning()) &&
+            // 自动分析's per-point clock has no engine-side answer either.
+            if (g_auto.active && g_auto.deadline != 0 && !g_auto.stopPending &&
+                static_cast<int>(GetTickCount() - g_auto.deadline) >= 0) {
+                g_auto.stopPending = true;
+                sendEngine("stop");
+            }
+            if ((g_engineChoice != EngineChoice::Off || aiGameRunning() || g_auto.active) &&
                 (g_analysisOn || g_enginePending)) {
                 refresh();
             }
@@ -4996,6 +5498,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
+        stopAutoAnalysis();
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         handleClick(point);
         return 0;
@@ -5017,6 +5520,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_MOUSEWHEEL: {
+        stopAutoAnalysis();
         // Wheel messages carry screen coordinates, unlike the mouse messages above.
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ScreenToClient(hwnd, &point);
@@ -5038,6 +5542,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_KEYDOWN: {
+        stopAutoAnalysis();
         switch (wParam) {
         case VK_SPACE:
             toggleAnalysis();
@@ -5080,6 +5585,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_COMMAND:
+        // Any command is a user action: an automatic run has nothing to do with
+        // what was just asked for.
+        stopAutoAnalysis();
         if (LOWORD(wParam) >= static_cast<UINT>(ID_MODEL_BASE) &&
             LOWORD(wParam) < static_cast<UINT>(ID_MODEL_LIMIT)) {
             selectModel(static_cast<int>(LOWORD(wParam)) - ID_MODEL_BASE);
@@ -5094,6 +5602,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_GAME_NEW_AI: openAiGameDialog(); return 0;
         case ID_GAME_RESIGN: endGame(GameEnd::Resign); return 0;
         case ID_GAME_END: endGame(GameEnd::Abandon); return 0;
+        case ID_AUTO_ANALYSIS: openAutoAnalysisDialog(); return 0;
         case ID_RULESET_CLASSIC: setRuleset(Ruleset::Classic); return 0;
         case ID_RULESET_BLOCKING: setRuleset(Ruleset::Blocking); return 0;
         case ID_RULESET_NOPASS: setRuleset(Ruleset::NoPass); return 0;
@@ -5333,6 +5842,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     aiGameClass.lpfnWndProc = aiGameProc;
     aiGameClass.lpszClassName = kAiGameClass;
     if (!RegisterClassExW(&aiGameClass)) return 1;
+
+    // And for 自动分析.
+    WNDCLASSEXW autoClass = windowClass;
+    autoClass.lpfnWndProc = autoProc;
+    autoClass.lpszClassName = kAutoClass;
+    if (!RegisterClassExW(&autoClass)) return 1;
 
     RECT windowRect{0, 0, scale(1120), scale(800)};
     AdjustWindowRectEx(&windowRect, WS_OVERLAPPEDWINDOW, TRUE, 0);

@@ -88,6 +88,23 @@ def main(argv):
         check(reply.infos[-1]["visits"] >= first_visits + 50,
               f"tree not inherited: {reply.infos[-1]['visits']} after {first_visits}")
 
+        # `report` publishes the tree that exists and spends nothing: the numbers
+        # come back once, and asking again does not search for them.
+        reported = engine.command("report")
+        check(reported.ok and reported.infos, f"report: {reported}")
+        visits = reported.infos[-1]["visits"]
+        check(visits >= reply.infos[-1]["visits"],
+              f"report lost visits: {visits} < {reply.infos[-1]['visits']}")
+        again = engine.command("report")
+        check(again.ok and again.infos and again.infos[-1]["visits"] == visits,
+              "report must not search")
+
+        # A rebuilt tree reports nothing rather than searching for what it lost.
+        check(engine.command("clear_board").ok, "clear_board")
+        empty = engine.command("report")
+        check(empty.ok and empty.text.strip() == "done visits=0",
+              f"report on a rebuilt tree: {empty}")
+
         # Unlimited analysis runs until `stop` and answers with `stopped`.
         # `analyze` is fire-and-forget: its final reply only arrives when the
         # search ends, so it must not be awaited before sending `stop`.

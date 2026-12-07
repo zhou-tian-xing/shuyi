@@ -70,6 +70,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `play <red\|black> pass` | empty | only legal when the side has no placement |
 | `genmove <red\|black> [visits]` | `a1 5` or `pass` | `visits` is that command's budget |
 | `analyze <red\|black> [visits] [interval <ms>]` | `done …` / `stopped` | streams `info`; `visits 0` = no limit |
+| `report` | `done visits=N` | the analysis the tree already holds for this position, published without a simulation; `visits=0` when it holds none |
 | `stop` | `stopped` | ends a running search; the tree is kept |
 | `set_engine <random\|mcts\|mcts_nn>` | the name | rebuilds the search, keeps the position |
 | `set_backend <cpu\|cuda\|auto>` | the backend actually used | `cuda` fails on a CPU build |
@@ -105,6 +106,17 @@ Extending an analysis: the tree belongs to the position, so a second `analyze`
 on the same position continues it. `set_visits` does not reset it; `play`,
 `clear_board`, `ruleset`, `set_a`, `set_engine`, `set_backend` and `set_model`
 rebuild it because the search itself changed.
+
+### Looking at the tree without searching
+
+`report` publishes what the tree already holds for the position on the board —
+the same `info` line an `analyze` would send at that moment — and spends no
+visit. It exists because a visit budget is a **total**: `analyze 500` on a tree
+that holds 100 visits searches 400 more, so it cannot be used by a front end
+that only wants to show what a `play` carried into the child. `report` answers
+`done visits=0` and sends no `info` when the tree holds nothing for this
+position (a rebuilt tree, or an engine whose tree cannot be read); a front end
+must keep whatever numbers it already had.
 
 ## 4. The analysis object
 

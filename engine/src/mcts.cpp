@@ -191,6 +191,13 @@ public:
         resetTree();
     }
 
+    Analysis report(const Position& position) override {
+        // The tree answers only for the position it is rooted at: after a rebuild
+        // (`clear_board`, a jump across the record) it holds nothing about this one.
+        if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) return Analysis{};
+        return snapshot();
+    }
+
     Analysis search(const Position& position, const SearchRequest& request) override {
         // The last few plies are a finite game, not a sampling problem.  Solving
         // them exactly makes the answer deterministic and complete: every legal

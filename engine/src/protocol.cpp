@@ -271,7 +271,7 @@ void ProtocolSession::handle(const std::string& raw) {
     if (command == "list_commands") {
         return respond(true,
                        "protocol_version name version list_commands capabilities boardsize "
-                       "ruleset clear_board play genmove analyze stop set_engine set_backend "
+                       "ruleset clear_board play genmove analyze report stop set_engine set_backend "
                        "set_model set_visits set_time set_a set_score_search set_score_puct "
                        "bench selfplay quit");
     }
@@ -285,6 +285,27 @@ void ProtocolSession::handle(const std::string& raw) {
     if (command == "stop") {
         stopAndJoin();
         return respond(true, "stopped");
+    }
+    if (command == "report") {
+        // The tree that exists, published as it stands.  `analyze` cannot do this:
+        // its budget is a total the search has to reach, so a visit count the tree
+        // has not spent is a visit count it will search for.  A front end stepping
+        // through a record with the analysis paused asks here and spends nothing.
+        stopAndJoin();
+        std::string error;
+        if (!ensureReady(&error)) return respond(false, error);
+        const Analysis report = engine_->report(position_);
+        if (report.valid) {
+            std::string line;
+            if (!id_.empty()) line += id_ + " ";
+            line += "info ";
+            line += analysisJson(report, backendUsed_, sideName(position_.sideToMove()), 0,
+                                 engine_->modelName(), aInput_);
+            writeLine(line);
+        }
+        std::ostringstream out;
+        out << "done visits=" << report.visits;
+        return respond(true, out.str());
     }
     if (command == "boardsize") {
         int size = 0;
@@ -586,7 +607,7 @@ void ProtocolSession::cmdCapabilities() {
     std::ostringstream out;
     out << "engine=shuyi_engine proto=" << kProtocolVersion << " cuda=" << (cuda ? 1 : 0)
         << " backend=" << backendUsed_ << " rulesets=classic,blocking,nopass visits=1 stream=1 json=1"
-        << " model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0)
+        << " report=1 model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0)
         << " utility=" << utility
         << " score_search=" << (options_.searchUtility == EngineOptions::SearchUtility::Score ? 1 : 0)
         << " score_puct=" << options_.scorePuct
