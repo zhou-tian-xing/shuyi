@@ -185,6 +185,10 @@ public:
                 root_ = edges_[e].child;
                 rootKey_ = position.key();
                 rootNoiseApplied_ = false;
+                // The cached late solve belongs to the position that was searched;
+                // the child is a different position and must not inherit its answer.
+                lateExactCached_ = Analysis{};
+                lateExactHasScore_ = false;
                 return;
             }
         }
@@ -226,6 +230,22 @@ public:
             if (request.onUpdate) request.onUpdate(done);
             return done;
         }
+        // The budget is what the position should hold when the search is over,
+        // not what this call may add: `analyze 1000` on a position that inherited
+        // 300 visits from its parent spends 700, and the panel reads 1000 when it
+        // stops.  A tree already at the budget has nothing to spend, and answering
+        // at once is the whole point of "analyse to 1000, then the next point".
+        // The numbers still come out: `info` is how a front end learns them, not
+        // the return value.
+        const int visitLimit = std::max(0, request.visits);
+        if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) {
+            // The position's exact answer, when a previous call already solved it,
+            // is still the answer: re-solving it would be the work this branch
+            // exists to avoid.
+            Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot();
+            if (request.onUpdate) request.onUpdate(held);
+            return held;
+        }
         if (options_.rootDirichletAlpha > 0.0 && !rootNoiseApplied_ && edgeCount_.size() > 0 &&
             edgeCount_[root_] > 1) {
             applyRootNoiseToEdges();
@@ -235,7 +255,6 @@ public:
         auto lastReport = started - std::chrono::milliseconds(1000);
         const int reportInterval = std::max(1, request.reportIntervalMs);
         const int timeLimit = std::max(0, request.timeLimitMs);
-        const int visitLimit = std::max(0, request.visits);
         // The root starts narrow and widens with the visits it has actually spent:
         // every root move costs one network forward, and before PUCT can rank
         // anything each open move takes one visit.  Sizing that opening from the
@@ -258,7 +277,10 @@ public:
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
             simulate(position);
             ++simulated;
-            widenRoot(simulated);
+            // Widen by what the position has spent, not by what this call added:
+            // a search resumed on an inherited tree is at the same total either
+            // way, and the opening must not restart at its narrowest.
+            widenRoot(static_cast<int>(visits_[root_]));
             if (options_.proofEveryVisits > 0 && simulated % options_.proofEveryVisits == 0) {
                 proveBestMoves(position);
             }
@@ -267,7 +289,7 @@ public:
             // purpose.  A solved value with an unfinished margin keeps searching,
             // because the score is part of the answer.
             if (provenValue_[root_] >= 0.0 && scoreExact_[root_]) break;
-            if (visitLimit > 0 && simulated >= visitLimit) break;
+            if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) break;
             const auto now = Clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count() >=
                 reportInterval) {

@@ -80,13 +80,19 @@ def main(argv):
         check(len(last["cells"]) > 1, "analysis should mark more than one cell")
         check(0.0 <= last["winrate"] <= 1.0, last["winrate"])
 
-        # The tree is inherited: a second analysis of the same position starts
-        # from the visits the first one made.
+        # The tree is inherited, and a budget is the total the position should
+        # hold: a budget the tree has already spent answers without a simulation,
+        # and a larger one runs only the difference.
         first_visits = last["visits"]
-        reply = engine.command("analyze red 64")
+        held = engine.command("analyze red 64")
+        check(held.ok and held.infos, "analyze under the tree")
+        check(held.infos[-1]["visits"] == first_visits,
+              f"a spent budget must not search: {held.infos[-1]['visits']} after {first_visits}")
+        check(held.text.startswith(f"done visits={first_visits}"), held.text)
+        reply = engine.command(f"analyze red {first_visits + 64}")
         check(reply.ok and reply.infos, "second analyze")
-        check(reply.infos[-1]["visits"] >= first_visits + 50,
-              f"tree not inherited: {reply.infos[-1]['visits']} after {first_visits}")
+        check(reply.infos[-1]["visits"] == first_visits + 64,
+              f"budget is a total: {reply.infos[-1]['visits']} instead of {first_visits + 64}")
 
         # `report` publishes the tree that exists and spends nothing: the numbers
         # come back once, and asking again does not search for them.

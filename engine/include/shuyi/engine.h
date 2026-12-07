@@ -55,10 +55,11 @@ struct EngineOptions {
 
     std::uint64_t seed = 0x5EED5EED1234ULL;
     int timeLimitMs = 800;
-    // Simulations per search, and the default for a front end that never asks:
-    // a clock budget makes the same position mean different things on different
-    // machines, and an unbounded analysis drifted into millions of visits.  Set
-    // 0 explicitly (protocol: `set_visits 0`) to fall back to the clock.
+    // Visits a search fills the position up to, and the default for a front end
+    // that never asks: a clock budget makes the same position mean different
+    // things on different machines, and an unbounded analysis drifted into
+    // millions of visits.  Set 0 explicitly (protocol: `set_visits 0`) to fall
+    // back to the clock.
     int visits = 512;
     int mctsMaxChildren = 48;
     // The widest the root may get.  The root opens `kRootOpeningWidth` moves and
@@ -202,9 +203,14 @@ struct Analysis {
 
 struct SearchRequest {
     int timeLimitMs = 800;
-    // When visits > 0 the search stops after that many simulations and the time
-    // limit is ignored.  A visit budget is machine independent, so a "10 ms"
-    // run can no longer silently turn into an 11-simulation run on a slower CPU.
+    // The total the root should hold when the search is over.  The search stops
+    // there and answers at once, without a simulation, when the tree already holds
+    // that many -- a budget is what the position should read, not what this call
+    // may add, so an inherited tree costs only the difference.  The clock is
+    // ignored while this is set: a visit budget is machine independent, so a
+    // "10 ms" run can no longer silently turn into an 11-simulation run on a
+    // slower CPU.  A front end that wants to show what the tree holds without
+    // asking for a search at all uses `report` below.
     int visits = 0;
     // How often the search publishes a snapshot, in wall-clock milliseconds.
     // This is a reporting rate, never a stopping condition: the search ends on
@@ -235,9 +241,10 @@ public:
     // What the tree already holds for this position, without a simulation.  An
     // invalid Analysis means "nothing" (a rebuilt tree, or an engine whose tree
     // cannot be read); it never means "search it".  A front end that wants to look
-    // at the tree it just played into uses this instead of `search`, whose budget
-    // is a total the search must reach -- asking it for a number the tree has not
-    // spent would spend it.
+    // at the tree it just played into uses this instead of `search`: `search`
+    // fills the position up to its budget, which is a search the caller did not
+    // ask for -- and on a tree below the number it was handed, one it cannot
+    // distinguish from "there is nothing here".
     virtual Analysis report(const Position&) { return Analysis{}; }
 
     Move genmove(const Position& position, const SearchRequest& request);

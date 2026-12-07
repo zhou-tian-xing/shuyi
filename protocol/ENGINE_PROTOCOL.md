@@ -68,8 +68,8 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `clear_board` | empty | resets the position and the tree |
 | `play <red\|black> <a1..i9> <1..9>` | empty | the front end owns the game; an illegal move is an error |
 | `play <red\|black> pass` | empty | only legal when the side has no placement |
-| `genmove <red\|black> [visits]` | `a1 5` or `pass` | `visits` is that command's budget |
-| `analyze <red\|black> [visits] [interval <ms>]` | `done …` / `stopped` | streams `info`; `visits 0` = no limit |
+| `genmove <red\|black> [visits]` | `a1 5` or `pass` | `visits` is the total the position should hold |
+| `analyze <red\|black> [visits] [interval <ms>]` | `done …` / `stopped` | streams `info`; `visits` is the total the position should hold, `0` = no limit |
 | `report` | `done visits=N` | the analysis the tree already holds for this position, published without a simulation; `visits=0` when it holds none |
 | `stop` | `stopped` | ends a running search; the tree is kept |
 | `set_engine <random\|mcts\|mcts_nn>` | the name | rebuilds the search, keeps the position |
@@ -90,10 +90,15 @@ A visit is the unit that is comparable across machines:
 * alpha-beta: one visit is one node (one position evaluation).
 
 `set_visits N` sets the default. `analyze`/`genmove` may carry their own budget.
-`visits 0` means “no budget”: for an analysis the search runs until `stop`, for a
-move the clock applies instead (a move must come back eventually). There is no
-tree-size cap and no hidden stopping rule: a search ends on its budget, its
-clock, or `stop`.
+A budget is the **total the position should hold**, not the number of simulations
+this call may add: the tree belongs to the position, so `analyze 1000` on a
+position that already inherited 300 visits spends 700 and stops at 1000, and the
+same command on a tree that already holds 1000 answers at once with no
+simulation — a front end that walks a record asks for 1000 at every point and
+gets 1000 at every point. `visits 0` means “no budget”: for an analysis the
+search runs until `stop`, for a move the clock applies instead (a move must come
+back eventually). There is no tree-size cap and no hidden stopping rule: a search
+ends on its budget, its clock, or `stop`.
 
 ### Streaming
 
@@ -111,12 +116,13 @@ rebuild it because the search itself changed.
 
 `report` publishes what the tree already holds for the position on the board —
 the same `info` line an `analyze` would send at that moment — and spends no
-visit. It exists because a visit budget is a **total**: `analyze 500` on a tree
-that holds 100 visits searches 400 more, so it cannot be used by a front end
-that only wants to show what a `play` carried into the child. `report` answers
-`done visits=0` and sends no `info` when the tree holds nothing for this
-position (a rebuilt tree, or an engine whose tree cannot be read); a front end
-must keep whatever numbers it already had.
+visit. It exists because a budget is a total: `analyze 500` on a tree that holds
+100 visits searches 400 more, which is what a search wants and the opposite of
+what a front end wants when it only shows what a `play` carried into the child.
+`analyze` also has no way to say “whatever is there” — the number it is handed is
+a number to reach. `report` answers `done visits=0` and sends no `info` when the
+tree holds nothing for this position (a rebuilt tree, or an engine whose tree
+cannot be read); a front end must keep whatever numbers it already had.
 
 ## 4. The analysis object
 

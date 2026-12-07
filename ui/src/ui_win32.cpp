@@ -376,7 +376,7 @@ void setAValue(double value);
 void syncEngineChecks();
 void syncEnginePosition();
 void openSettings();
-void goToNode(int id);
+void goToNode(int id, bool fromAuto = false);
 int treeScrollFor(int id);
 void sendEngineStopIfRunning();
 bool sendEngine(const std::string& line);
@@ -637,16 +637,27 @@ std::string playCommand(Player side, Move move) {
 // land on, and it starts there without a second Space.  That is also what keeps
 // the panel honest -- the numbers on screen are the ones this search has, not the
 // ones some earlier search left behind, so nothing stale has to be cleared by hand.
-void goToNode(int id) {
+//
+// Navigating is a change of position, so it ends an automatic run: the run stops
+// before the record moves, and the window lands on the node that was asked for
+// with whatever the engine still holds for it.  `fromAuto` is the run's own
+// stepping, which is the one navigation that must not stop it.
+void goToNode(int id, bool fromAuto) {
     // A game is not a review: stepping back through it would let the user replay
     // a move, and the record would grow a branch mid-game.  The rows are still
     // listed; they are just not a way to take the game back.
     if (g_game.phase == GamePhase::Playing) return;
     if (!g_record.contains(id)) return;
+    // Clicking the node the window is already on moves nothing: it is a click on
+    // a place, not a change of position.
     if (id == g_record.current()) {
         refresh();
         return;
     }
+    // An automatic run that this navigation ends is the thing the user just did,
+    // so it keeps the status line: "引擎已同步" describes the bookkeeping behind it.
+    const bool stoppedRun = !fromAuto && g_auto.active;
+    if (!fromAuto) stopAutoAnalysis();
     const int from = g_record.current();
     const bool wasAnalyzing = studying();
     sendEngineStopIfRunning();
@@ -671,6 +682,7 @@ void goToNode(int id) {
             syncEnginePosition();
         }
     }
+    if (stoppedRun) g_engineMessage = L"自动分析已停止";
     refresh(true);
     // 自动分析 drives the search of every point itself; starting another one here
     // would double it up.
@@ -689,6 +701,10 @@ void sendEngineStopIfRunning() {
 // position is rebuilt from it, then the engine is told -- one order everywhere,
 // so the three can never drift apart.
 void recordMove(Move move, Player mover) {
+    // A move changes the position, so it ends an automatic run before anything
+    // else looks at the record: the run's search must not outlive the position it
+    // was searching, and its next step must not fire into the new board.
+    stopAutoAnalysis();
     // Analysis is a mode, not a one-off: it continues on the new position unless
     // the user had stopped it.  A run that reached the visit cap is not a stop --
     // the new position has its own budget, and has not spent a visit of it.
@@ -987,6 +1003,12 @@ void stopEngineAnalysis() {
 // Space: start, stop, or continue past the limit.  Stopping keeps the numbers on
 // screen -- they are still the best information about this position.
 void toggleAnalysis() {
+    // Space is the analysis switch, and an automatic run is using it: the first
+    // press stops the run, a second one studies the position by hand.
+    if (g_auto.active) {
+        stopAutoAnalysis();
+        return;
+    }
     if (g_position.gameOver() || g_engineChoice == EngineChoice::Off) return;
     // The engine is the opponent during a game; there is nothing to study.
     if (g_game.phase == GamePhase::Playing) return;
@@ -1037,7 +1059,7 @@ void autoAnalysisStep() {
         return;
     }
     if (node != g_record.current()) {
-        goToNode(node);
+        goToNode(node, true);
         if (g_record.current() != node) {
             stopAutoAnalysis();
             return;
@@ -2312,6 +2334,8 @@ void showEngineInfo() {
 }
 
 void setEngineChoice(EngineChoice choice) {
+    // Swapping the engine takes the tree the run is working with.
+    stopAutoAnalysis();
     g_analysisOn = false;
     stopEngineProcess();
     g_engineChoice = choice;
@@ -2515,6 +2539,8 @@ void syncRulesetChecks() {
 // incompatible move generators and incompatible value heads.
 bool setRuleset(Ruleset ruleset) {
     if (ruleset == g_ruleset) return true;
+    // Another rule set is another game: the run's list of positions is not one.
+    stopAutoAnalysis();
     if (g_game.phase == GamePhase::Playing) {
         MessageBoxW(g_hwnd, L"对局进行中：先 对局 → 结束对局，再换规则。",
                     L"切换规则", MB_OK | MB_ICONINFORMATION);
@@ -3829,6 +3855,8 @@ void resetGame() {
 // 文件 → 新棋谱: the record is replaced, so a game in progress is finished first --
 // a game that was abandoned is still a game, and its record is still worth keeping.
 void newGame() {
+    // 新棋谱 replaces the record an automatic run is walking.
+    stopAutoAnalysis();
     endGame(GameEnd::Abandon);
     if (!confirmDiscard()) return;
     resetGame();
@@ -3837,12 +3865,19 @@ void newGame() {
 void setAValue(double value) {
     const double adjusted = normalizeAValue(value);
     if (adjusted == g_aValue) return;
+    // A is part of the analysis the run is producing: every number it has written
+    // so far was computed with the old value, and the engine's tree is rebuilt.
+    const bool stoppedRun = g_auto.active;
+    stopAutoAnalysis();
     g_aValue = adjusted;
     saveSettings();
     if (g_engineChoice != EngineChoice::Off && g_engineReady) {
         sendEngine("set_a " + formatAValue(g_aValue));
         syncEnginePosition();
     }
+    // The run the change ended is the fact worth the status line; the resync is
+    // how it was done.
+    if (stoppedRun) g_engineMessage = L"自动分析已停止";
     refresh();
 }
 
@@ -4102,6 +4137,8 @@ void closeGameDialog() {
 }
 
 void startGame(const SidePlan& plan, Player human, bool fromHere, bool analysisMode) {
+    // A game owns the board and the engine: an automatic run has no place in it.
+    stopAutoAnalysis();
     if (!fromHere) resetGame();
     // The rules decide what a game is: no ruleset switch once it is running.
     g_game = GameSession();
@@ -4148,6 +4185,7 @@ void startGame(const SidePlan& plan, Player human, bool fromHere, bool analysisM
 // before the record is touched, because a side that cannot start is a dialog
 // error, not a game that stops after one move.
 void startAiGame(const SidePlan& red, const SidePlan& black, bool analysisMode, bool fromHere) {
+    stopAutoAnalysis();
     if (g_game.phase == GamePhase::Playing) endGame(GameEnd::Abandon);
     stopEngineProcess();
     std::wstring error;
@@ -5196,7 +5234,9 @@ bool loadRecordFromFile() {
 
 bool loadRecordFromText(const std::string& text) {
     // A record on disk is not the game in progress: that one is finished (and
-    // saved) first, whatever the user was doing with it.
+    // saved) first, whatever the user was doing with it.  An automatic run is
+    // walking the record that is about to be replaced.
+    stopAutoAnalysis();
     endGame(GameEnd::Abandon);
     const Ruleset previousRuleset = g_ruleset;
     GameRecord loaded;
@@ -5261,9 +5301,11 @@ void showGuide() {
             L"各自的每步预算（时间 s/步 或 visits/步），再选分析模式或 genmove。"
             L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示，"
             L"鼠标停在标记上照样能看那一手之后的主变。\n";
-    text += L"· 分析 → 自动分析：给一个手数范围和预算（分析量 visits/点、时间 s/点、一选分析量 "
-            L"visits/点——算到第一推荐拿到这么多访问为止），窗口从起始手一路算到结束手，"
-            L"每一步都接着上一步的搜索树。任何操作（落子、按键、点菜单）都会停下它并退出。\n";
+    text += L"· 分析 → 自动分析：给一个手数范围和预算（分析量 visits/点——这个局面一共收到这么多"
+            L"访问，带过来的算在里面，够了就直接下一步；时间 s/点；一选分析量 visits/点——算到第一"
+            L"推荐拿到这么多访问为止），窗口从起始手一路算到结束手，每一步都接着上一步的搜索树。"
+            L"改变局面的操作会停下它（落子、翻棋谱、换引擎或规则、新开一局、调 A值）；滚动棋谱"
+            L"列表、打开菜单或对话框不会。\n";
     text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
             L"对局结束会弹窗，并把带分析的棋谱存进程序旁边的 对局 文件夹"
             L"（文件名是开始时间 + 你执哪方 + 结果；AI 对局写 AI对局）。\n";
@@ -5498,7 +5540,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
-        stopAutoAnalysis();
+        // A click is not an interrupt by itself: `handleClick` reaches the record,
+        // the board and the A stepper, and the ones that change something stop an
+        // automatic run from inside (`goToNode`, `recordMove`, `setAValue`).  A
+        // click on empty chrome leaves the run alone.
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         handleClick(point);
         return 0;
@@ -5520,7 +5565,6 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_MOUSEWHEEL: {
-        stopAutoAnalysis();
         // Wheel messages carry screen coordinates, unlike the mouse messages above.
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ScreenToClient(hwnd, &point);
@@ -5530,6 +5574,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         // pointer is expected to do; everywhere else it steps through the game like
         // ↑/↓, because that is what the rest of the window is about.
         if (contains(layout.right, point)) {
+            // Scrolling the list is not a change of position: an automatic run keeps
+            // going while the user looks at the game it is working through.
             const TreeLayout tree = computeTreeLayout(layout, 0);
             const int visible = layout.right.bottom - (layout.right.top + scale(34));
             const int maximum = std::max(0, tree.contentHeight - visible + scale(20));
@@ -5542,7 +5588,6 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_KEYDOWN: {
-        stopAutoAnalysis();
         switch (wParam) {
         case VK_SPACE:
             toggleAnalysis();
@@ -5556,7 +5601,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case VK_DELETE:
             if (g_game.phase != GamePhase::Playing && g_record.current() != g_record.root()) {
                 // Erasing remaps every node id, so nothing may hold one across it:
-                // stop the analysis and forget which node it belonged to first.
+                // stop the analysis, the automatic run (whose list is made of ids)
+                // and forget which node the analysis belonged to first.
+                stopAutoAnalysis();
                 sendEngineStopIfRunning();
                 clearAnalysisState();
                 g_record.erase(g_record.current());
@@ -5585,9 +5632,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_COMMAND:
-        // Any command is a user action: an automatic run has nothing to do with
-        // what was just asked for.
-        stopAutoAnalysis();
+        // A menu is not an interrupt: opening one, or a dialog that is then
+        // dismissed, changes nothing about the position.  The commands that do
+        // change something stop an automatic run from inside (`goToNode`, `newGame`,
+        // `loadRecordFromText`, `setRuleset`, `setEngineChoice`, `setAValue`,
+        // `startGame`), so the run keeps working while the user looks around.
         if (LOWORD(wParam) >= static_cast<UINT>(ID_MODEL_BASE) &&
             LOWORD(wParam) < static_cast<UINT>(ID_MODEL_LIMIT)) {
             selectModel(static_cast<int>(LOWORD(wParam)) - ID_MODEL_BASE);
