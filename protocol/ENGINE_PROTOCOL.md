@@ -179,12 +179,13 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move has no subtree |
 
 `cells[].pv` is what a front end shows when the user points at a mark: each step
-takes the move the *front end's* own ranking would put first -- a solved move
-outranks any estimate, and among estimates the highest confidence bound
-(`winRateLowerBound`), then the most visits. The top-level `pv` follows the same
-rule, so its first move is the one the move list puts first. (`best` remains the
-engine's own choice, ranked the way the search selects a move; the two can differ
-when several moves are solved.)
+follows the move the engine ranks first, and that ranking is one rule for the
+move list, the line and `best` alike. A proof is a value, not a rank: a solved
+move that is at least as good as the best estimate comes first (ordered by its
+exact number), the estimates follow by the visits the search spent, and solved
+moves that are worse than a better estimate come last -- a solved *loss* is
+certain, not good. The first row of the list, the first move of the line and the
+move the engine plays therefore cannot disagree.
 
 The field is additive: a v2 engine built before it existed omits `pv`, and a front
 end must read that as "no line to draw" rather than as an error. A UI that shows

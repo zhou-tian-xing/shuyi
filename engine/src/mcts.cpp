@@ -1103,31 +1103,15 @@ private:
         if (nodesEmpty() || node < 0 || edgeCount_[node] == 0) return {};
         std::string pv;
         for (int depth = 0; depth < 8; ++depth) {
+            // The same rule as the move list and as `best` (edgeOutranks): the line a
+            // preview draws has to start with the move the panel calls best, and a
+            // solved loss is not it.
+            const double bestEstimate = bestEstimateValueAt(node);
             int best = -1;
-            double bestRank = -1.0;
-            std::uint32_t bestVisits = 0;
             for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
                 const int e = firstEdge_[node] + i;
-                const Edge& edge = edges_[e];
-                if (edge.child < 0) continue;
-                // Inside a solved tree the ordered visits no longer mean anything:
-                // follow the proven best line instead.
-                const bool solved = provenValue_[node] >= 0.0;
-                double rank;
-                if (scoreSearch()) {
-                    rank = edgeProven(edge) ? 1e6 + edgeScore(edge) : edgeSearchValue(edge);
-                } else {
-                    rank = solved ? (edgeProven(edge) ? 2.0 + edgeValue(edge) : 0.0)
-                                  : (edgeProven(edge)
-                                         ? 2.0 + edgeValue(edge)
-                                         : static_cast<double>(edge.visits));
-                }
-                if (best < 0 || rank > bestRank + 1e-12 ||
-                    (rank > bestRank - 1e-12 && edge.visits > bestVisits)) {
-                    best = e;
-                    bestRank = rank;
-                    bestVisits = edge.visits;
-                }
+                if (edges_[e].child < 0) continue;
+                if (best < 0 || edgeOutranks(e, best, bestEstimate)) best = e;
             }
             if (best < 0) break;
             if (!pv.empty()) pv += ",";
@@ -1224,17 +1208,18 @@ private:
         }
         return lhs.visits > rhs.visits;
     }
-    // The best estimate among the root's children, or -1 when every child is
-    // solved: the line the tiers are drawn against.
-    double bestEstimateValue() const {
+    // The best estimate among a node's children, or -1 when every child is solved:
+    // the line the tiers are drawn against.  `snapshot` uses it on the root.
+    double bestEstimateValueAt(int node) const {
         double best = -1.0;
-        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-            const Edge& edge = edges_[firstEdge_[root_] + i];
+        for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
+            const Edge& edge = edges_[firstEdge_[node] + i];
             if (edge.child < 0 || edgeProven(edge)) continue;
             best = std::max(best, edgeSearchValue(edge));
         }
         return best;
     }
+    double bestEstimateValue() const { return bestEstimateValueAt(root_); }
 
     // The exact answer for the last few plies, in the same shape as a search
     // result: proven, with a margin on every cell.  `visits` stays 0 because no
