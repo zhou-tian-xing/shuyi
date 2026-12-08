@@ -310,6 +310,9 @@ bool g_enginePending = false;
 std::string g_pendingReplyId;
 int g_commandId = 0;
 std::wstring g_engineMessage = L"引擎未启用";
+// The last line sent to the engine.  A rejection names it, because "wrong side to
+// move" with no command attached is a sentence about nothing the user can see.
+std::string g_lastEngineCommand;
 bool g_engineReady = false;
 // Whether this binary advertises `report`: publishing the tree it still holds for
 // the position on the board without searching.  Without it the window simply does
@@ -375,6 +378,7 @@ void stopEngineProcess();
 void setAValue(double value);
 void syncEngineChecks();
 void syncEnginePosition();
+bool aiGameRunning();
 void openSettings();
 void goToNode(int id, bool fromAuto = false);
 int treeScrollFor(int id);
@@ -722,8 +726,14 @@ void recordMove(Move move, Player mover) {
     // review engine, or both sides of an AI game -- the side that just searched
     // (whose tree `play` carries into the new position) and the side that will
     // search next (whose board would otherwise lag behind).
+    //
+    // Which of the two is `aiGameRunning()`, not "is the record an AI game": a game
+    // that has ended keeps its record and its two names, but its two processes are
+    // stopped and the review engine is the one on the board.  Sending the move to
+    // the stopped pair left the review engine a move behind, and the next `analyze`
+    // came back "wrong side to move" (the branch taken in a finished AI game).
     const auto announce = [](Player side, Move played) {
-        if (g_game.kind == GameKind::AiVsAi) {
+        if (aiGameRunning()) {
             for (AiEngine& ai : g_ai) {
                 if (!ai.client.running()) continue;
                 ai.client.send("stop");
@@ -851,7 +861,17 @@ double liveRate() {
 
 bool sendEngine(const std::string& line) {
     if (!g_engineClient.running()) return false;
+    g_lastEngineCommand = line;
     return g_engineClient.send(line);
+}
+
+// The last command without the id it was tagged with, for a message that names it:
+// "analyze red 1000" says what the window did, "7 analyze red 1000" does not.
+std::string commandLabel(const std::string& line) {
+    const std::size_t space = line.find(' ');
+    if (space == std::string::npos || space > 9) return line;
+    if (line.find_first_not_of("0123456789") != space) return line;
+    return line.substr(space + 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2459,7 +2479,8 @@ void handleEngineLine(int slot, const std::string& raw) {
     }
     if (!line.empty() && line[0] == '?') {
         const bool wasPending = g_enginePending;
-        g_engineMessage = L"引擎错误：" + widen(line.substr(1));
+        g_engineMessage = L"引擎错误（" + widen(commandLabel(g_lastEngineCommand)) + L"）：" +
+                          widen(line.substr(1));
         g_enginePending = false;
         g_pendingReplyId.clear();
         g_thinking = false;
