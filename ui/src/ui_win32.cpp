@@ -2057,12 +2057,16 @@ void syncAiBoards() {
 Move analysisChoice() {
     const EngineAnalysisView& view = currentAnalysis();
     if (!view.valid) return Move{};
-    if (view.best.valid() && g_position.isLegal(view.best)) return view.best;
+    // The ranked order is the one the panel shows, and its first row is the engine's
+    // own pick (see rankAnalysisCells).  `best` used to come first, which let a
+    // stored analysis from an older ranking rule play a solved loss: the row and the
+    // move have to be the same choice.
     for (int cell : rankAnalysisCells(view, g_position)) {
         if (!view.hasCell[cell]) continue;
         const Move move = view.cells[cell].move;
         if (move.valid() && g_position.isLegal(move)) return move;
     }
+    if (view.best.valid() && g_position.isLegal(view.best)) return view.best;
     return Move{};
 }
 
@@ -3428,7 +3432,10 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         if (analysis.valid) {
             // The engine's own choice, in its own terms: a solved move carries its
             // exact rate, an estimated one the confidence bound it is ranked by.
-            const int bestCell = analysis.best.cell;
+            // "The engine's choice" is the top row, so the header reads the number
+            // the list starts with -- a stored analysis may still carry a `best`
+            // from the days when a solved loss outranked everything.
+            const int bestCell = !rankedCells.empty() ? rankedCells.front() : analysis.best.cell;
             if (analysis.hasCell[bestCell]) {
                 const auto& info = analysis.cells[bestCell];
                 rate = displayWinRate(info);
@@ -3499,8 +3506,25 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += scale(20);
         if (analysis.valid && !rankedCells.empty()) {
-            const std::vector<int> rows = distinctSymmetricCells(rankedCells, analysis, g_position);
-            const int count = std::min<int>(5, static_cast<int>(rows.size()));
+            std::vector<int> rows = distinctSymmetricCells(rankedCells, analysis, g_position);
+            int count = std::min<int>(5, static_cast<int>(rows.size()));
+            // A solved move is a fact, and a fact must not disappear because the
+            // ranking put it low: since a proof is a value and not a rank, a solved
+            // *loss* now sorts below the estimates.  The best solved row is pinned
+            // under the top ones, which is one row more than the ranking would show
+            // and one row less than nothing.  It is searched in the full ranking, not
+            // in the collapsed rows: an isometry can fold the one solved move into an
+            // estimate's row, and then the proof would be nowhere.
+            bool listedProven = false;
+            for (int i = 0; i < count; ++i) listedProven = listedProven || analysis.cells[rows[i]].proven;
+            if (!listedProven) {
+                for (int cell : rankedCells) {
+                    if (!analysis.cells[cell].proven) continue;
+                    rows.insert(rows.begin() + count, cell);
+                    ++count;
+                    break;
+                }
+            }
             const double topRate = displayWinRate(analysis.cells[rows.front()]);
             for (int i = 0; i < count; ++i) {
                 const auto& info = analysis.cells[rows[i]];

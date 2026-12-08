@@ -302,7 +302,7 @@ public:
             }
         } while (true);
 
-        proveBestMoves(position);
+        proveBestMoves(position, true);
         // The search ran and could not finish the proof (or could not make the
         // margin exact).  With one more ply left, the tree is a sampling tool and
         // the solver is the right tool: solve it outright.  The answer is cached
@@ -943,14 +943,21 @@ private:
     // node instead of touching the network.  A failed attempt costs its whole
     // budget and leaves nothing (the solver keeps no state), so the budget starts
     // small and doubles on each pass -- that is the "grow it until it pays" part.
-    void proveBestMoves(const Position& rootPosition) {
+    // Prove a few of the moves the search likes, each with a budget that doubles
+    // while it keeps failing.  `finalPass` is the one that runs when the search is
+    // over: it is the ranking the panel shows, so it gets its own half of the
+    // allowance.  Without that, the first passes (on a ranking nobody sees yet) spent
+    // the whole allowance and the final ranking was never attempted at all.
+    void proveBestMoves(const Position& rootPosition, bool finalPass = false) {
         if (options_.proofTopMoves <= 0 || options_.proofStartNodes <= 0) return;
         if (pliesRemaining(rootPosition) > options_.proofMaxPlies) return;
         if (provenValue_[root_] >= 0.0) return;
         const int count = static_cast<int>(edgeCount_[root_]);
         if (count <= 0) return;
 
-        if (proofSpentNodes_ >= options_.proofMaxTotalNodes) return;
+        const long long allowance =
+            finalPass ? options_.proofMaxTotalNodes : options_.proofMaxTotalNodes / 2;
+        if (proofSpentNodes_ >= allowance) return;
         long long budget = options_.proofStartNodes;
         for (int round = 0; round < proofRound_ && round < 8; ++round) {
             budget = std::min(budget * 2, options_.proofMaxNodes);
@@ -972,7 +979,7 @@ private:
             candidates.resize(static_cast<std::size_t>(options_.proofTopMoves));
         }
         for (int e : candidates) {
-            if (proofSpentNodes_ >= options_.proofMaxTotalNodes) return;
+            if (proofSpentNodes_ >= allowance) return;
             proofSpentNodes_ += budget;
             Position child = rootPosition;
             child.play(edges_[e].move);
@@ -1179,6 +1186,56 @@ private:
                                 : -std::numeric_limits<double>::infinity();
     }
 
+    // Where a root move belongs in the list, and which move the position plays:
+    // one question, two users.  Three tiers, because "a proof outranks an estimate"
+    // was too blunt in both directions ("a proof is not a rank"):
+    //
+    //   0  solved, and at least as good as the best estimate -- on top, by value
+    //   1  an estimate -- the search's own rule, the visits it spent, so the first
+    //      row of the list is the move the engine would actually make
+    //   2  solved, and worse than the best estimate -- below the estimates
+    //
+    // The tier is computed once from the position-wide best estimate, so the
+    // comparison stays a strict weak ordering (a pairwise "value, except that two
+    // estimates compare by visits" has cycles, and a sort given one is undefined).
+    // What this buys: a solved win (1.0) is still first, a solved draw lands where a
+    // 0.5 belongs, and a solved *loss* sinks instead of being row one with the
+    // header reading 0%.
+    int edgeTier(const Edge& edge, double bestEstimate) const {
+        if (!edgeProven(edge)) return 1;
+        return edgeSearchValue(edge) + 1e-9 >= bestEstimate ? 0 : 2;
+    }
+    bool edgeOutranks(int a, int b, double bestEstimate) const {
+        const Edge& lhs = edges_[a];
+        const Edge& rhs = edges_[b];
+        const int lhsTier = edgeTier(lhs, bestEstimate);
+        const int rhsTier = edgeTier(rhs, bestEstimate);
+        if (lhsTier != rhsTier) return lhsTier < rhsTier;
+        if (lhsTier == 1) {
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            return lhs.valueSum > rhs.valueSum;
+        }
+        // Solved: the exact value decides, then the margin, then what was sampled.
+        const double lhsValue = edgeSearchValue(lhs);
+        const double rhsValue = edgeSearchValue(rhs);
+        if (std::fabs(lhsValue - rhsValue) > 1e-9) return lhsValue > rhsValue;
+        if (std::fabs(edgeScore(lhs) - edgeScore(rhs)) > 1e-9) {
+            return edgeScore(lhs) > edgeScore(rhs);
+        }
+        return lhs.visits > rhs.visits;
+    }
+    // The best estimate among the root's children, or -1 when every child is
+    // solved: the line the tiers are drawn against.
+    double bestEstimateValue() const {
+        double best = -1.0;
+        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+            const Edge& edge = edges_[firstEdge_[root_] + i];
+            if (edge.child < 0 || edgeProven(edge)) continue;
+            best = std::max(best, edgeSearchValue(edge));
+        }
+        return best;
+    }
+
     // The exact answer for the last few plies, in the same shape as a search
     // result: proven, with a margin on every cell.  `visits` stays 0 because no
     // simulation ran -- the front end shows that as "solved", not as an empty
@@ -1246,6 +1303,8 @@ private:
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
 
+        // One line to rank against, for the pick and for the list below.
+        const double bestEstimate = bestEstimateValue();
         int bestEdge = -1;
         for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
             const int e = firstEdge_[root_] + i;
@@ -1255,36 +1314,10 @@ private:
                 bestEdge = e;
                 continue;
             }
-            const Edge& best = edges_[bestEdge];
-            // A proven result outranks any sampled average: never play a ~99%
-            // guess over a forced win.  The normal search ranks estimates by
-            // visits; the score search ranks them by expected margin.
-            if (scoreSearch()) {
-                const bool proven = edgeProven(edge);
-                const bool bestProven = edgeProven(best);
-                if (proven != bestProven) {
-                    if (proven) bestEdge = e;
-                } else if (proven) {
-                    if (edgeScore(edge) > edgeScore(best) + 1e-9) bestEdge = e;
-                } else {
-                    const double value = edgeSearchValue(edge);
-                    const double bestValue = edgeSearchValue(best);
-                    if (value > bestValue + 1e-9 ||
-                        (std::fabs(value - bestValue) <= 1e-9 && edge.visits > best.visits)) {
-                        bestEdge = e;
-                    }
-                }
-            } else if (edgeProven(edge) != edgeProven(best)) {
-                if (edgeProven(edge)) bestEdge = e;
-            } else if (edgeProven(edge)) {
-                if (edgeValue(edge) > edgeValue(best) + 1e-9 ||
-                    (std::fabs(edgeValue(edge) - edgeValue(best)) <= 1e-9 &&
-                     edgeScore(edge) > edgeScore(best) + 1e-9)) {
-                    bestEdge = e;
-                }
-            } else if (edge.visits > best.visits) {
-                bestEdge = e;
-            }
+            // One rule for the list and for the pick: a proven result is not a rank,
+            // the value is (see edgeOutranks).  A solved loss therefore never
+            // becomes the move this position plays.
+            if (edgeOutranks(e, bestEdge, bestEstimate)) bestEdge = e;
         }
         if (bestEdge < 0) return analysis;
 
@@ -1356,24 +1389,8 @@ private:
             const int e = firstEdge_[root_] + i;
             if (edges_[e].child >= 0) order.push_back(e);
         }
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            const bool provenA = edgeProven(edges_[a]);
-            const bool provenB = edgeProven(edges_[b]);
-            if (provenA != provenB) return provenA;
-            if (scoreSearch()) {
-                if (provenA) return edgeScore(edges_[a]) > edgeScore(edges_[b]);
-                const double valueA = edgeSearchValue(edges_[a]);
-                const double valueB = edgeSearchValue(edges_[b]);
-                if (std::fabs(valueA - valueB) > 1e-9) return valueA > valueB;
-                if (edges_[a].visits != edges_[b].visits) {
-                    return edges_[a].visits > edges_[b].visits;
-                }
-                return edgeValue(edges_[a]) > edgeValue(edges_[b]);
-            }
-            if (provenA) return edgeValue(edges_[a]) > edgeValue(edges_[b]);
-            if (edges_[a].visits != edges_[b].visits) return edges_[a].visits > edges_[b].visits;
-            return edges_[a].valueSum > edges_[b].valueSum;
-        });
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return edgeOutranks(a, b, bestEstimate); });
         const int top = std::min<int>(8, static_cast<int>(order.size()));
         for (int i = 0; i < top; ++i) {
             const Edge& edge = edges_[order[i]];

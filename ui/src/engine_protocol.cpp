@@ -58,35 +58,53 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
             order.push_back(index);
         }
     }
+    // The same three tiers the engine's own candidate order uses (mcts.cpp,
+    // edgeTier): solved and at least as good as the best estimate; the estimates,
+    // by the visits the search spent; then solved moves that are worse than an
+    // estimate.  The tier comes from the position-wide best estimate, which is what
+    // keeps this a strict weak ordering -- a pairwise "value, except that two
+    // estimates compare by visits" has cycles.
+    double bestEstimate = -1.0;
+    for (int index : order) {
+        const CellAnalysisView& cell = view.cells[index];
+        if (!cell.proven) bestEstimate = std::max(bestEstimate, cell.winrate);
+    }
+    const auto tier = [&](const CellAnalysisView& cell) {
+        if (!cell.proven) return 1;
+        return cell.winrate + 1e-9 >= bestEstimate ? 0 : 2;
+    };
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         const CellAnalysisView& lhs = view.cells[a];
         const CellAnalysisView& rhs = view.cells[b];
-        // A solved move outranks every estimate: a proof is not a guess.
-        if (lhs.proven != rhs.proven) return lhs.proven;
-        if (lhs.proven) {
-            // Among solutions the exact result decides, as it does in the search.
+        const int lhsTier = tier(lhs);
+        const int rhsTier = tier(rhs);
+        if (lhsTier != rhsTier) return lhsTier < rhsTier;
+        if (lhsTier == 1) {
+            // Among estimates, the visit count -- that is the engine's own pick (the
+            // most visited root child), so the top row is the move the AI would make.
+            // Ranked by the confidence bound instead, a move the search had looked at
+            // a hundred visits less could sit above the one it spent the budget on:
+            // the list reported certainty rather than attention.
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            // Equal visits: the engine broke the tie by edge order, and `view.best`
+            // is that choice, so the representative goes first and the row and the
+            // move the AI plays cannot disagree.
+            if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
             const double lhsRate = displayWinRate(lhs);
             const double rhsRate = displayWinRate(rhs);
-            if (lhsRate != rhsRate) return lhsRate > rhsRate;
-            if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
-            if (lhs.hasScore && lhs.averageScore != rhs.averageScore) {
-                return lhs.averageScore > rhs.averageScore;
-            }
-            return lhs.move == view.best && rhs.move != view.best;
+            return lhsRate > rhsRate;
         }
-        // Among estimates, the visit count -- that is the engine's own pick (the
-        // most visited root child), so the top row is the move the AI would make.
-        // Ranked by the confidence bound instead, a move the search had looked at
-        // a hundred visits less could sit above the one it spent the budget on:
-        // the list reported certainty rather than attention.
-        if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
-        // Equal visits: the engine broke the tie by edge order, and `view.best`
-        // is that choice, so the representative goes first and the row and the
-        // move the AI plays cannot disagree.
-        if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
+        // Solved: the exact result decides, as it does in the search.  A solved move
+        // is not automatically first any more -- a solved loss is certain, not good,
+        // and it used to sit in row one with the header reading 0%.
         const double lhsRate = displayWinRate(lhs);
         const double rhsRate = displayWinRate(rhs);
-        return lhsRate > rhsRate;
+        if (lhsRate != rhsRate) return lhsRate > rhsRate;
+        if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
+        if (lhs.hasScore && lhs.averageScore != rhs.averageScore) {
+            return lhs.averageScore > rhs.averageScore;
+        }
+        return lhs.move == view.best && rhs.move != view.best;
     });
     return order;
 }

@@ -129,14 +129,14 @@ void testRankAnalysisCells() {
     check(!solvedOrder.empty() && solvedOrder.front() == sq("d1"),
           "a proven win with zero visits uses its exact win rate");
 
-    // A proof outranks a guess even when the proof is a loss: the panel must show
-    // the fact, not hide it behind a sampled estimate.  Within the solved cells the
-    // ordering is still by rate and then by margin.
+    // A solved loss is certain, not good: it sinks below the estimates that are
+    // better, and it stays in the list (the panel pins it when the rows are cut).
     view.cells[sq("b1")].proven = true;
     view.cells[sq("b1")].winrate = 0.0;
     const auto losingOrder = rankAnalysisCells(view, position);
-    check(losingOrder.size() >= 2 && losingOrder[0] == sq("d1") && losingOrder[1] == sq("b1"),
-          "a proven loss ranks above every estimate, below a proven win");
+    check(losingOrder.size() >= 2 && losingOrder.front() == sq("d1") &&
+              losingOrder.back() == sq("b1"),
+          "a solved loss ranks below every estimate that is better");
 
     // A solved cell with no visits and no hasData flag is still a row: the endgame
     // solver answers without simulating anything.
