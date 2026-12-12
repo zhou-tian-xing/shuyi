@@ -7,7 +7,7 @@
 ../core/include/shuyi/
   rules.h         规则枚举 Classic / Blocking、规则名与模型后缀、过手哨兵
   position.h      棋盘状态：落子、撤销、合法着法、终局、哈希、对称
-  format.h        显示格式（访问数、胜率、Wilson 下界、平均分）
+  format.h        显示格式（访问数、胜率、均分、目差）
   io.h            UTF-8 路径与 argv
 
 include/shuyi/

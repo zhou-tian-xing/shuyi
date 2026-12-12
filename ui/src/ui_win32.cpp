@@ -2883,14 +2883,14 @@ std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
     double bestRate = 0.0;
     int mostVisits = 0;
     for (int index : rankedCells) {
-        bestRate = std::max(bestRate, displayWinRate(analysis.cells[index]));
+        bestRate = std::max(bestRate, analysis.cells[index].winrate);
         mostVisits = std::max(mostVisits, analysis.cells[index].visits);
     }
     for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
         const int cellIndex = rankedCells[rank];
         const auto& info = analysis.cells[cellIndex];
         const bool topMark = rank < kMarkAlwaysShow;
-        const double relative = displayWinRate(info) - bestRate;
+        const double relative = info.winrate - bestRate;
         if (!topMark && !info.proven && relative < -kMarkWinRateWindow) continue;
         if (!topMark && !info.proven && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
             continue;
@@ -2905,7 +2905,7 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     const std::vector<int> visible = visibleMarks(analysis, rankedCells);
     if (visible.empty()) return;
     double bestRate = 0.0;
-    for (int index : visible) bestRate = std::max(bestRate, displayWinRate(analysis.cells[index]));
+    for (int index : visible) bestRate = std::max(bestRate, analysis.cells[index].winrate);
     const int cell = layout.cell;
     const RECT& board = layout.board;
 
@@ -2916,7 +2916,7 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     for (std::size_t rank = 0; rank < visible.size(); ++rank) {
         const int cellIndex = visible[rank];
         const auto& info = analysis.cells[cellIndex];
-        const double rate = displayWinRate(info);
+        const double rate = info.winrate;
         const double relative = rate - bestRate;
         const COLORREF colour = markColor(relative, rank == 0);
         const int cx = board.left + xOf(cellIndex) * cell + cell / 2;
@@ -3430,18 +3430,16 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         bool hasRate = false;
         std::wstring scoreText = L"--";
         if (analysis.valid) {
-            // The engine's own choice, in its own terms: a solved move carries its
-            // exact rate, an estimated one the confidence bound it is ranked by.
-            // "The engine's choice" is the top row, so the header reads the number
-            // the list starts with -- a stored analysis may still carry a `best`
-            // from the days when a solved loss outranked everything.
+            // The engine's own choice, in its own terms: the search's value for that
+            // move, or the exact value when it is solved.  "The engine's choice" is
+            // the top row, so the header reads the number the list starts with -- a
+            // stored analysis may still carry a `best` from the days when a solved
+            // loss outranked everything.
             const int bestCell = !rankedCells.empty() ? rankedCells.front() : analysis.best.cell;
             if (analysis.hasCell[bestCell]) {
-                const auto& info = analysis.cells[bestCell];
-                rate = displayWinRate(info);
+                rate = analysis.cells[bestCell].winrate;
             } else {
-                rate = analysis.proven ? analysis.winrate
-                                       : winRateLowerBound(analysis.winrate, analysis.visits);
+                rate = analysis.winrate;
             }
             hasRate = true;
             if (analysis.hasScore) scoreText = signedDecimal(analysis.averageScore);
@@ -3525,10 +3523,9 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
                     break;
                 }
             }
-            const double topRate = displayWinRate(analysis.cells[rows.front()]);
             for (int i = 0; i < count; ++i) {
                 const auto& info = analysis.cells[rows[i]];
-                const double value = displayWinRate(info);
+                const double value = info.winrate;
                 const int rowY = y + i * scale(23);
                 const std::wstring label = moveLabel(info.move);
                 drawTextAt(dc, label, x, rowY, scale(46), scale(20), g_fontUi,
@@ -3554,7 +3551,6 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
                 drawTextAt(dc, score, x + width - scale(44), rowY, scale(44), scale(20), g_fontSmall,
                            info.proven ? kGold : kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
-            (void)topRate;
             y += count * scale(23);
         } else {
             drawTextAt(dc, L"还没有分析", x + scale(56), y, width - scale(56), scale(20), g_fontSmall,

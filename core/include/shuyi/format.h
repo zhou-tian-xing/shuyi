@@ -65,22 +65,4 @@ inline std::wstring formatPoints(double score) {
     return std::wstring(buffer);
 }
 
-// Wilson score interval lower bound for a win rate measured over `visits` samples.
-//
-// This is the number the board marks rank by: it answers "how good is this move,
-// given how little we know about it".  A single lucky visit at 100% scores 0.21,
-// a well searched 55% over 200 visits scores 0.49, so the well searched move wins
-// -- and, because a cell's visit count only grows, the ranking stops flickering.
-inline double winRateLowerBound(double winrate, long long visits) {
-    if (visits <= 0) return 0.0;
-    const double n = static_cast<double>(visits);
-    const double z = 1.96;
-    const double p = winrate < 0.0 ? 0.0 : (winrate > 1.0 ? 1.0 : winrate);
-    const double denom = 1.0 + z * z / n;
-    const double centre = p + z * z / (2.0 * n);
-    const double margin = z * std::sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n));
-    const double lower = (centre - margin) / denom;
-    return lower > 0.0 ? lower : 0.0;
-}
-
 } // namespace shuyi

@@ -3,9 +3,14 @@
 Both sides run the same engine binary, model, config and visit budget; the only
 difference is which root child they play:
 
-    genmove   the engine's own pick: proven first, otherwise the most visited
-    analysis  the panel's pick: proven first, otherwise the highest Wilson 95%
-              lower bound of the win rate, ties by score, then the engine's pick
+    genmove   the engine's own pick: solved-and-not-worse first, otherwise the
+              most visited child (mcts.cpp, edgeOutranks)
+    analysis  the panel's pick: rankAnalysisCells from ui/src/engine_protocol.cpp
+
+Both rules are supposed to be the same one, so this is a regression harness: any
+disagreement is a place where the panel tells the user something the AI would not
+do.  (It used to measure a different panel rule -- ranking estimates by the Wilson
+95% lower bound -- and that measurement is what retired the bound; see README.)
 
 The rules (nopass), scoring and A come from the ONNX match harness, so the two
 measurements share one definition of "who won".
@@ -16,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 import time
 from pathlib import Path
@@ -31,22 +35,6 @@ A_VALUE = 0.5
 SIDE = ("red", "black")
 
 
-def wilson_lb(rate: float, visits: int) -> float:
-    if visits <= 0:
-        return 0.0
-    z = 1.96
-    n = float(visits)
-    p = min(1.0, max(0.0, rate))
-    denom = 1.0 + z * z / n
-    centre = p + z * z / (2.0 * n)
-    margin = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n))
-    return max(0.0, (centre - margin) / denom)
-
-
-def display_rate(cell: dict) -> float:
-    return cell["winrate"] if cell["proven"] else wilson_lb(cell["winrate"], cell["visits"])
-
-
 def panel_rank(cells: list[dict], best, state: State) -> list[dict]:
     """`rankAnalysisCells` from ui/src/engine_protocol.cpp, in Python."""
     kept = []
@@ -57,15 +45,23 @@ def panel_rank(cells: list[dict], best, state: State) -> list[dict]:
             continue
         kept.append(cell)
 
+    # The same three tiers as the engine: solved and at least as good as the best
+    # estimate, the estimates by visits, then solved moves that are worse.
+    best_estimate = max((c["winrate"] for c in kept if not c["proven"]), default=-1.0)
+
+    def tier(cell: dict) -> int:
+        if not cell["proven"]:
+            return 1
+        return 0 if cell["winrate"] + 1e-9 >= best_estimate else 2
+
     def key(cell: dict):
-        proven = bool(cell["proven"])
-        if proven:
-            # Within a solved tree the exact result decides, as in the search.
-            return (0, -cell["winrate"], 0 if cell["has_score"] else 1, -cell["score"])
+        if tier(cell) != 1:
+            # Solved: the exact result decides, then the margin.
+            return (tier(cell), -cell["winrate"], 0 if cell["has_score"] else 1, -cell["score"])
         is_best = 0 if (cell_of(cell["cell"]), cell["number"]) == best else 1
         # Estimates are ordered by attention, then the engine's own pick: the panel
         # follows the move the AI would make.
-        return (1, -cell["visits"], is_best, -display_rate(cell))
+        return (1, -cell["visits"], is_best, -cell["winrate"])
 
     return sorted(kept, key=key)
 

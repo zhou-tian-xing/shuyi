@@ -1,7 +1,6 @@
 #include "engine_view.h"
 
 #include "json.h"
-#include "shuyi/format.h"
 
 #include <algorithm>
 #include <cctype>
@@ -43,10 +42,6 @@ bool symmetricCells(int a, int b, std::uint8_t mask) {
 
 } // namespace
 
-double displayWinRate(const CellAnalysisView& cell) {
-    return cell.proven ? cell.winrate : winRateLowerBound(cell.winrate, cell.visits);
-}
-
 std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Position& position) {
     std::vector<int> order;
     for (int index = 0; index < kCells; ++index) {
@@ -82,24 +77,17 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
         if (lhsTier == 1) {
             // Among estimates, the visit count -- that is the engine's own pick (the
             // most visited root child), so the top row is the move the AI would make.
-            // Ranked by the confidence bound instead, a move the search had looked at
-            // a hundred visits less could sit above the one it spent the budget on:
-            // the list reported certainty rather than attention.
             if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
             // Equal visits: the engine broke the tie by edge order, and `view.best`
             // is that choice, so the representative goes first and the row and the
             // move the AI plays cannot disagree.
             if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
-            const double lhsRate = displayWinRate(lhs);
-            const double rhsRate = displayWinRate(rhs);
-            return lhsRate > rhsRate;
+            return lhs.winrate > rhs.winrate;
         }
         // Solved: the exact result decides, as it does in the search.  A solved move
         // is not automatically first any more -- a solved loss is certain, not good,
         // and it used to sit in row one with the header reading 0%.
-        const double lhsRate = displayWinRate(lhs);
-        const double rhsRate = displayWinRate(rhs);
-        if (lhsRate != rhsRate) return lhsRate > rhsRate;
+        if (lhs.winrate != rhs.winrate) return lhs.winrate > rhs.winrate;
         if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
         if (lhs.hasScore && lhs.averageScore != rhs.averageScore) {
             return lhs.averageScore > rhs.averageScore;

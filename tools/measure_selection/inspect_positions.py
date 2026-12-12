@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).with_name("selection_match.py")))
 from selection_match import (  # noqa: E402
-    A_VALUE, EngineProcess, SIDE, cell_of, configure, display_rate, ok,
+    A_VALUE, EngineProcess, SIDE, cell_of, configure, ok,
     panel_rank, parse_best, parse_move, replay, square_name,
 )
 from match_mainline import State  # noqa: E402
@@ -30,7 +30,7 @@ def describe(cell: dict | None, state: State) -> str:
         return "     (not a cell)"
     return (f"{cell['cell']}:{cell['number']}"
             f" wr={cell['winrate']:.3f} n={cell['visits']:4d} "
-            f"lb={display_rate(cell):.3f} sc={cell['score']:+.2f}"
+            f"sc={cell['score']:+.2f}"
             f"{' solved' if cell['proven'] else ''}")
 
 
@@ -88,7 +88,7 @@ def main() -> int:
                     print("        panel top-5:")
                     for cell in rows[-1]["rows"]:
                         print(f"          {cell['cell']}:{cell['number']} wr={cell['winrate']:.3f} "
-                              f"n={cell['visits']:4d} lb={display_rate(cell):.3f}")
+                              f"n={cell['visits']:4d}")
             # The engine has to follow the game whatever we sampled.
             ok(engine, f"play {SIDE[state.side]} {square_name(move[0])} {move[1]}")
             state.play(*move)

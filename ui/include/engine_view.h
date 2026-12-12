@@ -62,7 +62,6 @@ struct EngineAnalysisView {
     std::array<bool, kCells> hasCell{};
 };
 
-double displayWinRate(const CellAnalysisView& cell);
 std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Position& position);
 // The same ranking with symmetric equivalents collapsed to their best
 // representative: for a list of moves, not for the board.

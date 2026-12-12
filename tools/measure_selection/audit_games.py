@@ -4,19 +4,18 @@ Three questions:
 
   1. are the recorded games legal and correctly scored (the rules layer agrees),
   2. is the *sample* what it claims (openings, plies, where the rules disagree),
-  3. do the stored disagreements obey the stated rules: the panel's pick has the
-     higher confidence bound, the engine's pick has the higher visit count.
+  3. do the stored disagreements obey the stated rules: both picks come from the
+     same rule, so a disagreement should be a solved tiebreak or a bug.
 """
 from __future__ import annotations
 
 import json
-import math
 import sys
 from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).with_name("selection_match.py")))
-from selection_match import display_rate, panel_rank  # noqa: E402
+from selection_match import panel_rank  # noqa: E402
 from match_mainline import State, cell_of  # noqa: E402
 
 
@@ -77,33 +76,30 @@ def main() -> int:
     print(f"  per game       : {dict(sorted(per_game.items()))}\n")
 
     print("3) disagreement rule check")
-    panel_higher_lb = engine_more_visits = 0
+    panel_higher_value = engine_more_visits = 0
     checked = 0
     wr_gap = []
     visit_gap = []
-    lb_gap = []
     for d in disagreements:
         panel = d["panel"]["cell"]
         engine = d["engine"]["cell"]
         if not panel or not engine:
             continue
         checked += 1
-        if display_rate(panel) >= display_rate(engine) - 1e-12:
-            panel_higher_lb += 1
+        if panel["winrate"] >= engine["winrate"] - 1e-12:
+            panel_higher_value += 1
         if engine["visits"] > panel["visits"]:
             engine_more_visits += 1
         wr_gap.append(panel["winrate"] - engine["winrate"])
         visit_gap.append(engine["visits"] - panel["visits"])
-        lb_gap.append(display_rate(panel) - display_rate(engine))
     if checked:
         def mean(values):
             return sum(values) / len(values)
         print(f"  {checked} disagreements with both cells recorded")
-        print(f"  panel pick has the higher confidence bound: {panel_higher_lb}/{checked}")
-        print(f"  engine pick has the higher visit count      : {engine_more_visits}/{checked}")
+        print(f"  panel pick has the higher win rate        : {panel_higher_value}/{checked}")
+        print(f"  engine pick has the higher visit count    : {engine_more_visits}/{checked}")
         print(f"  mean win-rate gap (panel - engine): {mean(wr_gap):+.4f}")
-        print(f"  mean visit gap    (engine - panel): {mean(visit_gap):+.1f}")
-        print(f"  mean bound gap    (panel - engine): {mean(lb_gap):+.4f}\n")
+        print(f"  mean visit gap    (engine - panel): {mean(visit_gap):+.1f}\n")
 
     print("4) results")
     gen = sum(1 for g in games if g["winner"] != "draw" and (g["winner"] == "red") == g["gen_is_red"])

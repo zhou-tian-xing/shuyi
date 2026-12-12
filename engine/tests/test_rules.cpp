@@ -293,27 +293,6 @@ void testScoreFormatting() {
     CHECK(formatPoints(3.26).size() <= 5);
 }
 
-void testMarkRanking() {
-    // The board marks rank by winRateLowerBound, which is what keeps the "best"
-    // mark from following a single lucky visit around the board.
-    const double oneVisitPerfect = winRateLowerBound(1.0, 1);
-    const double searchedGood = winRateLowerBound(0.55, 200);
-    const double searchedBad = winRateLowerBound(0.45, 200);
-    CHECK(oneVisitPerfect > 0.15 && oneVisitPerfect < 0.30);
-    CHECK(searchedGood > 0.48 && searchedGood < 0.52);
-    CHECK(searchedGood > oneVisitPerfect);
-    CHECK(searchedGood > searchedBad);
-    // Same win rate, more visits -> tighter bound.
-    CHECK(winRateLowerBound(0.6, 400) > winRateLowerBound(0.6, 40));
-    // Degenerate inputs must not produce NaN or a negative bound.
-    CHECK(winRateLowerBound(0.0, 0) == 0.0);
-    CHECK(winRateLowerBound(0.0, 10) >= 0.0);
-    CHECK(winRateLowerBound(1.0, 10000) > 0.99);
-    // A one-visit 100% cell must never outrank a 200-visit 55% cell: this is the
-    // invariant that stopped the flicker.
-    CHECK(!(oneVisitPerfect > searchedGood));
-}
-
 // The board is symmetric under the eight isometries of the square, and both rule
 // sets only look at a cell plus its four orthogonal neighbours, so a rotated or
 // mirrored position has exactly the same value.  Everything downstream (search,
@@ -414,7 +393,6 @@ int runRulesTests() {
     testRulesetNames();
     testVisitAbbreviations();
     testScoreFormatting();
-    testMarkRanking();
     testBoardSymmetry();
     return failures - before;
 }
