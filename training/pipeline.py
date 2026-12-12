@@ -21,7 +21,7 @@ So the pipeline bootstraps the prior before it asks the tree to do anything:
                                                     truncating)
 
 Every position comes from `shuyi_selfplay_gpu` (C++ tree, batched CUDA
-evaluation); training is `training/train_resnet.py` on CUDA.  There is no Python
+evaluation); training is `training/train_model.py` on CUDA.  There is no Python
 MCTS in this loop and no CPU inference anywhere.
 
 Each generation is gated on the *health of its targets* before any training
@@ -48,7 +48,7 @@ from budget import deadline_exceeded  # noqa: E402  (same directory, no package)
 
 REPO = Path(__file__).resolve().parents[1]  # repo root (training/..)
 DEFAULT_SELFPLAY_GPU = REPO / "build" / "shuyi_selfplay_gpu"
-DEFAULT_TRAINER = REPO / "training" / "train_resnet.py"
+DEFAULT_TRAINER = REPO / "training" / "train_model.py"
 TOTAL_PLIES = 54
 MOVES = 729
 # KataGo's convention, with the architecture family spelled out: the external

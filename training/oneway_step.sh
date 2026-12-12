@@ -76,6 +76,13 @@ if [[ -s "$RUN/search_refresh_from" ]]; then
         arena_args=(--no-reuse --noise 0)
     fi
 fi
+if [[ -s "$RUN/selfplay_extras_from" ]]; then
+    read -r first_gen < "$RUN/selfplay_extras_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
+        selfplay_args+=(--branch-prob 0.025 --exact-endgame-plies 5 --exact-endgame-nodes 4096)
+    fi
+fi
 
 # 同一个目录只跑一次：有了 shard 就不再采，有了模型就不再训。
 mkdir -p "$DIR/selfplay" "$DIR/models"
@@ -143,7 +150,7 @@ parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
 if [ -z "$new_model" ]; then
     log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR"
-    if ! python training/train_resnet.py \
+    if ! python training/train_model.py \
         --data $SHARDS --init-model "$MODEL" --freeze-bn \
         --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
         --input-planes 37 --ruleset nopass --epochs "$EPOCHS" --batch 512 \

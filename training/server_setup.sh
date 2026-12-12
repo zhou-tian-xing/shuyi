@@ -86,7 +86,7 @@ log "unit tests"
 PROBE="$BUILD/models/probe.bin"
 mkdir -p "$BUILD/models"
 if [ ! -f "$PROBE" ]; then
-    python3 "$REPO/training/train_resnet.py" --init-only --out "$PROBE" \
+    python3 "$REPO/training/train_model.py" --init-only --out "$PROBE" \
         --channels 32 --blocks 4 --input-planes 37
 fi
 

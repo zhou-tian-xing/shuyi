@@ -31,7 +31,7 @@ source .venv/bin/activate 2>/dev/null || true
 # ---------- 1. 三份语料合训 ----------
 if ! ls "$ARM/models/"*.bin >/dev/null 2>&1; then
     log "replay3 training begins: gen_001+gen_002+gen_003, 6 epochs, lr 2e-5"
-    if ! python training/train_resnet.py \
+    if ! python training/train_model.py \
         --data "$R/gen_001/selfplay/shard_000.bin" \
                "$R/gen_002/selfplay/shard_000.bin" \
                "$R/gen_003/selfplay/shard_000.bin" \

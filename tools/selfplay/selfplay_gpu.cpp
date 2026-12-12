@@ -25,6 +25,7 @@
 //   match     A vs B arena, colours alternating, argmax moves, GPU evaluation
 //   bench     forward throughput sweep, used to size --batch-games
 #include "shuyi/engine.h"
+#include "shuyi/endgame.h"
 #include "shuyi/nn.h"
 #include "shuyi/nn_cuda.h"
 #include "shuyi/nn_cuda_v5.h"
@@ -305,6 +306,9 @@ struct Options {
     // 很小概率走一手"非常规分支"（不选访问最多的那一手），并让下一个局面强制满算，
     // 好让少见分支也能产出目标，而不是所有对局都沿着同一条主变。
     double oddProb = 0.025;
+    double branchProb = 0.0;
+    int exactEndgamePlies = 0;
+    int exactEndgameNodes = 4096;
     std::uint64_t seed = 20261122;
     std::string model;
     std::string modelB;
@@ -372,8 +376,10 @@ void usage() {
         << "  --decided-window K / --decided-winrate F / --decided-full-prob P / --decided-visits N\n"
         << "                       once |P(win)-0.5| > 0.5-F for K plies, lower both tiers\n"
         << "  --odd-prob P         chance of playing a non-best root move and forcing a\n"
-        << "                       full search on the position it leads to (default 0.025)\n"
-        << "                       (0 = one row per position, 0.5 = KataGo default)\n"
+        << "                       full search on the position it leads to (two-tier only)\n"
+        << "  --branch-prob P      fork an independent non-best continuation per main-line move\n"
+        << "  --exact-endgame-plies N  solve the remaining tail when at most N stones remain\n"
+        << "  --exact-endgame-nodes N  maximum solver nodes per tail attempt (default 4096)\n"
         << "  --oneply-temp T      softmax temperature for oneply targets\n"
         << "  --chunk N            positions per CUDA call inside one batch\n"
         << "  --groups N           concurrent game groups (default 1); each group runs\n"
@@ -484,6 +490,12 @@ bool parse(int argc, char** argv, Options& o) {
             o.decidedVisits = std::max(1, std::stoi(next("--decided-visits")));
         } else if (arg == "--odd-prob") {
             o.oddProb = std::clamp(std::stod(next("--odd-prob")), 0.0, 1.0);
+        } else if (arg == "--branch-prob") {
+            o.branchProb = std::clamp(std::stod(next("--branch-prob")), 0.0, 1.0);
+        } else if (arg == "--exact-endgame-plies") {
+            o.exactEndgamePlies = std::max(0, std::stoi(next("--exact-endgame-plies")));
+        } else if (arg == "--exact-endgame-nodes") {
+            o.exactEndgameNodes = std::max(1, std::stoi(next("--exact-endgame-nodes")));
         } else if (arg == "--dirichlet") {
             o.dirichlet = std::stod(next("--dirichlet"));
         } else if (arg == "--utility") {
@@ -557,6 +569,10 @@ bool parse(int argc, char** argv, Options& o) {
     }
     if (o.refreshReusedRoot && (o.mode != "selfplay" || o.noReuse)) {
         std::cerr << "--refresh-reused-root requires self-play with tree reuse\n";
+        return false;
+    }
+    if ((o.branchProb > 0.0 || o.exactEndgamePlies > 0) && o.mode != "selfplay") {
+        std::cerr << "side branches and exact endgame targets require --mode selfplay\n";
         return false;
     }
     return true;
@@ -914,6 +930,7 @@ struct Sample {
     // KL(target || root prior) at this position.  Used to decide how many times
     // the row is written, never what it says.
     float surprise = 0.0f;
+    bool exact = false;  // In-memory only; exact rows are always written once.
 };
 
 std::int8_t clampScoreByte(int score) {
@@ -1092,6 +1109,8 @@ struct Search {
     Tree tree;
     std::mt19937_64 rng;
     std::vector<Sample> samples;
+    std::vector<Move> history;  // Recorded when the exact solver needs to replay the position.
+    int branchFrom = -1;      // Local main-line game index; branches never fork again.
     int modelFor[2] = {0, 0}; // model index playing Red (0) and Black (1)
     // A uniform-random side plays a random legal move instead of the MCTS move.
     // That is the Elo anchor: `random` is budget-independent, so a model rated
@@ -1415,7 +1434,8 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
 }
 
 // Store the cumulative root policy, pick a move, and promote its subtree when enabled.
-bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperature) {
+bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperature,
+             std::mt19937_64* branchRng = nullptr, Search* branch = nullptr) {
     Tree& tree = g.tree;
     const Node& root = tree.nodes[0];
     if (terminalState(root)) return false;
@@ -1497,7 +1517,8 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         // edges have to exist), but its opinion is thrown away.
         std::uniform_int_distribution<int> pick(begin, end - 1);
         chosen = pick(g.rng);
-    } else if (o.fullVisits > 0 && o.oddProb > 0.0 && !g.decided && end - begin >= 2 &&
+    } else if (o.branchProb == 0.0 && o.fullVisits > 0 && o.oddProb > 0.0 &&
+               !g.decided && end - begin >= 2 &&
                std::uniform_real_distribution<double>(0.0, 1.0)(g.rng) < o.oddProb) {
         // 非常规分支：在"不是访问最多"的那些走法里均匀挑一手（包括零访问的），
         // 下一个局面强制满算——这样少见的走法也有目标，而不是所有对局都沿同一条主变。
@@ -1521,7 +1542,32 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         std::discrete_distribution<std::size_t> dist(weights.begin(), weights.end());
         chosen = begin + static_cast<int>(dist(g.rng));
     }
+    if (branchRng && begin + 1 < end &&
+        std::bernoulli_distribution(o.branchProb)(*branchRng)) {
+        std::vector<int> alternatives;
+        for (int e = begin; e < end; ++e) {
+            if (e != chosen && tree.edges[e].visits < tree.edges[bestEdge].visits &&
+                !isPass(tree.move[e])) {
+                alternatives.push_back(e);
+            }
+        }
+        if (!alternatives.empty()) {
+            const int edge = alternatives[std::uniform_int_distribution<std::size_t>(
+                0, alternatives.size() - 1)(*branchRng)];
+            const Move alternative = tree.move[edge];
+            Node next = root;
+            if (applyMove(next, alternative, o.ruleset)) {
+                branch->tree.reset(next);
+                branch->rng.seed((*branchRng)());
+                if (o.exactEndgamePlies > 0) {
+                    branch->history = g.history;
+                    branch->history.push_back(alternative);
+                }
+            }
+        }
+    }
     const int child = tree.edges[chosen].child;
+    if (o.exactEndgamePlies > 0) g.history.push_back(tree.move[chosen]);
     if (child >= 0 && !o.noReuse) {
         // 树复用：把孩子提成新根，子树留着；根的访问数由此累计，不用重新攒。
         tree.promote(child, o.refreshReusedRoot);
@@ -1585,7 +1631,9 @@ void seedOpenings(Search& g, const Options& o, std::uint64_t seed) {
     for (int i = 0; i < o.opening; ++i) {
         legalMoves(node, moves, o.ruleset);
         if (moves.empty()) break;
-        applyMove(node, moves[opener() % moves.size()], o.ruleset);
+        const Move move = moves[opener() % moves.size()];
+        applyMove(node, move, o.ruleset);
+        if (o.exactEndgamePlies > 0) g.history.push_back(move);
     }
     g.tree.reset(node);
     g.net = g.modelFor[node.side];
@@ -1691,7 +1739,70 @@ struct ChunkResult {
     long long visitCount = 0;
     int maxDepth = 0;
     long long moveCount = 0;
+    int branches = 0;
+    long long branchRows = 0;
+    int exactTails = 0;
+    int exactFallbacks = 0;
+    long long exactRows = 0;
+    long long exactNodes = 0;
+    double exactSeconds = 0.0;
 };
+
+bool finishExactTail(Search& game, const Options& o, ChunkResult& stats) {
+    Position position;
+    position.setRuleset(o.ruleset);
+    for (Move move : game.history) {
+        if (!position.play(move)) return false;
+    }
+    const Node& root = game.tree.nodes[0];
+    if (position.ply() != root.ply || position.rawScore() != root.raw) return false;
+    // Stage every row until the entire optimal continuation has been solved.
+    std::vector<Sample> tail;
+    long long remaining = o.exactEndgameNodes;
+    while (!position.gameOver() && remaining > 0) {
+        const EndgameSolution solved = solveEndgame(position, o.komi, remaining);
+        stats.exactNodes += solved.nodes;
+        remaining -= solved.nodes;
+        if (!solved.solved || solved.moves.empty()) return false;
+        if (!isPass(solved.best)) {
+            const Node node = nodeFromPosition(position);
+            Sample row;
+            row.side = node.side;
+            row.ply = node.ply;
+            row.board = node.board;
+            row.hand = node.rem;
+            row.rootValue = solved.score > 0 ? 1.0f : (solved.score < 0 ? 0.0f : 0.5f);
+            const auto optimal = std::count_if(solved.moves.begin(), solved.moves.end(),
+                [&](const EndgameMove& move) { return move.score == solved.score; });
+            const float weight = 1.0f / static_cast<float>(optimal);
+            for (const EndgameMove& move : solved.moves) {
+                if (move.score == solved.score) {
+                    row.policy[move.move.cell * kNumbers + move.move.number - 1] = weight;
+                }
+            }
+            row.exact = true;
+            tail.push_back(row);
+        }
+        if (!position.play(solved.best)) return false;
+    }
+    if (!position.gameOver()) return false;
+    game.tree.reset(nodeFromPosition(position));
+    game.samples.insert(game.samples.end(), tail.begin(), tail.end());
+    ++stats.exactTails;
+    stats.exactRows += static_cast<long long>(tail.size());
+    return true;
+}
+
+void labelOutcome(Search& game, double komi, std::uint32_t gameId) {
+    const Node& final = game.tree.nodes[0];
+    const float value = static_cast<float>(terminalValue(final, komi));
+    for (Sample& sample : game.samples) {
+        sample.value = sample.side == final.side ? value : 1.0f - value;
+        sample.game = gameId;
+        sample.finalScore = clampScoreByte(sample.side == 0 ? final.raw : -final.raw);
+        sample.finalBoard = final.board;
+    }
+}
 
 // 从根开始把整棵树的深度标出来，然后按边上的访问数加权。
 void accumulateDepth(const Tree& tree, ChunkResult& out) {
@@ -1774,13 +1885,59 @@ int runSearchCheck() {
     if (!advance(game, o, 0, true, false) || game.samples.size() != 1) return 1;
     const auto& policy = game.samples.front().policy;
     if (std::abs(std::accumulate(policy.begin(), policy.end(), 0.0) - 1.0) > 1e-6) return 1;
-    std::puts("searchcheck: promotion counts, root widening, and normalized policy passed");
+    o.branchProb = 1.0;
+    o.exactEndgamePlies = 5;
+    Search main, branch;
+    main.tree.reset(board);
+    expand(main, o, 0, logits.data());
+    const Move mainMove = main.tree.move[0];
+    main.tree.edges[0].visits = 8;
+    std::mt19937_64 branchRng(9);
+    if (!advance(main, o, 0, true, false, &branchRng, &branch) ||
+        branch.tree.nodes.empty() || branch.tree.nodes[0].board == main.tree.nodes[0].board ||
+        branch.samples.size() != 0 || main.samples.size() != 1 ||
+        main.history.size() != 1 || main.history[0].cell != mainMove.cell) return 1;
+    // The sample at the fork keeps the main outcome. Later samples use the
+    // branch outcome even though the two lines share a split-group ID.
+    main.tree.nodes[0].raw = 1;
+    branch.tree.nodes[0].raw = -1;
+    branch.samples.emplace_back();
+    labelOutcome(main, 0.5, 7);
+    labelOutcome(branch, 0.5, 7);
+    if (main.samples[0].value != 1.0f || branch.samples[0].value != 0.0f ||
+        main.samples[0].finalScore != 1 || branch.samples[0].finalScore != -1 ||
+        main.samples[0].finalBoard == branch.samples[0].finalBoard ||
+        main.samples[0].game != branch.samples[0].game) return 1;
+
+    Position late;
+    o.ruleset = g_ruleset = Ruleset::Classic;
+    late.setRuleset(o.ruleset);
+    while (pliesRemaining(late) > 2) {
+        if (!late.play(late.legalMoves().front())) return 1;
+    }
+    Search tail;
+    tail.tree.reset(nodeFromPosition(late));
+    tail.history = late.history();
+    ChunkResult stats;
+    o.exactEndgameNodes = 1;
+    if (finishExactTail(tail, o, stats) || !tail.samples.empty() ||
+        tail.tree.nodes[0].ply != late.ply()) return 1;
+    o.exactEndgameNodes = 4096;
+    if (!finishExactTail(tail, o, stats) || !terminalState(tail.tree.nodes[0]) ||
+        tail.samples.size() != 2 || stats.exactRows != 2) return 1;
+    labelOutcome(tail, o.komi, 8);
+    for (const Sample& sample : tail.samples) {
+        if (!sample.exact || sample.value != sample.rootValue ||
+            std::abs(std::accumulate(sample.policy.begin(), sample.policy.end(), 0.0) - 1.0) > 1e-6) return 1;
+    }
+    std::puts("searchcheck: promotion, branch labels, and exact-tail targets passed");
     return 0;
 }
 
 ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start, int count) {
     ChunkResult out;
     std::vector<Search> games(static_cast<std::size_t>(count));
+    std::mt19937_64 branchRng(o.seed ^ (0x9e3779b97f4a7c15ULL + static_cast<std::uint64_t>(start)));
     std::vector<int> active;
     Scratch scratch;
     for (int g = 0; g < count; ++g) {
@@ -1790,8 +1947,19 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
     std::vector<int> live;
     for (int moveNo = 0; moveNo < kMaxPlies + 4; ++moveNo) {
         active.clear();
-        for (int g = 0; g < count; ++g) {
-            if (!terminalState(games[static_cast<std::size_t>(g)].tree.nodes[0])) active.push_back(g);
+        for (int g = 0; g < static_cast<int>(games.size()); ++g) {
+            Search& game = games[g];
+            const Node& root = game.tree.nodes[0];
+            if (terminalState(root)) continue;
+            if (kMaxPlies - root.stones <= o.exactEndgamePlies) {
+                const auto started = std::chrono::steady_clock::now();
+                const bool solved = finishExactTail(game, o, out);
+                out.exactSeconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started).count();
+                if (solved) continue;
+                ++out.exactFallbacks;
+            }
+            active.push_back(g);
         }
         if (active.empty()) break;
         live.clear();
@@ -1808,7 +1976,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 Search& s = games[static_cast<std::size_t>(g)];
                 int cap = o.visits;
                 bool full = true;
-                if (o.fullVisits > 0) {
+                if (o.fullVisits > 0 && s.branchFrom < 0) {
                     const double fullP = s.decided ? o.decidedFullProb : o.fullProb;
                     full = s.forceFull ||
                            std::uniform_real_distribution<double>(0.0, 1.0)(s.rng) < fullP;
@@ -1841,40 +2009,56 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
         }
         for (int g : active) {
             Search& s = games[static_cast<std::size_t>(g)];
-            if (!advance(s, o, moveNo, s.budgetFull, true)) s.tree.terminal[0] = 1;
+            Search branch;
+            const bool canFork = g < count && o.branchProb > 0.0;
+            if (!advance(s, o, moveNo, s.budgetFull, true, canFork ? &branchRng : nullptr, &branch)) {
+                s.tree.terminal[0] = 1;
+            }
+            if (!branch.tree.nodes.empty()) {
+                branch.branchFrom = g;
+                games.push_back(std::move(branch));
+                ++out.branches;
+            }
         }
     }
-    for (int g = 0; g < count; ++g) {
-        const Node& final = games[static_cast<std::size_t>(g)].tree.nodes[0];
+    for (int g = 0; g < static_cast<int>(games.size()); ++g) {
+        Search& game = games[g];
+        const Node& final = game.tree.nodes[0];
         const double total = static_cast<double>(final.raw) + o.komi;
         const double red = total > 0.0 ? 1.0 : (total < 0.0 ? 0.0 : 0.5);
-        if (terminalState(final)) {
+        if (g < count && terminalState(final)) {
             if (red > 0.5) ++out.redWins;
             else if (red < 0.5) ++out.blackWins;
             else ++out.draws;
-        } else {
+        } else if (g < count) {
             ++out.draws;
         }
-        auto& gameSamples = games[static_cast<std::size_t>(g)].samples;
-        for (Sample& sample : gameSamples) {
-            sample.value = static_cast<float>(sample.side == 0 ? red : 1.0 - red);
-            sample.game = static_cast<std::uint32_t>(start + g);
-            const int rawScore = static_cast<int>(final.raw);
-            sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
-            sample.finalBoard = final.board;
+        if (!terminalState(final)) continue;
+        // Keep a branch and its opening in the same training/validation split.
+        labelOutcome(game, o.komi, static_cast<std::uint32_t>(start + (g < count ? g : game.branchFrom)));
+        auto& gameSamples = game.samples;
+        if (g >= count) {
+            out.branchRows += static_cast<long long>(gameSamples.size());
+            out.samples.insert(out.samples.end(), gameSamples.begin(), gameSamples.end());
+            continue;
         }
         out.dbg.insert(out.dbg.end(), games[static_cast<std::size_t>(g)].dbg.begin(),
                        games[static_cast<std::size_t>(g)].dbg.end());
         // Redistribute this game's write budget: (1-w) uniform, w by surprise.  The
         // weights sum to the number of positions, so the shard keeps its size, and
         // the fractional part is resolved by one coin flip (KataGo does the same).
-        const double n = static_cast<double>(gameSamples.size());
+        double n = 0.0;
         double surpriseSum = 0.0;
-        for (const Sample& sample : gameSamples) surpriseSum += sample.surprise;
+        for (const Sample& sample : gameSamples) {
+            if (!sample.exact) {
+                ++n;
+                surpriseSum += sample.surprise;
+            }
+        }
         std::mt19937_64 rng(o.seed + 104729ULL * static_cast<std::uint64_t>(start + g));
         for (const Sample& sample : gameSamples) {
             double weight = 1.0;
-            if (o.surpriseWeight > 0.0 && surpriseSum > 1e-9 && n > 0.0) {
+            if (!sample.exact && o.surpriseWeight > 0.0 && surpriseSum > 1e-9) {
                 const double share = sample.surprise / surpriseSum;
                 weight = (1.0 - o.surpriseWeight) + o.surpriseWeight * share * n;
             }
@@ -1907,6 +2091,13 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     long long depthVisits = 0;
     int maxDepth = 0;
     long long moves = 0;
+    int branches = 0;
+    long long branchRows = 0;
+    int exactTails = 0;
+    int exactFallbacks = 0;
+    long long exactRows = 0;
+    long long exactNodes = 0;
+    double exactSeconds = 0.0;
 
     // A "batch" is one CUDA call's worth of games.  `--groups` runs several of
     // them at once, each on its own thread with its own model instance and
@@ -2019,6 +2210,13 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         depthVisits += r.visitCount;
         if (r.maxDepth > maxDepth) maxDepth = r.maxDepth;
         moves += r.moveCount;
+        branches += r.branches;
+        branchRows += r.branchRows;
+        exactTails += r.exactTails;
+        exactFallbacks += r.exactFallbacks;
+        exactRows += r.exactRows;
+        exactNodes += r.exactNodes;
+        exactSeconds += r.exactSeconds;
     }
 
     const double seconds =
@@ -2063,6 +2261,11 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
                     timing.descend * per, timing.eval * per, timing.expand * per, o.batchGames,
                     groups, timing.ticks, seconds,
                     seconds > 0.0 ? 100.0 * timing.eval / seconds : 0.0);
+    }
+    if (o.branchProb > 0.0 || o.exactEndgamePlies > 0) {
+        std::printf("SELFPLAY_EXTRAS branches=%d branch_rows=%lld exact_tails=%d exact_rows=%lld "
+                    "exact_fallbacks=%d exact_nodes=%lld exact_worker_seconds=%.3f\n",
+                    branches, branchRows, exactTails, exactRows, exactFallbacks, exactNodes, exactSeconds);
     }
     reportTargets(all, o.ruleset);
     // 诊断（`SHUYI_DBG_SAMPLES=1`）：语料行的目标里有多少访问是"继承来的"。

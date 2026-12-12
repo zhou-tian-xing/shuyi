@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from train_resnet import (  # noqa: E402
+from train_model import (  # noqa: E402
     ResNet,
     load_bin,
     load_shards,

@@ -13,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from train_resnet import prune_policy  # noqa: E402
+from train_model import prune_policy  # noqa: E402
 
 
 def _target(visits):

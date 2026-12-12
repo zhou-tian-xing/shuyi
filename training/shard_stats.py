@@ -20,7 +20,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from train_resnet import load_shards  # noqa: E402
+from train_model import load_shards  # noqa: E402
 
 RULESET_CODES = {"classic": 0, "blocking": 1, "nopass": 2}
 

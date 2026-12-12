@@ -16,11 +16,8 @@ are consequences of measurement rather than taste:
     model); the external model that beat us 6-0 has a 2880-wide outlet.  Three
     pools over 96 channels is the cheap version of that.
 
-Nothing here is wired into training/train_resnet.py yet, and there is no .bin
-writer: the binary layout has to be written in lockstep with the engine reader
-(engine/src/nn.cpp), which is the next step.  This module exists so the shapes,
-the parameter count and the layer count are exact and guarded by a test instead
-of drifting across a design document.
+The trainer selects this architecture with `train_model.py --arch nbtft`.
+SHUYINN5 serialization here matches the engine reader in `engine/src/nn_v5.cpp`.
 """
 import math
 import struct
@@ -285,12 +282,7 @@ class OwnershipHead(nn.Module):
 
 
 class NbtftNet(nn.Module):
-    """Stem -> alternating nbt/attention -> two heads, same contract as ResNet.
-
-    `forward(x, global_features)` returns `(policy_logits [B,729], value [B],
-    score [B])`, exactly like `train_resnet.ResNet` with its score head on, so
-    the trainer's loss, the shard reader and `bench_arch.py` need no changes.
-    """
+    """NBT/attention trunk with policy, value, score, and final-board outputs."""
 
     def __init__(self, channels=CHANNELS, mid=MID, trunk=TRUNK, heads=HEADS,
                  input_planes=PLANES, globals_=GLOBALS):

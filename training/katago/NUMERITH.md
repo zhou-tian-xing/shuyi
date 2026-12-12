@@ -1,7 +1,7 @@
 # Vendored KataGo trainer
 
 > **2026-12-01 定位**：这套 vendored KataGo 训练栈**不是主线**。主线保持数弈自定义架构与
-> 自定义训练器（`training/train_resnet.py` + `models/*.bin`）；ONNX 只作为引擎侧的推理通道
+> 自定义训练器（`training/train_model.py` + `models/*.bin`）；ONNX 只作为引擎侧的推理通道
 > （外部模型能在 engine 上用 CUDA EP 跑起来即可）。本文件的工作保留为可用实验与规格参考。
 
 Upstream: KataGo `master`, tarball downloaded 2026-12-01,

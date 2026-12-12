@@ -28,7 +28,6 @@ Modes
   arena:     --arena-a A --arena-b B --games N --sims S
 """
 import argparse
-import importlib.util
 import os
 import struct
 import sys
@@ -37,10 +36,7 @@ import time
 import numpy as np
 import torch
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_spec = importlib.util.spec_from_file_location("train_resnet", os.path.join(REPO, "tools", "train_resnet.py"))
-_tr = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_tr)
+import train_model as _tr
 
 CELLS = 81
 POLICY = 729
@@ -182,7 +178,7 @@ def build_inputs(states, planes, device):
     hand = (rems.to(torch.float32).reshape(n, 18, 1) / 3.0).expand(n, 18, CELLS)
     side_plane = sides.unsqueeze(2).expand(n, 1, CELLS)
     if planes == _tr.INPUT_PLANES_V3:
-        # Must match training/train_resnet.py::make_inputs exactly: stones 0..17,
+        # Must match training/train_model.py::make_inputs exactly: stones 0..17,
         # side to move at 18, hand counts at 19..36.
         pad = torch.zeros(n, 1, CELLS, dtype=torch.float32, device=device)
         x = torch.cat([stone, pad, hand], dim=1)

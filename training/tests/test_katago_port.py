@@ -209,17 +209,17 @@ def test_upstream_go_model_is_unchanged():
         assert torch.allclose(ours, upstream)
 
 
-def _train_resnet():
+def _train_model():
     training_dir = os.path.dirname(HERE)
     if training_dir not in sys.path:
         sys.path.insert(0, training_dir)
-    import train_resnet
-    return train_resnet
+    import train_model
+    return train_model
 
 
 def _synthetic_shard(n=2):
-    """A SYSELF4-shaped structured array, same dtype train_resnet reads."""
-    dtype = _train_resnet().V4_DTYPE
+    """A SYSELF4-shaped structured array, same dtype train_model reads."""
+    dtype = _train_model().V4_DTYPE
     data = np.zeros(n, dtype=dtype)
     rng = np.random.default_rng(7)
     for i in range(n):
@@ -309,7 +309,7 @@ def test_shard_to_npz_and_loader_roundtrip():
 
 
 def _write_syself4(path, data, ruleset=2, version=4):
-    """Write the on-disk SYSELF4 layout that train_resnet._read_shard parses."""
+    """Write the on-disk SYSELF4 layout that train_model._read_shard parses."""
     import struct
     with open(path, "wb") as f:
         f.write(b"SYSELF4\x00")

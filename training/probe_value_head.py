@@ -38,7 +38,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import train_resnet as T  # noqa: E402
+import train_model as T  # noqa: E402
 from rankstats import auc  # noqa: E402  (ties count half; see the module docstring)
 
 ANCHOR = 0.5          # nopass: A = +0.5, the value the run trains at

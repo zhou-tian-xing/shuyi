@@ -23,7 +23,7 @@ def main():
         p.error('--games must be at least 32')
     if out.exists():
         p.error('choose a fresh output directory')
-    trainer = Path(__file__).with_name('train_resnet.py').resolve()
+    trainer = Path(__file__).with_name('train_model.py').resolve()
     commands = []
     for name, games, seed in [('train', a.games, 2026112801), ('holdout', 400, 2026112802)]:
         commands.append([str(binary), '--mode', 'selfplay', '--model', str(model),

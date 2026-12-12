@@ -72,7 +72,7 @@ def train_once(args, lr, tag, epochs=None):
     if summary.exists():
         summary.unlink()
     command = [
-        sys.executable, REPO / "training" / "train_resnet.py",
+        sys.executable, REPO / "training" / "train_model.py",
         "--data", args.data,
         "--out", Path(tempfile.gettempdir()) / f"preflight_{tag}.bin",
         "--summary", summary,

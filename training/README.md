@@ -8,7 +8,7 @@
 
 | 要做什么 | 用哪个文件 |
 |---|---|
-| 跑一代代训练 | `pipeline.py`（编排）、`train_resnet.py`（训练器） |
+| 跑一代代训练 | `pipeline.py`（编排）、`train_model.py`（训练器） |
 | 产自对弈数据 | `../tools/selfplay/selfplay_gpu.cpp`（C++/CUDA，不随产品发布） |
 | 横评与 Elo | `arena.py`（异构玩家）、`elo.py`（拟合/合并）、`cross_eval.py`（合成一张表） |
 | 标定 A值 | `avalue.py` |
@@ -308,7 +308,7 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 ### 2026-12-03 · 热启动会毁掉折叠的 BatchNorm（这一条让每代少涨约 100 ELO）
 
 v5 文件把 BN 折进 `(weight, bias)`，running stats 写成 `(0, 1-eps)`；`load_v5` 原样还原，
-**eval 模式**下正好复现父模型。问题出在训练：`train_resnet.py` 每 epoch 调 `model.train()`，
+**eval 模式**下正好复现父模型。问题出在训练：`train_model.py` 每 epoch 调 `model.train()`，
 
 1. BN 改用 batch 统计再归一化一次，而 `weight` 里已经含 1/σ —— **除了两次 σ**，前向当场崩；
 2. 同一步里这些崩掉的统计量**覆盖**了 running stats —— 而那正是"折叠"本身。
@@ -393,7 +393,7 @@ RUN=runs/training/<arch>-<ruleset>-<date> DEADLINE="2026-12-03 10:11" \
   batch-games 16、256 visits 下 **1.145 局/秒 / 12,243 sims/s**，比 b6c96 的 47k sims/s 贵 3.8×；
   一代 1,520 局（1,024 visits）约 **110 分钟**。
 - **2026-12-02 服务器验收**（3080）：`v5_parity` 在卡上 8.0e-7 / 9.0e-8 / 1.2e-5；`selfplay_gpu`
-  用 b6c96 下 8 局写出 SYSELF6（413 行、3,112 B/行、终局平均 53.8 个非空格）；`train_resnet
+  用 b6c96 下 8 局写出 SYSELF6（413 行、3,112 B/行、终局平均 53.8 个非空格）；`train_model
   --arch nbtft --channels 256 --input-planes 37 --ownership-weight 0.1` 训练 3 epoch 并写出
   11,618,860 字节的 `SHUYINN5`；`shuyi_engine` `set_model` 后 `genmove red` 出 `c1 1`。
 - **命名**：`tfA-bMcNnbt-sX-dY.bin`，与外部参照 `tf3-b7c192nbt` 同一记法；`pipeline.py` 的
@@ -528,7 +528,7 @@ komi 仍用 1.26——不过要重新标定，因为终局更早、颜色平衡�
 | v4 胜率 | 0.253 | 0.495 | 0.620 | 0.655 | 0.789 | 0.910 |
 | v3 胜率（对照） | 0.294 | 0.294 | 0.294 | 0.294 | 0.294 | 0.294 |
 
-**用法**：`python training/train_resnet.py --a-cond ...`，流水线里是
+**用法**：`python training/train_model.py --a-cond ...`，流水线里是
 `--a-cond [--a-anchor 1.26] [--a-range 4] [--a-anchor-fraction 0.35]`。
 `--a-cond` 只能用于 `SYSELF4` 数据（需要每局的原始分）；旧分片会直接报错，而不是退回旧标签。
 热启动 v3 → v4 是允许的：新增的两列权重补零，所以起点与旧模型完全等价，再靠微调把 A 学出来。
@@ -547,7 +547,7 @@ komi 仍用 1.26——不过要重新标定，因为终局更早、颜色平衡�
 INIT_MODEL=models/b4c32-s34760-d470705.bin INIT_DATA="runs/training/b4c32-blocking-20261122/gen_00*/selfplay" VISITS=3000 GAMES=1200 GENERATIONS=6 bash training/run_generation.sh
 ```
 
-- gen0 的 `mode=warm`：不产新数据，`train_resnet --init-model <起点> --data <init-data>`，
+- gen0 的 `mode=warm`：不产新数据，`train_model --init-model <起点> --data <init-data>`，
   并且**必须**和起点模型打一场（arena 里叫 `warm_start`）——微调后比起点差，就是这次
   微调把旧模型扔了，要当场看见，而不是等三代之后从 ELO 曲线里猜。
 - `--resume` 会校验 `init_model` 与 `a_cond`：换起点或换格式的续跑会被拒绝，
@@ -1056,7 +1056,7 @@ python3-venv`；torch 用 `training/fetch_wheel.py` 多路区间下载 `+cu124` 
 `SYSELF<数字>\0`，并加了 `training/tests/test_pipeline_shards.py`（其中一个用例直接解析
 `selfplay_gpu.cpp` 的 `kMagic`/`kVersion`，写端升版本而读端忘记会直接测试失败）。
 
-**顺手确认的一件事**：`train_resnet.py` 导出的是**最后一个 epoch** 的权重（`.best`
+**顺手确认的一件事**：`train_model.py` 导出的是**最后一个 epoch** 的权重（`.best`
 checkpoint 存了但没导出）。首代 8 遍的验证曲线仍是 epoch 1–4 最好、之后回落
 （`val_value` 0.211 → 0.236），所以"导出末代"等于每次都挑最过拟合的那份。下一轮该在
 "导出 best"和"少跑几遍"之间选一个，不要继续两头都留着。

@@ -28,7 +28,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arch_nbtft  # noqa: E402
-from train_resnet import load_shards, make_inputs, make_legal_mask  # noqa: E402
+from train_model import load_shards, make_inputs, make_legal_mask  # noqa: E402
 
 RULESET_CODES = {"classic": 0, "blocking": 1, "nopass": 2}
 

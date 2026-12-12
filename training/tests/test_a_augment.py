@@ -13,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from train_resnet import augment_a_values, value_from_score  # noqa: E402
+from train_model import augment_a_values, value_from_score  # noqa: E402
 
 
 def test_kept_samples_keep_their_played_a():

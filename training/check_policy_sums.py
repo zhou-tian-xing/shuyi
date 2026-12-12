@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from train_resnet import _read_shard  # noqa: E402
+from train_model import _read_shard  # noqa: E402
 
 
 def main(argv=None):

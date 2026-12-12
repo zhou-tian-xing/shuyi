@@ -39,7 +39,7 @@ python training/preflight.py --model "$A2" --data "$SHARD" \
     --lrs 2e-5,5e-5 --epochs 8 --out-json "$OUT/preflight.json" 2>&1 | tail -8
 
 step "3/4 train 8 epochs at 2e-5 from a2"
-python training/train_resnet.py --data "$SHARD" --out "$OUT/gen1.bin" \
+python training/train_model.py --data "$SHARD" --out "$OUT/gen1.bin" \
     --log-csv "$OUT/gen1_metrics.csv" --summary "$OUT/gen1_summary.json" \
     --channels 96 --blocks 6 --input-planes 37 --ruleset nopass \
     --epochs 8 --batch 512 --lr 2e-5 --value-weight 1.0 --score-weight 0.5 \

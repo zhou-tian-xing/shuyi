@@ -13,7 +13,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import arch_nbtft  # noqa: E402
-from train_resnet import load_best_weights  # noqa: E402
+from train_model import load_best_weights  # noqa: E402
 
 
 def _model(seed=7):

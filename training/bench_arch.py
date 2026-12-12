@@ -16,7 +16,7 @@ Two numbers are reported per shape:
   python training/bench_arch.py --device cuda
   python training/bench_arch.py --device cuda --shapes nbtft:7nbt3tf:192 nbt:10x192
 
-The reference row is our shipping trunk, loaded from train_resnet itself, so the
+The reference row is our shipping trunk, loaded from train_model itself, so the
 comparison is against the code that trains the real models rather than a copy.
 """
 import argparse
@@ -40,7 +40,7 @@ GLOBALS = 24
 
 def load_trainer():
     spec = importlib.util.spec_from_file_location(
-        "train_resnet", REPO / "training" / "train_resnet.py")
+        "train_model", REPO / "training" / "train_model.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

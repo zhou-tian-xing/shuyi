@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import train_resnet as T
+import train_model as T
 
 DEFAULT_SEQUENCE = [
     "b6c96-s2800-d37761",

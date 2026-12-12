@@ -82,7 +82,7 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
 
     import numpy as np
 
-    import train_resnet
+    import train_model
 
     row = struct.pack("<B", 0)                       # side
     row += bytes(range(81))                          # board (values 0..80, just distinct)
@@ -95,7 +95,7 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
     row += struct.pack("<f", 0.5)                    # rootValue
     row += bytes([3] * 40 + [0] * 41)                # finalBoard
     row += b"\x00"                                   # spare
-    assert len(row) == train_resnet.V6_DTYPE.itemsize == 3112, len(row)
+    assert len(row) == train_model.V6_DTYPE.itemsize == 3112, len(row)
 
     path = tmp_path / "v6.bin"
     with open(path, "wb") as handle:
@@ -106,7 +106,7 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
         handle.write(b"\x00\x00\x00")
         handle.write(row)
 
-    data, version, ruleset = train_resnet._read_shard(path)
+    data, version, ruleset = train_model._read_shard(path)
     assert version == 6 and ruleset == 2 and len(data) == 1
     row_read = data[0]
     assert row_read["ply"] == 33 and row_read["score"] == -12
@@ -114,7 +114,7 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
     assert row_read["finalBoard"][0] == 3 and row_read["finalBoard"][-1] == 0
     assert float(row_read["policy"][728]) == 728.0
     # The ownership target must survive the same trip.
-    classes = train_resnet.ownership_targets(data)
+    classes = train_model.ownership_targets(data)
     assert tuple(classes.shape) == (1, 81)
     assert int(classes[0, 0]) == 3        # Red to move keeps the sign
     assert int(classes[0, 39]) == 3
@@ -132,7 +132,7 @@ def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):
 
     import numpy as np
 
-    import train_resnet
+    import train_model
 
     row = struct.pack("<B", 1)                       # side: Black to move
     row += bytes([0] * 81)                           # board
@@ -145,7 +145,7 @@ def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):
     row += struct.pack("<f", 0.6)                    # rootValue
     row += bytes([0] * 81)                           # finalBoard
     row += struct.pack("<b", 3)                      # aHalf: +1.5
-    assert len(row) == train_resnet.V7_DTYPE.itemsize == train_resnet.V6_DTYPE.itemsize
+    assert len(row) == train_model.V7_DTYPE.itemsize == train_model.V6_DTYPE.itemsize
 
     path = tmp_path / "v7.bin"
     with open(path, "wb") as handle:
@@ -157,7 +157,48 @@ def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):
         handle.write(row)
         handle.write(row)
 
-    data, version, ruleset = train_resnet._read_shard(path)
+    data, version, ruleset = train_model._read_shard(path)
     assert version == 7 and ruleset == 2 and len(data) == 2
     assert list(data["aHalf"]) == [3, 3]
     assert float(data["value"][0]) == 0.25
+
+
+def test_board_symmetries_keep_final_board_targets_aligned(monkeypatch):
+    import torch
+
+    import train_model
+
+    x = torch.zeros(2, 1, 9, 9)
+    policy = torch.zeros(2, 9, 9, 9)
+    mask = torch.zeros_like(policy, dtype=torch.bool)
+    ownership = torch.zeros(2, 9, 9, dtype=torch.long)
+    markers = [(1, 2, 3, 5), (6, 4, 8, 17)]
+    for batch, (row, col, number, label) in enumerate(markers):
+        x[batch, 0, row, col] = label
+        policy[batch, row, col, number] = 1
+        mask[batch, row, col, number] = True
+        ownership[batch, row, col] = label
+
+    for rotations in range(4):
+        for flip in (False, True):
+            choices = iter((rotations, int(flip)))
+            monkeypatch.setattr(torch, "randint", lambda *args, **kwargs: torch.tensor([next(choices)]))
+            bx, bp, bm, bo = train_model.augment_batch(
+                x, policy.flatten(1), mask.flatten(1), ownership=ownership.flatten(1),
+            )
+            assert torch.equal(bx[:, 0].flatten(1), bo)
+            assert torch.equal(bp.bool(), bm)
+            for batch, (row, col, number, label) in enumerate(markers):
+                for _ in range(rotations):
+                    row, col = 8 - col, row
+                if flip:
+                    col = 8 - col
+                cell = row * 9 + col
+                assert bo[batch, cell].item() == label
+                assert bp[batch, cell * 9 + number].item() == 1.0
+                assert torch.count_nonzero(bo[batch]).item() == 1
+                assert torch.count_nonzero(bm[batch]).item() == 1
+
+    choices = iter((0, 0))
+    _, _, _, no_ownership = train_model.augment_batch(x, policy.flatten(1), mask.flatten(1))
+    assert no_ownership is None

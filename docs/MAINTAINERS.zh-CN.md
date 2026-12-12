@@ -173,7 +173,7 @@ CUDA 构建走 `tools\build_cuda.bat`：nvcc 不接受中文路径，所以源�
 | 规则（合法着法、计分、终局） | `core/src/position.cpp`、`engine/tests/test_rules.cpp` |
 | 搜索行为（PUCT、预算、证明、对称） | `engine/src/mcts.cpp` |
 | 终盘精确求解 | `engine/src/endgame.cpp`、`engine/include/shuyi/endgame.h` |
-| 网络格式/特征 | `engine/src/nn.cpp`、`training/train_resnet.py`（必须同步） |
+| 网络格式/特征 | `engine/src/nn.cpp`、`training/train_model.py`（必须同步） |
 | 协议命令或字段 | `engine/src/protocol.cpp`、`engine/src/protocol_json.cpp`、`protocol/ENGINE_PROTOCOL.md` |
 | 界面绘制/交互 | `ui/src/ui_win32.cpp` |
 | 棋谱树、棋谱文件、每手颜色 | `ui/src/game_record.cpp`、`ui/tests/test_game_record.cpp`、`docs/RECORD_FORMAT.zh-CN.md` |

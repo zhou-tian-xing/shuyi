@@ -74,7 +74,7 @@ ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
 # 所以这里固定轮数、导出最后一轮，由每一代与父代的 arena 去检验这个产物；
 # 轮数若再改，要再打一场同样的对局，而不是看 loss 曲线。
 EPOCHS="${EPOCHS:-32}"
-# 架构：这几项直接进 train_resnet.py。默认值是 2.84M 的六块 nbtft，
+# 架构：这几项直接进 train_model.py。默认值是 2.84M 的六块 nbtft，
 # 换架构时整组一起给（见 runs/FINDINGS.md 的尺寸选择）。
 CHANNELS="${CHANNELS:-256}"
 MID="${MID:-128}"
@@ -237,7 +237,7 @@ while :; do
         min_lr_this="$MIN_LR_FIRST"
         [ -n "$PREFIX" ] || { log "$gen SCRATCH=1 needs PREFIX"; exit 1; }
     fi
-    if ! "$PY" training/train_resnet.py \
+    if ! "$PY" training/train_model.py \
         --data "${data[@]}" "${init_args[@]}" \
         --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
         --input-planes 37 --ruleset "$RULESET" --epochs "$epochs_this" --batch 512 \

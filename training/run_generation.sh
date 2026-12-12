@@ -12,7 +12,7 @@
 # INIT_DATA (and is measured against INIT_MODEL in the arena).
 #
 # Everything runs on the GPU: positions from shuyi_selfplay_gpu (C++ tree +
-# batched CUDA evaluation), training from training/train_resnet.py.
+# batched CUDA evaluation), training from training/train_model.py.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

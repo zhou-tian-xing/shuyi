@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import arch_nbtft  # noqa: E402
-from train_resnet import keep_bn_folded  # noqa: E402
+from train_model import keep_bn_folded  # noqa: E402
 
 
 def _model():

@@ -38,7 +38,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arch_nbtft  # noqa: E402
-import train_resnet as T  # noqa: E402
+import train_model as T  # noqa: E402
 
 
 def model_shape(path: Path):
@@ -54,7 +54,7 @@ def model_shape(path: Path):
 
 
 def load_net(path: Path, device: str):
-    """SHUYINN5 走 arch_nbtft，其余（老的 b*c 网）走 train_resnet.ResNet。"""
+    """SHUYINN5 走 arch_nbtft，其余（老的 b*c 网）走 train_model.ResNet。"""
     with path.open("rb") as handle:
         magic = handle.read(8)
     if magic == b"SHUYINN5":

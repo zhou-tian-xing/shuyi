@@ -27,7 +27,7 @@ for B in "$@"; do
         --loop-ms=100 > "$log" 2>/dev/null &
     sampler=$!
     echo "== batch $B =="
-    /usr/bin/time -f "batch=$B wall=%e s" "$PY" training/train_resnet.py \
+    /usr/bin/time -f "batch=$B wall=%e s" "$PY" training/train_model.py \
         --data "$SHARD" --out "/tmp/train_util_$B.bin" --summary "/tmp/train_util_$B.json" \
         ${CSV:+--log-csv "$CSV"} \
         --channels 96 --blocks 6 --input-planes 37 --ruleset nopass \

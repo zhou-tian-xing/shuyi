@@ -92,7 +92,7 @@ checkpoint=$dir/candidate_last.pt
 if [[ ! -s "$summary" ]]; then
     resume=()
     if [[ -s "$checkpoint" ]]; then resume=(--resume "$checkpoint"); fi
-    "$py" training/train_resnet.py \
+    "$py" training/train_model.py \
         --data "$shard" --init-model "$parent_path" --freeze-bn \
         --arch nbtft --channels 336 --mid 168 --heads-nbt 8 \
         --trunk nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf \

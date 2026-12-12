@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from train_resnet import load_shards, make_inputs  # noqa: E402
+from train_model import load_shards, make_inputs  # noqa: E402
 
 
 def main(argv):

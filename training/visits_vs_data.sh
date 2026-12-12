@@ -20,7 +20,7 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 source .venv/bin/activate 2>/dev/null || true
 
 wait_gpu() {
-    while pgrep -f 'shuyi_selfplay_gpu\|train_resnet\|night_experiments' >/dev/null 2>&1; do
+    while pgrep -f 'shuyi_selfplay_gpu\|train_model\|night_experiments' >/dev/null 2>&1; do
         sleep 60
     done
 }
@@ -51,7 +51,7 @@ run_arm() {
     if ! ls "$dir/models/"*.bin >/dev/null 2>&1; then
         wait_gpu
         log "$name training begins: $epochs epochs"
-        python training/train_resnet.py \
+        python training/train_model.py \
             --data "$dir/selfplay/shard_000.bin" --init-model "$PARENT" --freeze-bn \
             --arch nbtft --channels 336 --mid 168 --heads-nbt 8 \
             --trunk nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf \

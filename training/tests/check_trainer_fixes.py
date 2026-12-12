@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import train_resnet as T
+import train_model as T
 
 CELLS, POLICY = T.CELLS, T.POLICY
 

@@ -94,7 +94,7 @@ def fill_horizon_targets(gt, data):
 def build_arrays(data, a=0.5):
     """Build every npz array from a SYSELF4 structured array.
 
-    `data` is the numpy structured array train_resnet._read_shard returns.
+    `data` is the numpy structured array train_model._read_shard returns.
     `a` is the komi-like offset the shard was generated with: it goes into the
     network as a global input and is *not* applied to the stored result, which
     already includes it.
@@ -165,15 +165,15 @@ def write_npz(path, arrays):
 def read_shard(path):
     """Read a SYSELF4 shard with the one parser we already have.
 
-    Reusing train_resnet._read_shard instead of duplicating the format keeps the
+    Reusing train_model._read_shard instead of duplicating the format keeps the
     old trainer working on the same data.
     """
     import sys
     training_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     if training_dir not in sys.path:
         sys.path.insert(0, training_dir)
-    import train_resnet
-    data, version, ruleset = train_resnet._read_shard(path)
+    import train_model
+    data, version, ruleset = train_model._read_shard(path)
     return data, version, ruleset
 
 

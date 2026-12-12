@@ -3,7 +3,7 @@
 
 `shuyi_selfplay_gpu --check --dump-features build/layout_check.bin` writes the
 planes the engine actually feeds the network.  This script rebuilds the same
-planes with `training/train_resnet.py::make_inputs` (the code that produced the
+planes with `training/train_model.py::make_inputs` (the code that produced the
 training tensors) and compares them.
 
 The layout bug this exists for: the side-to-move plane used to be written at
@@ -23,7 +23,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
-_spec = importlib.util.spec_from_file_location("train_resnet", str(REPO / "training" / "train_resnet.py"))
+_spec = importlib.util.spec_from_file_location("train_model", str(REPO / "training" / "train_model.py"))
 _tr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_tr)
 

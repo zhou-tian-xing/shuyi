@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
-"""Train the Shuyi ResNet policy/value model on MCTS self-play.
+"""Train Shuyi models on self-play shards and export engine-compatible weights.
 
-This is the GPU/server trainer.  It keeps the C++ binary weight layout exactly
-(see src/nn.cpp) while also supporting a larger, shape-tagged model such as
-32 channels x 4 residual blocks.
+The trainer supports ResNet and the NBT/attention trunk (nbtft). The policy
+and value heads are trained together with optional score and, for nbtft,
+final-board ownership losses. Shard readers support SYSELF1 through SYSELF7.
 
-Dataset v2 (written by shuyi_selfplay):
-  magic "SYSELF2\\0", uint32 version, uint32 samples
-  per sample: uint8 side, int8 board[81], uint8 hand[18],
-              float32 policy[729], float32 value,
-              uint32 game, uint8 ply
-Dataset v1 is still accepted for the original baseline.
-
-Key differences from the first baseline trainer:
-  * 8-fold dihedral augmentation (policy + board transformed together)
-  * legal-move masking in the policy softmax
-  * game-level train/validation split (v2 metadata)
-  * AMP, cosine LR with warmup, grad clipping
-  * warm start from a .bin model, checkpoint/resume
-  * multi-shard datasets and a capped replay window
+Training splits samples by game, masks illegal actions, and applies the same
+board symmetry to the input and all spatial targets. It supports CPU and CUDA,
+mixed precision on CUDA, warm starts from .bin weights, and resuming from .pt
+checkpoints.
 """
 import argparse
 import csv
@@ -41,10 +31,8 @@ import torch.nn.functional as F
 CELLS = 81
 INPUT_PLANES = 19
 INPUT_PLANES_V3 = 37
-# Global feature width.  v4 (this trainer) appends A and |A| at 22..23 so the
-# value head can answer "who wins given this A" instead of only learning the
-# outcome under one fixed komi.  GLOBAL_V3 is the old 22-wide layout, still
-# readable so an existing model can warm start a v4 one.
+# A-conditioned models append A and |A| at indices 22 and 23. Older weights
+# use the 22-feature layout.
 GLOBAL = 24
 GLOBAL_V3 = 22
 A_SCALE = 10.0
@@ -87,8 +75,8 @@ V4_DTYPE = np.dtype(
     ]
 )
 
-# v5 appends the search's root value at the sampled position, which is what the
-# short-horizon value targets are built from.
+# v5 stores the search's root value at the sampled position alongside the
+# final outcome. The trainer uses the outcome for the value loss.
 V5_DTYPE = np.dtype(
     [
         ("side", "u1"),
@@ -104,9 +92,8 @@ V5_DTYPE = np.dtype(
     align=False,
 )
 
-# v6 appends the board the game ended on: 81 signed cells plus a spare byte.
-# It is the target of the per-cell ownership head, and in this game it is also
-# the score decomposed -- the final number on a cell is what that cell is worth.
+# v6 appends the final board as 81 signed cells plus a reserved byte.
+# The ownership head predicts the final stone at each cell.
 V6_DTYPE = np.dtype(
     [
         ("side", "u1"),
@@ -675,12 +662,7 @@ def save_bin(model, path):
 
 
 def load_best_weights(model, checkpoint_path, device="cpu"):
-    """把 `<checkpoint>.best` 里的权重取回 model，返回 (取到了吗, 那一轮的 val_loss)。
-
-    热启动的单轮微调通常在前一两个 epoch 就到顶，之后是在背这一代的语料；而
-    `--out` 默认写的是最后一个 epoch。gen_008 的 val_loss 从 2.9818@1 走到
-    2.9905@8，value 头 0.1484 → 0.1604——导出的模型比它自己的第一轮还差。
-    """
+    """Load weights from the lowest-validation-loss checkpoint when available."""
     best_file = Path(str(checkpoint_path) + ".best")
     if not best_file.exists():
         return False, float("nan")
@@ -723,33 +705,29 @@ def build_model(args, globals_width):
     return model
 
 
-def augment_batch(x, policy, mask, generator=None):
-    """Apply one random dihedral transform to a whole batch (on GPU)."""
+def augment_batch(x, policy, mask, generator=None, *, ownership=None):
+    """Apply one board symmetry to the inputs and all spatial targets."""
     k = int(torch.randint(0, 4, (1,), device=x.device, generator=generator).item())
     flip = bool(torch.randint(0, 2, (1,), device=x.device, generator=generator).item())
-    x = torch.rot90(x, k, dims=(-2, -1))
-    p = policy.reshape(-1, 9, 9, 9)
-    m = mask.reshape(-1, 9, 9, 9)
-    p = torch.rot90(p, k, dims=(1, 2))
-    m = torch.rot90(m, k, dims=(1, 2))
-    if flip:
-        x = torch.flip(x, dims=(-1,))
-        p = torch.flip(p, dims=(2,))
-        m = torch.flip(m, dims=(2,))
-    return x, p.reshape(-1, POLICY), m.reshape(-1, POLICY)
+
+    def transform(tensor, dims):
+        rotated = torch.rot90(tensor, k, dims=dims)
+        return torch.flip(rotated, dims=(dims[1],)) if flip else rotated
+
+    x = transform(x, (-2, -1))
+    policy = transform(policy.reshape(-1, 9, 9, 9), (1, 2)).reshape(-1, POLICY)
+    mask = transform(mask.reshape(-1, 9, 9, 9), (1, 2)).reshape(-1, POLICY)
+    if ownership is not None:
+        ownership = transform(ownership.reshape(-1, 9, 9), (1, 2)).reshape(-1, CELLS)
+    return x, policy, mask, ownership
 
 
 def ownership_targets(data):
     """Per-cell classes from the final board, in the mover's frame.
 
-    Go's ownership head answers "who ends up owning this point".  Here the
-    analogue is "what number ends up on this cell".  The final board does *not*
-    sum to the score -- Position::evaluateCell scores each cell as (highest red
-    number among the cell and its four neighbours) minus the black one, and the
-    total is the sum of those -- but the final board determines that score
-    completely, which is what makes it a dense, per-cell view of the outcome.  Class 0 is an empty cell, 1..9 a stone of
-    the side to move with that number, 10..18 the opponent's.  Mover-relative so
-    the target agrees with the value and score heads, which are also relative.
+    Class 0 means empty, classes 1–9 encode the mover's stones, and classes
+    10–18 encode the opponent's stones. The final board determines the score
+    through the game's cross-neighborhood scoring rule.
     """
     board = data["finalBoard"].astype(np.int32)
     sign = np.where(data["side"] == 0, 1, -1).astype(np.int32)[:, None]
@@ -837,7 +815,7 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--data", nargs="+", default=[], help="dataset shards")
     parser.add_argument("--out", required=True, help="output .bin model")
     parser.add_argument("--init-only", action="store_true",
@@ -880,7 +858,7 @@ def main(argv=None):
     parser.add_argument("--mid", type=int, default=128, help="nbtft bottleneck width")
     parser.add_argument("--heads-nbt", type=int, default=8, help="nbtft attention heads")
     parser.add_argument("--ownership-weight", type=float, default=0.0,
-                        help=">0 trains the per-cell ownership head (needs SYSELF6 data)")
+                        help=">0 trains the per-cell final-board head (needs SYSELF6 or SYSELF7 data)")
     parser.add_argument("--score-weight", type=float, default=0.0,
                         help=">0 enables the score head (needs SYSELF4 data with a score field)")
     parser.add_argument("--label-smoothing", type=float, default=0.02)
@@ -936,11 +914,7 @@ def main(argv=None):
     parser.add_argument("--warmup", type=float, default=0.03)
     parser.add_argument("--save-every", type=int, default=5)
     parser.add_argument("--export-best", action="store_true",
-                        help="write --out from the epoch with the lowest val_loss instead of "
-                             "the last one. Warm-started single-pass fine-tuning normally peaks "
-                             "in the first epoch or two and then overfits; exporting the last "
-                             "epoch hands the next generation a worse model than the one it "
-                             "started from.")
+                        help="export the checkpoint with the lowest val_loss; requires --checkpoint")
     parser.add_argument("--log-every", type=int, default=50)
     args = parser.parse_args(argv)
 
@@ -1023,7 +997,7 @@ def main(argv=None):
     if args.ownership_weight > 0:
         if "finalBoard" not in data.dtype.names:
             raise SystemExit(
-                "--ownership-weight needs SYSELF6 data (with the final board); older shards "
+                "--ownership-weight needs SYSELF6 or SYSELF7 data (with the final board); older shards "
                 "cannot say what the game ended on. Pass --ownership-weight 0 to train without it."
             )
         ownership = ownership_targets(data)
@@ -1094,10 +1068,8 @@ def main(argv=None):
     global_step = (checkpoint.get("steps", start_epoch * steps_per_epoch)
                    if checkpoint is not None else 0)
 
-    # A-conditioned training: every epoch redraws A per sample, so one position
-    # teaches the head "wins under A=-6, loses under A=+6" instead of memorising
-    # a single komi.  Validation always sits at the anchor A, which keeps
-    # val_loss comparable between epochs and equal to the operating point.
+    # A augmentation relabels the value target from the final score. Validation
+    # keeps the shard-provided A when available and uses the anchor otherwise.
     g_np = g.numpy()
     value_np = value.numpy()
     value_orig = value_np.copy()   # 增广时每个 epoch 都要从"真实 A 下的标签"重新出发
@@ -1182,8 +1154,9 @@ def main(argv=None):
             bp = policy[idx].to(device, non_blocking=True)
             bv = value[idx].to(device, non_blocking=True)
             bm = legal[idx].to(device, non_blocking=True)
+            bo = ownership[idx].to(device, non_blocking=True) if ownership is not None else None
             if args.augment:
-                bx, bp, bm = augment_batch(bx, bp, bm)
+                bx, bp, bm, bo = augment_batch(bx, bp, bm, ownership=bo)
             if args.label_smoothing > 0:
                 # Uniform smoothing only over legal moves.
                 count = bm.sum(dim=1, keepdim=True).clamp(min=1)
@@ -1209,8 +1182,7 @@ def main(argv=None):
                     bs = score[idx].to(device, non_blocking=True)
                     score_loss = F.smooth_l1_loss(outputs[2], bs)
                     loss = loss + args.score_weight * score_loss
-                if ownership is not None and len(outputs) >= 4:
-                    bo = ownership[idx].to(device, non_blocking=True)
+                if bo is not None and len(outputs) >= 4:
                     own_logits = outputs[3].reshape(outputs[3].shape[0], OWN_CLASSES, -1)
                     ownership_loss = F.cross_entropy(own_logits, bo)
                     loss = loss + args.ownership_weight * ownership_loss
@@ -1301,9 +1273,8 @@ def main(argv=None):
         if args.save_every and (epoch + 1) % args.save_every == 0:
             save_model(model, args)
 
-    # 导出的默认是最后一个 epoch，但热启动的单轮微调通常在前一两个 epoch 就到顶，
-    # 再训只会把 val 走坏（gen_008：val_loss 2.9818@1 → 2.9905@8，value 头 0.1484 → 0.1604）。
-    # --export-best 把最好的那一轮取回来覆盖 model，再落盘。
+    # Export the final epoch by default. --export-best loads the validation
+    # checkpoint before exporting.
     if args.export_best and args.checkpoint:
         ok, best_val = load_best_weights(model, args.checkpoint, device)
         if ok:

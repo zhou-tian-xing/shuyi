@@ -22,11 +22,11 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import train_resnet  # noqa: E402  (single source of truth for the format)
+import train_model  # noqa: E402  (single source of truth for the format)
 
 
 def census(path):
-    data, version, ruleset = train_resnet._read_shard(path)
+    data, version, ruleset = train_model._read_shard(path)
     names = data.dtype.names or ()
     games = data["game"].astype(np.int64)
     ply = data["ply"].astype(np.int64)
@@ -67,7 +67,7 @@ def census(path):
     if root is not None:
         print(f"rootValue mean {root.mean():.4f}  std {root.std():.3f}")
     # The trainer's own legality mask: how many moves could actually be played.
-    mask = train_resnet.make_legal_mask(data, ruleset=ruleset)
+    mask = train_model.make_legal_mask(data, ruleset=ruleset)
     if hasattr(mask, "numpy"):
         mask = mask.numpy()
     mask = mask.astype(bool)

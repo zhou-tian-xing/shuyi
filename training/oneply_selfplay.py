@@ -22,7 +22,6 @@ head can learn.  Only used to demonstrate that the training pipeline and the
 37-plane features are fine; it is not the final training recipe.
 """
 import argparse
-import importlib.util
 import os
 import sys
 import time
@@ -34,11 +33,6 @@ import torch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import gpu_selfplay as G  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location("train_resnet", str(HERE.parent / "tools" / "train_resnet.py"))
-_tr = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_tr)
-
 
 @torch.inference_mode()
 def batch_values(net, states, device):

@@ -45,7 +45,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from train_resnet import ResNet, load_bin, save_bin  # noqa: E402
+from train_model import ResNet, load_bin, save_bin  # noqa: E402
 
 
 def header(path):

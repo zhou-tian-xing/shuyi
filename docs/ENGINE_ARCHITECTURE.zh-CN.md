@@ -114,7 +114,7 @@ edgePrior[]       NN 先验 / 均匀先验
   `mcts_nn` 直接拒绝搜索（`ready()`），不会静默假装有 NN。
 - `shuyi_selfplay` 用 MCTS 自对弈生成数据：根节点 Dirichlet 噪声、根访问分布作为
   policy target、终局胜负作为 value target；GPU 版还写终局 raw score 供可选分数头使用。
-  `training/train_resnet.py` 训练并导出 C++ 二进制权重。
+  `training/train_model.py` 训练并导出 C++ 二进制权重。
 - `info` 行携带 `nn=文件名`；v3 模型报 `a_input=0`，v4 模型报 `a_input=1`。
 
 ## 6. GTP-like 协议
@@ -187,7 +187,7 @@ info engine=mcts visits=20000 winrate=0.57 best=e5:7 moves=e5:7:0.57:9000,c4:3:0
   仓库里的 `models/b4c32-*.bin` 是 4 块 32 通道（发布包不带权重）；
   服务器训练脚本默认 32×4，导出格式相同。
 - 根节点支持 Dirichlet 噪声；`shuyi_selfplay` 以根访问分布为 policy target、
-  终局胜负为 value target 生成 v2 数据，`training/train_resnet.py` 用 PyTorch
+  终局胜负为 value target 生成 v2 数据，`training/train_model.py` 用 PyTorch
   训练并导出 C++ 可直接推理的二进制权重；`training/pipeline.py` 负责
   15 代自对弈、训练、双模型晋升的编排。
 - 当前默认融合为 `0.5 * policy + 0.5 * uniform`、纯 value head
