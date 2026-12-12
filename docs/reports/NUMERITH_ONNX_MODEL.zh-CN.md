@@ -16,7 +16,12 @@
 
 规则 `nopass`、A = +0.5、红先；每组 6 局 = 3 个固定开局 × 红黑互换。
 主线 = `build-cuda/shuyi_engine.exe` + `b10c128-s403675-d4343942`（512 visits 榜首），CUDA。
-ONNX = `numerith_onnx_engine.exe` + `numerith_fp32.onnx`，cpuct 0.25，ONNX Runtime CPU。
+ONNX = `numerith_onnx_engine.exe` + `numerith_fp32.onnx`，cpuct 0.25。当时后端只创建了
+**CPU EP**，所以上面这组 12 局是 ONNX-CPU 对主线-CUDA；CPU EP 是 handicap，不影响
+“它每步慢 10.6 倍仍 6–0”的结论。2026-12-01 晚些时候已接上 ORT **CUDA EP**（ORT 1.22
+GPU build，CUDA 12.4 + cuDNN 9），`--backend auto` 默认走 CUDA、失败回退 CPU；CPU/CUDA
+同输入对拍最大 logit 差 1.6e-5，目差完全一致，MCTS 吞吐约 53–76 visits/s（CPU EP
+28–34）。CUDA-EP 版尚未重新跑对局。
 
 | 条件 | 局数 | ONNX | 得分率 | 平均分差 | ONNX ms/步 | 主线 ms/步 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -123,9 +128,21 @@ x ─> q,k,v 各 384→384（分开的）─> + smolgen 动态位置偏置 ─> 
 也就是说：**分差目标 + 分差搜索**是一套的。我们主线是胜率目标 + 胜率 PUCT，只把 A 折进
 终局比较——这解释了为什么我们的"目差"读数一直别扭（用户连着两次问过这件事）。
 
-好消息：主引擎里已经有一份**未提交**的分差搜索 WIP（`engine/src/mcts.cpp` 的
+好消息：主引擎里已经有一份分差搜索实验开关（`engine/src/mcts.cpp` 的
 `options_.scoreSearch` / `scorePuct` / `scoreScale`，以及 `edge.scoreSum` / `scoreVisits`），
-方向是对的，只是没接上分差头。
+协议命令是 `set_score_search` / `set_score_puct`。2026-12-01 用它做了**只换搜索**的
+A/B（同一个 b10c128、CUDA、512/64 visits、3 开局 × 红黑互换）：
+
+| 条件 | 分差搜索 | 胜率搜索 | 结论 |
+| --- | ---: | ---: | --- |
+| 64 visits, cpuct 0.25 | 2–0–4（0.333） | 0.667 | 分差搜索更差 |
+| 64 visits, cpuct 1.0 | 0–0–6（0.000） | 1.000 | 更差 |
+| 512 visits, cpuct 0.25 | 3–0–3（0.500） | 0.500 | 基本持平 |
+
+所以 **只把 Q 换成目差不是免费提升**：当前 b10 的 score head 是 `--score-weight 0.5`
+的辅助头，单独驱动搜索在低 visits 下反而更弱。这与本报告 §6 的判断一致：
+**分差目标 + 分差头/池化 + 分差搜索要一起改**，只接搜索这一项不够。原始结果见
+`runs/onnx_match/search_ab/summary.md`。
 
 ---
 
@@ -175,5 +192,6 @@ for t in g.initializer:
 EOF
 ```
 
-单次前向（本机 CPU，batch 1，4 线程）≈ 20–30 ms；MCTS ≈ 28–34 visits/s；64 visits 一步
-≈ 2–2.5 s（`numerith_onnx/README.md` §Measured）。
+单次前向（batch 1）：CPU EP ≈ 20–30 ms，CUDA EP ≈ 13–19 ms；MCTS 分别 ≈ 28–34 与
+53–76 visits/s；64 visits 一步 ≈ 2–2.5 s（CPU）或 ≈ 1.2 s（CUDA）。见
+`numerith_onnx/README.md` §Measured。

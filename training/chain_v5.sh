@@ -27,6 +27,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO" || exit 1
 
 RUN="${RUN:?set RUN to the run directory, e.g. runs/training/tf2-b4c128nbt-nopass-20261203}"
+# 锁文件就在 $RUN 里，所以先建目录：新 run 第一次启动时目录还不存在，
+# `exec 9>"$LOCK"` 会直接报 "No such file or directory"，然后 flock 说 fd 坏了。
+mkdir -p "$RUN"
 BIN="${BIN:-./build/shuyi_selfplay_gpu}"
 PY="${PY:-python}"
 GAMES="${GAMES:-4000}"          # 每代自对弈局数
@@ -35,6 +38,12 @@ GAMES="${GAMES:-4000}"          # 每代自对弈局数
 # （94-96%），差的那 24% 是每局手数被压短造成的假象，不能拿来估预算。1,024 visits 时
 # 占用只有 76%；并发形状（batch-games × groups）在 128×8…64×32 之间只差 2%，别再调它。
 VISITS="${VISITS:-256}"
+# 搜索形状：默认是历史配方（根 32 / 内 16，每个候选强制先试一次）。设成
+# SEARCH_SHAPE="--root-k 0 --top-k 0 --no-forced-first" 就是"宽度由访问数决定"的新搜索。
+# 同一模型、同样 256 次访问下，新搜索对旧搜索 400 局 350:50（+338 ELO，颜色对称、
+# 对照 199:201）；但那只证明它下得更好，能不能把语料变成更强的模型还没测。留成变量
+# 而不是改死，是为了两种形状可以并存、也方便回滚。
+SEARCH_SHAPE="${SEARCH_SHAPE:---root-k 32 --top-k 16}"
 BATCH_GAMES="${BATCH_GAMES:-64}"
 # 不要叫 GROUPS：那是 bash 的只读数组（当前用户的组 id），赋值会被忽略，
 # 传进 --groups 的会是 0（root 的组 id），整条链就只剩一个组在跑。
@@ -65,6 +74,27 @@ ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-16}"
 # 所以这里固定轮数、导出最后一轮，由每一代与父代的 arena 去检验这个产物；
 # 轮数若再改，要再打一场同样的对局，而不是看 loss 曲线。
 EPOCHS="${EPOCHS:-32}"
+# 架构：这几项直接进 train_resnet.py。默认值是 2.84M 的六块 nbtft，
+# 换架构时整组一起给（见 runs/FINDINGS.md 的尺寸选择）。
+CHANNELS="${CHANNELS:-256}"
+MID="${MID:-128}"
+HEADS_NBT="${HEADS_NBT:-8}"
+TRUNK="${TRUNK:-nbt,tf,nbt,nbt,tf,nbt}"
+# 自对弈的 cpuct：0.25 是旧评估器下按胜率调出来的，新评估器（gen_024 起）
+# 没重测；棋力强不等于语料好训，所以先按搜索的缺省 1.5 生成，等对局数据说话。
+CPUCT="${CPUCT:-1.5}"
+# 第一轮从零训练：新架构没有父代权重可以热启动，轮数和学习率都得按"从零"
+# 给，不能沿用热启动的 32 轮 / 2e-5。SCRATCH=1 只作用在第一个 gen 上。
+SCRATCH="${SCRATCH:-0}"
+EPOCHS_FIRST="${EPOCHS_FIRST:-96}"
+LR_FIRST="${LR_FIRST:-1e-3}"
+MIN_LR_FIRST="${MIN_LR_FIRST:-1e-5}"
+# 从零那一代额外吃的旧语料（空格分隔的 shard 路径）。第一代自己也会产出一份，
+# 加上父代目录里的 shard；这里补的是再往前一代，免得从零只见过两代数据。
+FIRST_EXTRA_DATA="${FIRST_EXTRA_DATA:-}"
+# 模型名前缀：默认沿用父代的名字（同一架构的世代就是这么连起来的）。换架构
+# （参数形状不同、权重不通用）时必须显式给，否则新模型会顶着旧架构的名字。
+PREFIX="${PREFIX:-}"
 # 目标剪枝：自对弈存的策略目标就是 256/512 visits 的访问数分布，
 # 噪声底很厚（大多数根孩子只有一两次访问）。0 = 不剪，保持老口径。
 POLICY_PRUNE="${POLICY_PRUNE:-0.1}"
@@ -74,7 +104,7 @@ POLICY_PRUNE="${POLICY_PRUNE:-0.1}"
 UTILITY="${UTILITY:-winloss}"
 UTILITY_SCORE="${UTILITY_SCORE:-0.35}"
 UTILITY_SCALE="${UTILITY_SCALE:-3.0}"
-# score 模式下 Q 是目差/scale 的量级，cpuct 必须跟着换；空 = 用默认的 1.5。
+# score 模式下 Q 是目差/scale 的量级，cpuct 必须跟着换；设了就盖过 CPUCT。
 UTILITY_CPUCT="${UTILITY_CPUCT:-}"
 LR="${LR:-2e-5}"
 MIN_LR="${MIN_LR:-2e-6}"
@@ -167,9 +197,9 @@ while :; do
         --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
         --ruleset "$RULESET" --opening "$OPENING" --komi "$KOMI" --temp-moves 12 --temperature 1.0 \
         --a-values "$A_VALUES" \
-        --visits "$VISITS" --root-k 32 --top-k 16 --noise 0.25 --dirichlet 0.3 \
+        --visits "$VISITS" $SEARCH_SHAPE --noise 0.25 --dirichlet 0.3 \
         --utility "$UTILITY" --utility-score "$UTILITY_SCORE" --utility-scale "$UTILITY_SCALE" \
-        ${UTILITY_CPUCT:+--cpuct "$UTILITY_CPUCT"} \
+        --cpuct "${UTILITY_CPUCT:-$CPUCT}" \
         --surprise-weight 0.5 --chunk 1024 --seed "$((20261203 + index))" \
         --out "$dir/selfplay/shard_000.bin" > "$dir/selfplay.log" 2>&1; then
         log "$gen self-play failed, see $dir/selfplay.log"; exit 1
@@ -180,16 +210,38 @@ while :; do
     rows=$(( ($(stat -c %s "$dir/selfplay/shard_000.bin") - 64) / 3112 ))
     log "$gen self-play done: $rows positions"
 
-    # 2. 训练：上一代 + 这一代的语料（replay 两代），热启动并冻结折叠的 BN
+    # 2. 训练：上一代 + 这一代的语料（replay 两代），热启动并冻结折叠的 BN。
+    #    第一代若标了 SCRATCH=1，则没有父代权重可用：从零开始、按从零的轮数
+    #    和学习率，并且不冻结 BN（BN 这时是 identity，正是要学的东西）。
     prev_dir=$(dirname "$(dirname "$CURRENT")")
     prev_shard="$prev_dir/selfplay/shard_000.bin"
     data=( "$dir/selfplay/shard_000.bin" )
     if [ -f "$prev_shard" ]; then data=( "$prev_shard" "${data[@]}" ); fi
+    scratch=0
+    if [ "$SCRATCH" = "1" ] && [ "$made" -eq 0 ] \
+        && [ -z "$(ls "$RUN"/gen_*/models/*.bin 2>/dev/null)" ]; then
+        scratch=1
+    fi
+    init_args=( --init-model "$CURRENT" --freeze-bn )
+    epochs_this="$EPOCHS"
+    lr_this="$LR"
+    min_lr_this="$MIN_LR"
+    if [ "$scratch" -eq 1 ]; then
+        if [ -n "$FIRST_EXTRA_DATA" ]; then
+            read -r -a extra <<< "$FIRST_EXTRA_DATA"
+            data=( "${extra[@]}" "${data[@]}" )
+        fi
+        init_args=()
+        epochs_this="$EPOCHS_FIRST"
+        lr_this="$LR_FIRST"
+        min_lr_this="$MIN_LR_FIRST"
+        [ -n "$PREFIX" ] || { log "$gen SCRATCH=1 needs PREFIX"; exit 1; }
+    fi
     if ! "$PY" training/train_resnet.py \
-        --data "${data[@]}" --init-model "$CURRENT" --freeze-bn \
-        --arch nbtft --channels 256 --mid 128 --heads-nbt 8 --trunk nbt,tf,nbt,nbt,tf,nbt \
-        --input-planes 37 --ruleset "$RULESET" --epochs "$EPOCHS" --batch 512 \
-        --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
+        --data "${data[@]}" "${init_args[@]}" \
+        --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
+        --input-planes 37 --ruleset "$RULESET" --epochs "$epochs_this" --batch 512 \
+        --lr "$lr_this" --min-lr "$min_lr_this" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$((20261203 + index))" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
         --a-augment --policy-prune "${POLICY_PRUNE:-0.1}" --amp \
@@ -198,23 +250,33 @@ while :; do
         log "$gen training failed, see $dir/train.log"; exit 1
     fi
 
-    # 3. 规范命名（累计 s/d）
+    # 3. 规范命名（累计 s/d）。s/d 是**整条链**的累计值（runs/README.md 第 4 条），
+    #    换架构也一样：新网虽然形状不同、不能热启动，但它吃的语料还是这条链产出的，
+    #    计数就从父代名字里接着加，绝不因为"从零"而归零。
     per=$(grep -o 'step [0-9]*/[0-9]*' "$dir/train.log" | head -1 | sed 's|.*/||')
     samples=$(head -1 "$dir/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
-    prev_s=$(parse_s "$CURRENT"); prev_d=$(parse_d "$CURRENT"); prefix=$(parse_prefix "$CURRENT")
+    prev_s=$(parse_s "$CURRENT"); prev_d=$(parse_d "$CURRENT")
+    if [ "$scratch" -eq 1 ] && [ -n "$PREFIX" ]; then
+        prefix="$PREFIX"
+    else
+        prefix=$(parse_prefix "$CURRENT")
+    fi
     [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$gen cannot derive s/d"; exit 1; }
     # 名字里的 s 是补零的（051872），bash 会把带前导零的字面量当八进制，
     # 于是 $((prev_s + ...)) 直接报 "value too great for base" 并把这一代吞掉。
-    new_s=$((10#$prev_s + EPOCHS * per))
+    new_s=$((10#$prev_s + epochs_this * per))
     new_d=$((10#$prev_d + samples))
     name=$(printf '%s-s%d-d%d.bin' "$prefix" "$new_s" "$new_d")
     mv -f "$dir/candidate.bin" "$dir/models/$name"
     log "$gen trained: $name (val $(grep -o 'val=[0-9.]*' "$dir/train.log" | tail -1))"
 
     # 4. 与上一代对局（512 visits，排行榜口径）
+    #    判据也用自对弈那套搜索形状：模型是在新搜索的语料上训出来的，
+    #    再用"根 32 / 内 16 / 强制首访"的旧尺子量强弱，量的不是它实际的下法。
+    #    形状变了之后，gen_019 及之前的分数属于旧尺子，不能与之后的直接比。
     if ! "$BIN" --mode match --model "$dir/models/$name" --model-b "$CURRENT" \
         --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
-        --ruleset "$RULESET" --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 \
+        --ruleset "$RULESET" --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 $SEARCH_SHAPE \
         > "$dir/arena_vs_parent.log" 2>&1; then
         log "$gen arena failed, see $dir/arena_vs_parent.log"; exit 1
     fi
@@ -225,6 +287,11 @@ while :; do
     #     表是历史底稿，--into 只往上加，重复导入同一份文件不会翻倍。
     #     `--mode match` 把两边标成 "A"/"B"，排行榜按模型名连边，所以名字在这里
     #     换掉；不换的话导入器会当成"对手没有模型文件：A、B"整局丢掉。
+    #
+    #     这张表是**一条链**：每代只和自己上一代下过。所以它的最小二乘解就是逐代增量
+    #     的累加，和 `runs/leaderboard/lineage.md` 是同一个数，不需要分开记。
+    #     反过来说，任何"跳代"的对局（比如为了让新模型连上锚点而打的 A vs 老祖宗）
+    #     都会在链上构成回路，把整段分数拉偏——那种对局不要进这张表。
     mkdir -p runs/eval/v512
     report="runs/eval/v512/$(basename "$dir/models/$name" .bin)__$(basename "$CURRENT" .bin).json"
     if ! write_report "$dir/arena_vs_parent.log" \

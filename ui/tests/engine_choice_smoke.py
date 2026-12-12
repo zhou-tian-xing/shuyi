@@ -5,7 +5,8 @@ The front end and the engine are separate programs; the protocol is the only
 contract and the engine is a path the user configures.  This test drives
 `shuyi.exe --dump-engine` twice:
 
-1. no setting -> discovery, which prefers a CUDA-capable engine;
+1. no setting -> discovery, which prefers a CUDA-capable engine and separately
+   recognises the ONNX front end by `engine=numerith_onnx`;
 2. an explicit setting (`shuyi-ui.ini [engine] path=...`) pointing at a CPU
    engine -> that exact program must win, even when a CUDA build is available.
 
@@ -32,7 +33,8 @@ def dump(binary, ini):
         return None, proc
     lines = out.read_text(encoding="utf-8", errors="replace").splitlines()
     out.unlink(missing_ok=True)
-    parsed = {"probed": {}, "chosen": None, "setting": None, "candidates": None}
+    parsed = {"probed": {}, "chosen": None, "setting": None, "candidates": None,
+              "onnx": []}
     for line in lines:
         if line.startswith("candidates="):
             parsed["candidates"] = int(line.split("=", 1)[1])
@@ -40,6 +42,10 @@ def dump(binary, ini):
             parsed["setting"] = line.split("=", 1)[1]
         elif line.startswith("chosen="):
             parsed["chosen"] = line.split("=", 1)[1]
+        elif line.startswith("onnx "):
+            parts = line.split("\t") if "\t" in line else line.split("    ", 1)
+            if len(parts) == 2:
+                parsed["onnx"].append((parts[0].split(" ", 1)[1], parts[1].strip()))
         elif line.startswith(("cuda", "cpu", "no-reply")):
             parts = line.split("\t") if "\t" in line else line.split("    ", 1)
             if len(parts) == 2:
@@ -79,6 +85,16 @@ def main(argv):
                 problems.append("discovery ignored the CUDA engine")
         print(f"  discovery: {auto['candidates']} candidates, "
               f"chose {Path(auto['chosen']).name if auto['chosen'] else None}")
+
+        # The ONNX front end is a separate binary; when the checkout has one, the
+        # dump must recognise it by its capabilities, not by its file name.
+        onnx_fixture = REPO / "numerith_onnx" / "build" / "numerith_onnx_engine.exe"
+        if onnx_fixture.is_file():
+            kinds = {kind for kind, _ in auto["onnx"]}
+            if "numerith_onnx" not in kinds:
+                problems.append(f"the ONNX engine was not recognised: {auto['onnx']}")
+            else:
+                print(f"  onnx:      {len(auto['onnx'])} candidate(s), recognised")
 
         # 2. explicit setting must win, even against a CUDA engine
         cpu_engine = None

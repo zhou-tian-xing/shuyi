@@ -6,20 +6,29 @@
   python training/ssh.py put local remote [local remote ...]
   python training/ssh.py get remote local
 """
+import codecs
 import os
 import sys
 import time
+from pathlib import Path
 
 import paramiko
 
 # Credentials come from the environment, never from this file: the box and its
 # password change every session, and a password in the repository outlives both.
-HOST = os.environ.get("SHUYI_HOST", "")
-PORT = int(os.environ.get("SHUYI_PORT", "22"))
-USER = os.environ.get("SHUYI_USER", "root")
-PASS = os.environ.get("SHUYI_PASS", "")
-if not HOST or not PASS:
-    raise SystemExit("set SHUYI_HOST and SHUYI_PASS (and SHUYI_PORT if not 22)")
+def connection_settings():
+    config = Path.home() / ".shuyi_env"
+    values = {}
+    if config.is_file():
+        for line in config.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.strip().removeprefix("export ").partition("=")
+            if separator and key.strip().startswith("SHUYI_"):
+                values[key.strip()] = value.strip().strip("'\"")
+    values.update({key: value for key, value in os.environ.items() if key.startswith("SHUYI_")})
+    if not values.get("SHUYI_HOST") or not values.get("SHUYI_PASS"):
+        raise SystemExit("set SHUYI_HOST and SHUYI_PASS in the environment or ~/.shuyi_env")
+    return (values["SHUYI_HOST"], int(values.get("SHUYI_PORT", "22")),
+            values.get("SHUYI_USER", "root"), values["SHUYI_PASS"])
 
 LDPATH = ":".join(
     "/home/vipuser/miniconda3/lib/python3.12/site-packages/nvidia/" + p + "/lib"
@@ -28,34 +37,37 @@ LDPATH = ":".join(
 
 
 def connect(attempts=6):
+    hostname, port, username, password = connection_settings()
     last = None
     for i in range(attempts):
         try:
             cli = paramiko.SSHClient()
             cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            cli.connect(HOST, port=PORT, username=USER, password=PASS, timeout=20,
+            cli.connect(hostname, port=port, username=username, password=password, timeout=20,
                         banner_timeout=30, auth_timeout=30)
             return cli
         except Exception as exc:  # noqa: BLE001 - retry transient banner failures
+            cli.close()
             last = exc
             time.sleep(2 + 2 * i)
     raise last
 
 
-def run(cmd):
-    cli = connect()
-    chan = cli.get_transport().open_session()
-    chan.get_pty()
-    chan.exec_command(cmd)
-    while True:
-        data = chan.recv(65536)
-        if not data:
-            break
-        sys.stdout.write(data.decode("utf-8", "replace"))
-        sys.stdout.flush()
-    rc = chan.recv_exit_status()
-    cli.close()
-    return rc
+def run(cmd, *, attempts=6, timeout=None, pty=True):
+    with connect(attempts=attempts) as cli:
+        with cli.get_transport().open_session() as chan:
+            chan.settimeout(timeout)
+            if pty:
+                chan.get_pty()
+            else:
+                chan.set_combine_stderr(True)
+            chan.exec_command(cmd)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            while data := chan.recv(65536):
+                sys.stdout.write(decoder.decode(data))
+                sys.stdout.flush()
+            sys.stdout.write(decoder.decode(b"", final=True))
+            return chan.recv_exit_status()
 
 
 TEXT_SUFFIXES = (".sh", ".py", ".md", ".txt", ".csv", ".ini", ".cmake")

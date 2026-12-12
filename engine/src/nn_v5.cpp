@@ -32,6 +32,10 @@ constexpr int kValuePoolsFive = 5;
 constexpr std::uint32_t kFlagScoreHead = 1u << 0;
 constexpr std::uint32_t kFlagOwnership = 1u << 1;
 constexpr std::uint8_t kKindNbt = 0;
+// A bottleneck whose forward keeps the bottleneck activation as an inner
+// residual.  The weights are the same four convolutions as kKindNbt (their
+// BatchNorm folded in), so only the forward pass differs.
+constexpr std::uint8_t kKindNbtNested = 1;
 constexpr std::uint8_t kKindAttention = 2;
 constexpr std::uint8_t kFeatureVersion = 1;
 constexpr int kHeaderSize = 48;
@@ -226,7 +230,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     for (int index = 0; index < static_cast<int>(blocks); ++index) {
         const std::uint8_t kind = static_cast<std::uint8_t>((kindBits >> (2 * index)) & 0b11);
         kinds_.push_back(kind);
-        if (kind == kKindNbt) {
+        if (kind == kKindNbt || kind == kKindNbtNested) {
             nbtIndex_.push_back(static_cast<int>(nbt_.size()));
             attnIndex_.push_back(-1);
             nbt_.emplace_back();
@@ -256,7 +260,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(stemGlobalW_, static_cast<std::size_t>(C) * globals_);
     readFloats(stemGlobalB_, C);
     for (int index = 0; index < static_cast<int>(blocks); ++index) {
-        if (kinds_[index] == kKindNbt) {
+        if (kinds_[index] == kKindNbt || kinds_[index] == kKindNbtNested) {
             NbtBlock& block = nbt_[nbtIndex_[index]];
             readFloats(block.downW, static_cast<std::size_t>(M) * C);
             readFloats(block.downB, M);
@@ -424,18 +428,26 @@ void NbtftNet::trunkFeaturesLocked(const float* planes, const float* globals, fl
     }
 
     for (int index = 0; index < blockCount(); ++index) {
-        if (kinds_[index] == kKindNbt) {
+        if (kinds_[index] == kKindNbt || kinds_[index] == kKindNbtNested) {
             const NbtBlock& block = nbt_[nbtIndex_[index]];
+            const bool nested = kinds_[index] == kKindNbtNested;
             // Mish on the block input (pre-activation), then down, two 3x3, up.
             for (int i = 0; i < C * kPlane; ++i) s.b[i] = mish(s.a[i]);
             s.head.resize(static_cast<std::size_t>(M) * kPlane);
-            conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), s.head.data());
-            for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
+            s.mid.resize(static_cast<std::size_t>(M) * kPlane);
+            // `mid` keeps the bottleneck activation, which is what the nested
+            // variant adds back before the up-projection.
+            float* down = nested ? s.mid.data() : s.head.data();
+            conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), down);
+            for (int i = 0; i < M * kPlane; ++i) down[i] = mish(down[i]);
             s.c.resize(static_cast<std::size_t>(M) * kPlane);
-            convKxK(s, s.head.data(), M, M, 3, block.conv1W.data(), block.conv1B.data(), s.c.data());
+            convKxK(s, down, M, M, 3, block.conv1W.data(), block.conv1B.data(), s.c.data());
             for (int i = 0; i < M * kPlane; ++i) s.c[i] = mish(s.c[i]);
             convKxK(s, s.c.data(), M, M, 3, block.conv2W.data(), block.conv2B.data(), s.head.data());
             for (int i = 0; i < M * kPlane; ++i) s.head[i] = mish(s.head[i]);
+            if (nested) {
+                for (int i = 0; i < M * kPlane; ++i) s.head[i] += s.mid[i];
+            }
             conv1x1(s.head.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
             for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
         } else {

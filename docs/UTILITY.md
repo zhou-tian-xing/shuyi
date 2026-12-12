@@ -6,8 +6,8 @@
 
 | `search.utility` | Q 是什么 | 探索常数 | 出处 |
 | --- | --- | --- | --- |
-| `winloss` | 胜率，[0,1] | `search.cpuct`（1.7） | 本引擎原来的做法 |
-| `score` | 评分头的目差 / `score.scale` | `search.score_cpuct`（0.25） | numerith_onnx 那条路线 |
+| `winloss` | 胜率，[0,1] | `search.cpuct` | 本引擎原来的做法 |
+| `score` | 评分头的目差 / `score.scale` | `search.score_cpuct` | numerith_onnx 那条路线 |
 | `mixed` | 两项加权和，[0,1] | `search.cpuct` | **默认**，KataGo 的形状 |
 
 `mixed` 的定义（`engine/src/mcts.cpp::edgeUtility`）：
@@ -17,7 +17,24 @@ u = ( W·胜率  +  S·(0.5 + 0.5·tanh(目差 / score_scale)) ) / (W + S)
 ```
 
 除以 `W + S` 是为了让 u 始终落在 [0,1]：这样 `search.cpuct` 在 `winloss` 和
-`mixed` 下是同一个意思，不用为两种单位记两个常数。
+`mixed` 下量纲一致。它取多少是实测问题，不是从单位推出来的。
+
+## cpuct 取多少
+
+同一模型、128 visits、400 局、只差 cpuct（`--mode match`）：
+
+| 对比 | 比分 | A 侧得分 | 局数 |
+| --- | --- | ---: | ---: |
+| 0.25 vs 1.5 | 241 : 159 | 0.6025（4.2σ，约 +72 ELO） | 400 |
+| 0.25 vs 0.75 | 24 : 16 | 0.600 | 40 |
+| 1.5 vs 10 | 15 : 5 | 0.750 | 20 |
+
+访问加权深度在 0.75~10 之间完全平坦（3.03~3.07，最大深度 17~20），0.25 是 3.23，
+熵也从 1.33 降到 1.12——所以 cpuct 调的是“价值与先验怎么权衡”，不是“搜多深”。
+
+**0.25 因此是引擎（`config/shuyi.cfg`）和自对弈链条的默认值。** `score` 那条线
+单独留一个 `search.score_cpuct`，只是为了让两条路线能各自调；它没有“必须等于
+某个值”的意思，也没有“只能在目差单位下用”的意思。
 
 ## 为什么默认是 mixed 而不是 winloss
 

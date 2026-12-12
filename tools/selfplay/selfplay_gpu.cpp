@@ -129,6 +129,84 @@ struct Tree {
         terminal.push_back(0);
         return index;
     }
+
+    // The corrected self-play path keeps the PUCT counts alongside the edge statistics.
+    void promote(int child, bool keepVisits) {
+        const int base = keepVisits ? 0 : nodeVisits[child];
+        std::vector<int> remap(nodes.size(), -1);
+        std::vector<Node> nn;
+        std::vector<int> nf, nc, nv;
+        std::vector<std::uint8_t> nt;
+        std::vector<Edge> ne;
+        std::vector<Move> nm;
+        std::vector<int> stack{child};
+        remap[child] = 0;
+        nn.push_back(nodes[child]);
+        nf.push_back(0);
+        nc.push_back(0);
+        nv.push_back(0);
+        nt.push_back(terminal[child]);
+        while (!stack.empty()) {
+            const int old = stack.back();
+            stack.pop_back();
+            const int nw = remap[old];
+            nf[static_cast<std::size_t>(nw)] = static_cast<int>(ne.size());
+            const int begin = firstEdge[old];
+            const int end = begin + edgeCount[old];
+            for (int i = begin; i < end; ++i) {
+                Edge edge = edges[i];
+                const int oldChild = edge.child;
+                if (oldChild >= 0) {
+                    if (remap[oldChild] < 0) {
+                        remap[oldChild] = static_cast<int>(nn.size());
+                        nn.push_back(nodes[oldChild]);
+                        nf.push_back(0);
+                        nc.push_back(0);
+                        nv.push_back(0);
+                        nt.push_back(terminal[oldChild]);
+                        stack.push_back(oldChild);
+                    }
+                    edge.child = remap[oldChild];
+                }
+                ne.push_back(edge);
+                nm.push_back(move[i]);
+            }
+            nc[static_cast<std::size_t>(nw)] = static_cast<int>(ne.size()) - nf[nw];
+        }
+        for (std::size_t old = 0; old < remap.size(); ++old) {
+            const int nw = remap[old];
+            if (nw >= 0) nv[static_cast<std::size_t>(nw)] = std::max(0, nodeVisits[old] - base);
+        }
+        nodes = std::move(nn);
+        firstEdge = std::move(nf);
+        edgeCount = std::move(nc);
+        nodeVisits = std::move(nv);
+        terminal = std::move(nt);
+        edges = std::move(ne);
+        move = std::move(nm);
+    }
+
+    void replaceEdges(int node, const std::vector<Move>& legal,
+                      const std::vector<std::pair<float, int>>& ranked,
+                      const std::vector<float>& priors) {
+        const int begin = firstEdge[node];
+        const int end = begin + edgeCount[node];
+        firstEdge[node] = static_cast<int>(edges.size());
+        edgeCount[node] = static_cast<int>(ranked.size());
+        for (std::size_t k = 0; k < ranked.size(); ++k) {
+            const Move candidate = legal[ranked[k].second];
+            Edge edge;
+            for (int e = begin; e < end; ++e) {
+                if (move[e].cell == candidate.cell && move[e].number == candidate.number) {
+                    edge = edges[e];
+                    break;
+                }
+            }
+            edge.prior = priors[k];
+            edges.push_back(edge);
+            move.push_back(candidate);
+        }
+    }
 };
 
 struct Options {
@@ -139,6 +217,16 @@ struct Options {
     int visitsB = 0; // 0 = same as `visits`; otherwise side B gets its own budget
     int rootK = 32;   // 0 = no truncation at the root (full width)
     int topK = 16;    // 0 = no truncation inside the tree
+    // 未试过的走法原来给一个压过一切的分数（见 descend 里的 1e9），于是搜索必须把
+    // 每个候选各试一次才轮得到比较：128 次访问、32 个根候选，前 32 次（25%）就被
+    // 平均分掉了。打开这个开关后，未试过的走法按"跟当前局面一样好"算，只留正常的
+    // 探索项，搜索可以把访问集中在有希望的分支上，宽度也就变成访问数的函数。
+    // 默认关着，是为了让历史对局和现在可比；`--root-k 0 --top-k 0` 一起用才是完整
+    // 的"宽度由访问决定"。
+    bool noForcedFirst = false;
+    // 按先验质量剪枝（0 = 关，用 root-k/top-k 的按个数剪枝）。0.95 = 只保留累计先验
+    // 达到 95% 的那些走法，宽度随网络的把握变化。
+    double priorMass = 0.0;
     int opening = 2;
     int tempMoves = 12;
     int chunk = 1024;
@@ -149,6 +237,7 @@ struct Options {
     // CPU walks the trees; two groups overlap those halves across threads.
     int groups = 1;
     bool stats = false;      // per-phase timing of a tick
+    bool depthStats = false; // 访问加权深度，用来说明搜索到底铺开还是钻深
     Ruleset ruleset = kDefaultRuleset;
     double temperature = 1.0;
     double oneplyTemperature = 0.05; // used when --oneply-temp-scale is 0
@@ -166,12 +255,19 @@ struct Options {
     double utilityScale = 3.0;         // points at which tanh(margin/scale) = 0.76
     // `--mode match` 可以让 B 侧单独用一套效用。引擎的 `search.utility` 是启动
     // 配置，所以“混合 vs 纯目差”这种比较只能在同一个进程里按边给参数：两边本来
-    // 就是同一份搜索代码，差别只有 edgeUtility 和 cpuct，而 cpuct 必须跟着 Q 的
-    // 量级走（score 模式的 Q 是目差/scale，用 1.5 会把访问摊平）。空/负数 = 与 A 相同。
+    // 就是同一份搜索代码，差别只有 edgeUtility 和 cpuct。cpuct 取 0.25 是实测
+    // 出来的（见 docs/UTILITY.md），不是从 Q 的单位推出来的；B 侧仍可单独覆盖。
+    // 空/负数 = 与 A 相同。
     std::string utilityB;              // winloss | mixed | score (empty = same as A)
     double utilityScoreB = -1.0;       // <0 = same as A
     double utilityScaleB = 0.0;        // <=0 = same as A
     double cpuctB = 0.0;               // <=0 = same as A
+    // B 侧的搜索形状：用来在同一局对局里比"两种搜索"，而不是比两个模型。
+    int rootKB = -1;                   // <0 = same as A
+    int topKB = -1;                    // <0 = same as A
+    bool noForcedFirstB = false;       // A 打开时才需要它
+    bool forcedFirstB = false;         // B 显式回到旧行为（A 打开 noForcedFirst 时用）
+    double priorMassB = -1.0;          // <0 = same as A
     // Per-generation A for self-play.  A game played at A teaches the network
     // what a game at that A looks like; relabelling a game played at 0.5 can
     // only fake the other points.  A group takes one value each (a group shares
@@ -184,6 +280,31 @@ struct Options {
     // distribution of those rows across positions changes.
     double surpriseWeight = 0.5;
     double surpriseCap = 6.0;  // no single position may become this many rows
+    // ---- 两档搜索（仿 KataGo 的 playout cap randomization）----
+    // 每个局面先按概率定预算：`full-prob` 的概率做满算（`full-visits`）并**写进语料**，
+    // 其余只做快算（`fast-visits`）把棋走下去，**快算的局面不写**。这样语料里每一行都
+    // 来自一次满算，而棋局本身仍然便宜：平均每手 0.25*800+0.75*100 = 275 次，比现在
+    // 固定 512 便宜近一倍，满算的局面还比 512 强。
+    //
+    // `full-visits = 0` 就是关掉：老行为（每步 `--visits`，每个局面都写）。
+    int fullVisits = 0;
+    int fastVisits = 100;
+    double fullProb = 0.25;
+    // 诊断用：关掉树复用（每手都从当前局面重新建树）。只为 A/B 出语料时可能造成的
+    // 目标变宽，不是生产配置。
+    bool noReuse = false;
+    bool refreshReusedRoot = false;
+    // 胜负已分之后降档：连续 `decided-window` 手的胜率都偏在一端
+    //（|v-0.5| > 0.5-decided-winrate）就算分出胜负，此后满算比例降到
+    // `decided-full-prob`，快算预算降到 `decided-visits`。一盘棋的后半段往往早就
+    // 没有信息量，继续给它 512 次访问是纯烧显卡。
+    int decidedWindow = 5;
+    double decidedWinRate = 0.05;
+    double decidedFullProb = 0.05;
+    int decidedVisits = 50;
+    // 很小概率走一手"非常规分支"（不选访问最多的那一手），并让下一个局面强制满算，
+    // 好让少见分支也能产出目标，而不是所有对局都沿着同一条主变。
+    double oddProb = 0.025;
     std::uint64_t seed = 20261122;
     std::string model;
     std::string modelB;
@@ -226,7 +347,14 @@ void usage() {
         << "  --batch-games N      games evaluated per CUDA call\n"
         << "  --visits N           simulations per move (selfplay/match)\n"
         << "  --root-k N           root candidates kept, 0 = all legal moves\n"
+        << "  --refresh-reused-root  keep PUCT counts and widen promoted roots in self-play\n"
         << "  --top-k N            interior candidates kept, 0 = all legal moves\n"
+        << "  --root-k-b N / --top-k-b N   side B's own width (match)\n"
+        << "  --no-forced-first[-b]  score an untried move as no better than the position\n"
+        << "                       it is in, instead of forcing one visit on every\n"
+        << "                       candidate; pair with --root-k 0 --top-k 0\n"
+        << "  --prior-mass F       keep the smallest set of moves covering F of the prior\n"
+        << "                       mass (0.95 = 95%), instead of the --root-k/--top-k counts\n"
         << "  --komi X             points added to Red's raw score\n"
         << "  --opening N          random opening plies\n"
         << "  --temp T / --temp-moves N   self-play temperature schedule\n"
@@ -237,6 +365,14 @@ void usage() {
         << "  --utility-b M / --utility-score-b F / --utility-scale-b S / --cpuct-b C\n"
         << "                       side B's own set in --mode match (default: A's)\n"
         << "  --surprise-weight W  share of the write budget spread by policy surprise\n"
+        << "  --full-visits N / --fast-visits N / --full-prob F\n"
+        << "                       two-tier search: with probability F a position gets N full\n"
+        << "                       visits and is written; otherwise it gets only the fast\n"
+        << "                       budget and is NOT written (full-visits 0 = off, old mode)\n"
+        << "  --decided-window K / --decided-winrate F / --decided-full-prob P / --decided-visits N\n"
+        << "                       once |P(win)-0.5| > 0.5-F for K plies, lower both tiers\n"
+        << "  --odd-prob P         chance of playing a non-best root move and forcing a\n"
+        << "                       full search on the position it leads to (default 0.025)\n"
         << "                       (0 = one row per position, 0.5 = KataGo default)\n"
         << "  --oneply-temp T      softmax temperature for oneply targets\n"
         << "  --chunk N            positions per CUDA call inside one batch\n"
@@ -284,6 +420,20 @@ bool parse(int argc, char** argv, Options& o) {
             o.rootK = std::max(0, std::stoi(next("--root-k")));
         } else if (arg == "--top-k") {
             o.topK = std::max(0, std::stoi(next("--top-k")));
+        } else if (arg == "--root-k-b") {
+            o.rootKB = std::max(0, std::stoi(next("--root-k-b")));
+        } else if (arg == "--top-k-b") {
+            o.topKB = std::max(0, std::stoi(next("--top-k-b")));
+        } else if (arg == "--no-forced-first") {
+            o.noForcedFirst = true;
+        } else if (arg == "--prior-mass") {
+            o.priorMass = std::stod(next("--prior-mass"));
+        } else if (arg == "--prior-mass-b") {
+            o.priorMassB = std::stod(next("--prior-mass-b"));
+        } else if (arg == "--no-forced-first-b") {
+            o.noForcedFirstB = true;
+        } else if (arg == "--forced-first-b") {
+            o.forcedFirstB = true;
         } else if (arg == "--opening") {
             o.opening = std::max(0, std::stoi(next("--opening")));
         } else if (arg == "--temp-moves") {
@@ -295,6 +445,8 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (arg == "--stats") {
             o.stats = true;
+        } else if (arg == "--depth-stats") {
+            o.depthStats = true;
         } else if (arg == "--threads") {
             o.threads = std::max(1, std::stoi(next("--threads")));
         } else if (arg == "--groups") {
@@ -312,6 +464,26 @@ bool parse(int argc, char** argv, Options& o) {
             o.noise = std::stod(next("--noise"));
         } else if (arg == "--surprise-weight") {
             o.surpriseWeight = std::stod(next("--surprise-weight"));
+        } else if (arg == "--full-visits") {
+            o.fullVisits = std::max(0, std::stoi(next("--full-visits")));
+        } else if (arg == "--fast-visits") {
+            o.fastVisits = std::max(1, std::stoi(next("--fast-visits")));
+        } else if (arg == "--full-prob") {
+            o.fullProb = std::clamp(std::stod(next("--full-prob")), 0.0, 1.0);
+        } else if (arg == "--no-reuse") {
+            o.noReuse = true;
+        } else if (arg == "--refresh-reused-root") {
+            o.refreshReusedRoot = true;
+        } else if (arg == "--decided-window") {
+            o.decidedWindow = std::clamp(std::stoi(next("--decided-window")), 1, 32);
+        } else if (arg == "--decided-winrate") {
+            o.decidedWinRate = std::clamp(std::stod(next("--decided-winrate")), 0.0, 0.5);
+        } else if (arg == "--decided-full-prob") {
+            o.decidedFullProb = std::clamp(std::stod(next("--decided-full-prob")), 0.0, 1.0);
+        } else if (arg == "--decided-visits") {
+            o.decidedVisits = std::max(1, std::stoi(next("--decided-visits")));
+        } else if (arg == "--odd-prob") {
+            o.oddProb = std::clamp(std::stod(next("--odd-prob")), 0.0, 1.0);
         } else if (arg == "--dirichlet") {
             o.dirichlet = std::stod(next("--dirichlet"));
         } else if (arg == "--utility") {
@@ -375,12 +547,16 @@ bool parse(int argc, char** argv, Options& o) {
             return false;
         }
     }
-    if (o.model.empty() && o.mode != "random") {
+    if (o.model.empty() && o.mode != "random" && o.mode != "searchcheck") {
         std::cerr << "--model is required\n";
         return false;
     }
     if (o.mode == "match" && o.modelB.empty()) {
         std::cerr << "--model-b is required for --mode match\n";
+        return false;
+    }
+    if (o.refreshReusedRoot && (o.mode != "selfplay" || o.noReuse)) {
+        std::cerr << "--refresh-reused-root requires self-play with tree reuse\n";
         return false;
     }
     return true;
@@ -746,6 +922,19 @@ std::int8_t clampScoreByte(int score) {
     return static_cast<std::int8_t>(score);
 }
 
+// 分块落盘的名字：shard_000.bin -> shard_000.part003.bin。每一块都是一个完整、可独立
+// 读取的分片，所以进程被杀、机器重启时，已经下完的棋不会跟着内存一起消失。
+std::string partPath(const std::string& out, int index) {
+    std::string base = out;
+    const std::string ext = ".bin";
+    if (base.size() > ext.size() && base.compare(base.size() - ext.size(), ext.size(), ext) == 0) {
+        base.resize(base.size() - ext.size());
+    }
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), ".part%03d.bin", index);
+    return base + suffix;
+}
+
 bool writeShard(const std::string& path, const std::vector<Sample>& samples, Ruleset ruleset) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
@@ -909,6 +1098,19 @@ struct Search {
     // against it has an absolute number that does not move when other models do.
     bool randomSide[2] = {false, false};
     int net = 0;
+    // ---- 两档搜索的每步状态（`--full-visits 0` 时都不用）----
+    int budget = 0;          // 本步要 tick 几次
+    int ticksDone = 0;       // 本步已经 tick 了几次
+    int haveAtMove = 0;      // 本步开始时根已有的访问数（诊断用）
+    // 诊断：每个写进语料的行 (ply, 本步开始时已有的访问, 写目标时的总访问, 有访问的走法数)
+    std::vector<std::array<float, 4>> dbg;
+    bool budgetFull = false; // 本步是否满算（只有满算的局面写进语料）
+    bool forceFull = false;  // 上一步走了非常规分支，本步强制满算
+    // 最近几手的 |根胜率-0.5|，用来判"胜负已分"。
+    double recent[16] = {};
+    int recentCount = 0;
+    int recentNext = 0;
+    bool decided = false;
 };
 
 struct Scratch {
@@ -942,13 +1144,38 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
         const int begin = tree.firstEdge[node];
         const int end = begin + tree.edgeCount[node];
         const double sqrtN = std::sqrt(static_cast<double>(tree.nodeVisits[node]) + 1.0);
+        // 打开 noForcedFirst 时，未试过的走法用"这个局面自己的价值"当 Q，而不是一个
+        // 压过一切的常数。nodeQ 就是该节点所有已访问边的访问加权均值（边里存的是
+        // 父节点视角的价值），取不到时退回 0.5。
+        double nodeQ = 0.5;
+        bool haveNodeQ = false;
         int bestEdge = -1;
         double bestScore = -1e300;
         for (int e = begin; e < end; ++e) {
             const Edge& edge = tree.edges[e];
             double score;
-            if (edge.child < 0) {
-                score = 1e9 + edge.prior; // first-visit urgency, in prior order
+            if (edge.child < 0 || edge.visits <= 0.0f) {
+                if (!o.noForcedFirst) {
+                    // 旧行为：未展开的孩子排在最前，按先验顺序各拿一次访问。
+                    if (edge.child < 0) {
+                        score = 1e9 + edge.prior;
+                    } else {
+                        score = edgeUtility(edge, o) +
+                                o.cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
+                    }
+                } else {
+                    if (!haveNodeQ) {
+                        double sumValue = 0.0;
+                        double sumVisits = 0.0;
+                        for (int k = begin; k < end; ++k) {
+                            sumValue += tree.edges[k].value;
+                            sumVisits += tree.edges[k].visits;
+                        }
+                        nodeQ = sumVisits > 0.0 ? sumValue / sumVisits : 0.5;
+                        haveNodeQ = true;
+                    }
+                    score = nodeQ + o.cpuct * edge.prior * sqrtN;
+                }
             } else {
                 const double q = edgeUtility(edge, o);
                 score = q + o.cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
@@ -975,6 +1202,113 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
     }
 }
 
+bool needsRootRefresh(const Tree& tree, const Options& o) {
+    return o.refreshReusedRoot && o.priorMass == 0.0 && o.topK > 0 &&
+           (o.rootK == 0 || o.rootK > o.topK) && tree.edgeCount[0] == o.topK;
+}
+
+void expand(Search& g, const Options& o, int leaf, const float* logits, bool refresh = false) {
+    static thread_local std::vector<Move> tlsMoves;
+    static thread_local std::vector<std::pair<float, int>> tlsRanked;
+    static thread_local std::vector<float> tlsPriors;
+    static thread_local std::vector<double> tlsNz;
+    static thread_local std::array<bool, kMoves> inherited;
+    Tree& tree = g.tree;
+    const Node& state = tree.nodes[leaf];
+    legalMoves(state, tlsMoves, o.ruleset);
+    if (tlsMoves.empty()) {
+        // Blocked: the rules force a pass, which is the only move.
+        tlsMoves.emplace_back(kPassCell, kPassNumber);
+    }
+    // 剪枝方式：两种，互斥。
+    //   1) 按个数：root-k / top-k（历史配方，0 = 不截断）。
+    //   2) 按先验质量：prior-mass，取最小的、累计先验达到这个比例的那几个
+    //      走法（例如 0.95 = 覆盖 95% 先验）。棋盘上可落子点有 81 × 数字
+    //      那么多，固定 16 个要么太宽要么砍掉对的；按质量取，宽度跟着网络
+    //      的把握自己变，同样的访问数就能钻得更深。
+    if (refresh) {
+        inherited.fill(false);
+        const int begin = tree.firstEdge[0];
+        const int end = begin + tree.edgeCount[0];
+        for (int e = begin; e < end; ++e) {
+            const Move move = tree.move[e];
+            if (!isPass(move)) inherited[move.cell * kNumbers + move.number - 1] = true;
+        }
+    }
+    const int limit = leaf == 0 ? o.rootK : o.topK;
+    const double mass = o.priorMass;
+    int keep;
+    if (mass > 0.0) {
+        keep = static_cast<int>(tlsMoves.size());
+    } else {
+        keep = limit <= 0 ? static_cast<int>(tlsMoves.size())
+                          : std::min<int>(limit, static_cast<int>(tlsMoves.size()));
+    }
+    tlsRanked.clear();
+    tlsRanked.reserve(tlsMoves.size());
+    for (std::size_t m = 0; m < tlsMoves.size(); ++m) {
+        const Move move = tlsMoves[m];
+        const float logit = isPass(move) ? 0.0f : logits[move.cell * kNumbers + move.number - 1];
+        tlsRanked.emplace_back(logit, static_cast<int>(m));
+    }
+    if (mass > 0.0 && tlsMoves.size() > 1) {
+        std::sort(tlsRanked.begin(), tlsRanked.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        double maxLogit = tlsRanked.front().first;
+        double total = 0.0;
+        for (const auto& item : tlsRanked) total += std::exp(item.first - maxLogit);
+        if (total > 0.0) {
+            double cumulative = 0.0;
+            int needed = 0;
+            for (const auto& item : tlsRanked) {
+                cumulative += std::exp(item.first - maxLogit);
+                ++needed;
+                if (cumulative >= mass * total) break;
+            }
+            keep = std::max(1, needed);
+            if (keep < static_cast<int>(tlsRanked.size())) {
+                tlsRanked.resize(static_cast<std::size_t>(keep));
+            }
+        }
+    } else if (keep < static_cast<int>(tlsRanked.size())) {
+        const auto isInherited = [&](int index) {
+            const Move move = tlsMoves[index];
+            return !isPass(move) && inherited[move.cell * kNumbers + move.number - 1];
+        };
+        std::partial_sort(tlsRanked.begin(), tlsRanked.begin() + keep, tlsRanked.end(),
+                          [&](const auto& a, const auto& b) {
+                              if (refresh && isInherited(a.second) != isInherited(b.second)) {
+                                  return isInherited(a.second);
+                              }
+                              return a.first > b.first;
+                          });
+        tlsRanked.resize(keep);
+    }
+    tlsPriors.assign(tlsRanked.size(), 0.0f);
+    float maxLogit = -1e30f;
+    for (const auto& item : tlsRanked) maxLogit = std::max(maxLogit, item.first);
+    double sum = 0.0;
+    for (std::size_t k = 0; k < tlsRanked.size(); ++k) {
+        tlsPriors[k] = std::exp(tlsRanked[k].first - maxLogit);
+        sum += tlsPriors[k];
+    }
+    for (float& p : tlsPriors) p = static_cast<float>(p / sum);
+    if (leaf == 0 && o.noise > 0.0 && tlsPriors.size() > 1) {
+        std::gamma_distribution<double> gamma(o.dirichlet, 1.0);
+        tlsNz.assign(tlsPriors.size(), 0.0);
+        double total = 0.0;
+        for (double& z : tlsNz) {
+            z = gamma(g.rng);
+            total += z;
+        }
+        for (std::size_t k = 0; k < tlsPriors.size(); ++k) {
+            tlsPriors[k] = static_cast<float>((1.0 - o.noise) * tlsPriors[k] +
+                                             o.noise * (tlsNz[k] / total));
+        }
+    }
+    tree.replaceEdges(leaf, tlsMoves, tlsRanked, tlsPriors);
+}
+
 // One simulation per game: descend, one batched CUDA call for the whole tick,
 // then expand and back up.
 struct TickTiming {
@@ -985,7 +1319,7 @@ struct TickTiming {
 };
 
 void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<int>& active,
-          Scratch& s, const Options& o, TickTiming* timing = nullptr) {
+          Scratch& s, const Options& o, TickTiming* timing = nullptr, bool refreshRoots = false) {
     const int n = static_cast<int>(active.size());
     if (n == 0) return;
     const auto t0 = std::chrono::steady_clock::now();
@@ -999,7 +1333,11 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int i = 0; i < n; ++i) {
-        descend(games[active[i]].tree, o, s.paths[i], s.leaf[i]);
+        if (refreshRoots) {
+            s.leaf[i] = 0;
+        } else {
+            descend(games[active[i]].tree, o, s.paths[i], s.leaf[i]);
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     s.logits.assign(static_cast<std::size_t>(n) * kNnPolicy, 0.0f);
@@ -1036,12 +1374,6 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int i = 0; i < n; ++i) {
-        // Per-thread scratch: the expansion sort/softmax buffers must not be
-        // shared between games running in parallel.
-        static thread_local std::vector<Move> tlsMoves;
-        static thread_local std::vector<std::pair<float, int>> tlsRanked;
-        static thread_local std::vector<float> tlsPriors;
-        static thread_local std::vector<double> tlsNz;
         Search& g = games[active[i]];
         Tree& tree = g.tree;
         const int leaf = s.leaf[i];
@@ -1054,65 +1386,12 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         } else {
             leafValue = s.values[i];
             leafMargin = s.scores[i];
-            if (tree.edgeCount[leaf] == 0) {
-                legalMoves(state, tlsMoves, o.ruleset);
-                if (tlsMoves.empty()) {
-                    // Blocked: the rules force a pass, which is the only move.
-                    tlsMoves.emplace_back(kPassCell, kPassNumber);
-                }
-                {
-                    const int limit = leaf == 0 ? o.rootK : o.topK;
-                    const int keep =
-                        limit <= 0 ? static_cast<int>(tlsMoves.size())
-                                   : std::min<int>(limit, static_cast<int>(tlsMoves.size()));
-                    tlsRanked.clear();
-                    tlsRanked.reserve(tlsMoves.size());
-                    for (std::size_t m = 0; m < tlsMoves.size(); ++m) {
-                        const int index = tlsMoves[m].cell * kNumbers + (tlsMoves[m].number - 1);
-                        tlsRanked.push_back(
-                            {s.logits[static_cast<std::size_t>(i) * kNnPolicy + index],
-                             static_cast<int>(m)});
-                    }
-                    if (keep < static_cast<int>(tlsRanked.size())) {
-                        std::partial_sort(tlsRanked.begin(), tlsRanked.begin() + keep, tlsRanked.end(),
-                                          [](const auto& a, const auto& b) {
-                                              return a.first > b.first;
-                                          });
-                        tlsRanked.resize(keep);
-                    }
-                    tlsPriors.assign(tlsRanked.size(), 0.0f);
-                    float maxLogit = -1e30f;
-                    for (const auto& item : tlsRanked) maxLogit = std::max(maxLogit, item.first);
-                    double sum = 0.0;
-                    for (std::size_t k = 0; k < tlsRanked.size(); ++k) {
-                        tlsPriors[k] = std::exp(tlsRanked[k].first - maxLogit);
-                        sum += tlsPriors[k];
-                    }
-                    for (float& p : tlsPriors) p = static_cast<float>(p / sum);
-                    if (leaf == 0 && o.noise > 0.0 && tlsPriors.size() > 1) {
-                        std::gamma_distribution<double> gamma(o.dirichlet, 1.0);
-                        tlsNz.assign(tlsPriors.size(), 0.0);
-                        double total = 0.0;
-                        for (double& z : tlsNz) {
-                            z = gamma(g.rng);
-                            total += z;
-                        }
-                        for (std::size_t k = 0; k < tlsPriors.size(); ++k) {
-                            tlsPriors[k] = static_cast<float>((1.0 - o.noise) * tlsPriors[k] +
-                                                             o.noise * (tlsNz[k] / total));
-                        }
-                    }
-                    tree.firstEdge[leaf] = static_cast<int>(tree.edges.size());
-                    tree.edgeCount[leaf] = static_cast<int>(tlsRanked.size());
-                    for (std::size_t k = 0; k < tlsRanked.size(); ++k) {
-                        Edge edge;
-                        edge.prior = tlsPriors[k];
-                        tree.edges.push_back(edge);
-                        tree.move.push_back(tlsMoves[tlsRanked[k].second]);
-                    }
-                }
+            if (refreshRoots || tree.edgeCount[leaf] == 0) {
+                expand(g, o, leaf, s.logits.data() + static_cast<std::size_t>(i) * kNnPolicy,
+                       refreshRoots);
             }
         }
+        if (refreshRoots) continue; // Widening evaluates priors without adding a visit.
         double v = leafValue;
         double m = leafMargin;
         for (auto it = s.paths[i].rbegin(); it != s.paths[i].rend(); ++it) {
@@ -1135,16 +1414,17 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
     }
 }
 
-// Store the root sample, pick a move, and restart the tree at the child.  The
-// tree is not reused across moves: the values would come from the same net, so
-// reuse is only a speed optimisation, and a fresh tree keeps the bookkeeping
-// honest (and makes colour-alternating matches correct).
+// Store the cumulative root policy, pick a move, and promote its subtree when enabled.
 bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperature) {
     Tree& tree = g.tree;
     const Node& root = tree.nodes[0];
     if (terminalState(root)) return false;
     const int begin = tree.firstEdge[0];
     const int end = begin + tree.edgeCount[0];
+    // 目标用**根节点的累计搜索量**，不是"这一手新增的访问数"（2026-12-10 用户定的）：
+    // 树复用之后，根的边的访问数里本来就有上一手继承下来的部分，那同样是"在这个局面上
+    // 搜过多少次"的证据，减掉它等于把已经付过钱的搜索扔掉。用累计量还有一个直接好处：
+    // 每手不需要再重新攒满一整个预算，目标在只新增很少访问时就已经被历史访问定住了。
     double total = 0.0;
     int bestEdge = -1;
     for (int e = begin; e < end; ++e) {
@@ -1152,6 +1432,30 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         if (bestEdge < 0 || tree.edges[e].visits > tree.edges[bestEdge].visits) bestEdge = e;
     }
     if (bestEdge < 0 || total <= 0.0) return false;
+
+    // 根的胜率（走子方视角）。满算时写进目标；任何预算下都用来判"胜负已分"。
+    // 这里用累计访问加权（继承来的评估也是同一个根的子节点评估，仍然是有效的证据）。
+    double valueSum = 0.0;
+    for (int e = begin; e < end; ++e) valueSum += tree.edges[e].value;
+    const double rootValue = std::clamp(valueSum / total, 0.0, 1.0);
+
+    // 胜负已分：连续 decided-window 手的胜率都偏在一端就算完了。用"离五五开有多远"
+    // 而不是"谁在赢"，是因为走子方每手交替，同一个已定的局面在两边看都是偏离 0.5。
+    g.recent[g.recentNext] = std::fabs(rootValue - 0.5);
+    g.recentNext = (g.recentNext + 1) % 16;
+    if (g.recentCount < 16) ++g.recentCount;
+    if (!g.decided && g.recentCount >= o.decidedWindow) {
+        bool all = true;
+        for (int i = 0; i < o.decidedWindow; ++i) {
+            int idx = (g.recentNext - 1 - i) % 16;
+            if (idx < 0) idx += 16;
+            if (g.recent[idx] < 0.5 - o.decidedWinRate) {
+                all = false;
+                break;
+            }
+        }
+        if (all) g.decided = true;
+    }
 
     // A forced pass has no policy entry, so it is not a training position.
     const bool passOnly = end - begin == 1 && isPass(tree.move[begin]);
@@ -1162,17 +1466,11 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         out.hand = root.rem;
         out.ply = root.ply;
         out.game = 0;
-        double valueSum = 0.0;
         for (int e = begin; e < end; ++e) {
             out.policy[tree.move[e].cell * kNumbers + (tree.move[e].number - 1)] =
                 static_cast<float>(tree.edges[e].visits / total);
-            // edge.value accumulates the child's win probability from this node's
-            // point of view, so the visit-weighted mean is the root's own estimate.
-            valueSum += tree.edges[e].value;
         }
-        const double rootValue = valueSum / total;
-        out.rootValue = static_cast<float>(
-            rootValue < 0.0 ? 0.0 : (rootValue > 1.0 ? 1.0 : rootValue));
+        out.rootValue = static_cast<float>(rootValue);
         // KL(target || prior) over the root's expanded moves.  The prior already
         // carries the Dirichlet noise, which is the quantity KataGo weights by.
         double surprise = 0.0;
@@ -1184,14 +1482,35 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         }
         out.surprise = static_cast<float>(surprise < 0.0 ? 0.0 : surprise);
         g.samples.push_back(out);
+        int touched = 0;
+        for (int e = begin; e < end; ++e) {
+            if (tree.edges[e].visits > 0.0) ++touched;
+        }
+        g.dbg.push_back({static_cast<float>(root.ply), static_cast<float>(g.haveAtMove),
+                         static_cast<float>(total), static_cast<float>(touched)});
     }
 
     int chosen = bestEdge;
+    bool oddBranch = false;
     if (g.randomSide[root.side]) {
         // Uniform over the expanded root moves.  The search still ran (its
         // edges have to exist), but its opinion is thrown away.
         std::uniform_int_distribution<int> pick(begin, end - 1);
         chosen = pick(g.rng);
+    } else if (o.fullVisits > 0 && o.oddProb > 0.0 && !g.decided && end - begin >= 2 &&
+               std::uniform_real_distribution<double>(0.0, 1.0)(g.rng) < o.oddProb) {
+        // 非常规分支：在"不是访问最多"的那些走法里均匀挑一手（包括零访问的），
+        // 下一个局面强制满算——这样少见的走法也有目标，而不是所有对局都沿同一条主变。
+        std::vector<int> others;
+        others.reserve(static_cast<std::size_t>(end - begin));
+        for (int e = begin; e < end; ++e) {
+            if (e != bestEdge && !isPass(tree.move[e])) others.push_back(e);
+        }
+        if (!others.empty()) {
+            std::uniform_int_distribution<int> pick(0, static_cast<int>(others.size()) - 1);
+            chosen = others[static_cast<std::size_t>(pick(g.rng))];
+            oddBranch = true;
+        }
     } else if (temperature && moveNo < o.tempMoves && o.temperature > 1e-3) {
         std::vector<double> weights;
         weights.reserve(end - begin);
@@ -1203,15 +1522,38 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         chosen = begin + static_cast<int>(dist(g.rng));
     }
     const int child = tree.edges[chosen].child;
-    Node next;
-    if (child >= 0) {
-        next = tree.nodes[child];
+    if (child >= 0 && !o.noReuse) {
+        // 树复用：把孩子提成新根，子树留着；根的访问数由此累计，不用重新攒。
+        tree.promote(child, o.refreshReusedRoot);
     } else {
-        next = tree.nodes[0];
+        Node next = tree.nodes[0];
         applyMove(next, tree.move[chosen], o.ruleset);
+        tree.reset(next);
     }
-    tree.reset(next);
-    g.net = g.modelFor[next.side];
+    g.net = g.modelFor[tree.nodes[0].side];
+    // 复用之后新根早就展开过了，不会再有 `leaf == 0` 的机会——也就是说 Dirichlet 噪声
+    // 只会在开局第一手加一次，而老行为（每手 reset）是**每手**都加。那噪声是语料多样性
+    // 的一大来源（也是目标噪声的来源），这里把它补回来：实测复用把重复棋盘从 14% 推到
+    // 25%，补噪声是让它回到原样的最直接办法。
+    if (!needsRootRefresh(tree, o) && o.noise > 0.0 && tree.edgeCount[0] >= 2) {
+        const int rb = tree.firstEdge[0];
+        const int re = rb + tree.edgeCount[0];
+        std::vector<double> z(static_cast<std::size_t>(re - rb));
+        std::gamma_distribution<double> gamma(o.dirichlet, 1.0);
+        double sum = 0.0;
+        for (double& v : z) {
+            v = gamma(g.rng);
+            sum += v;
+        }
+        if (sum > 1e-12) {
+            for (int e = rb; e < re; ++e) {
+                const double nz = z[static_cast<std::size_t>(e - rb)] / sum;
+                tree.edges[e].prior = static_cast<float>((1.0 - o.noise) * tree.edges[e].prior +
+                                                         o.noise * nz);
+            }
+        }
+    }
+    g.forceFull = oddBranch;
     return true;
 }
 
@@ -1338,11 +1680,103 @@ int runRandom(const Options& o) {
 // trees and its RNG (seeded by game index), so several of these can run at once.
 struct ChunkResult {
     std::vector<Sample> samples;
+    std::vector<std::array<float, 4>> dbg;
     int redWins = 0;
     int blackWins = 0;
     int draws = 0;
     TickTiming timing;
+    // 访问的深度分布：访问加权平均深度 = 每次搜索算出来的子树到底有多"深"。
+    // 宽度优先的搜索会把这个数压在 1~2 上，再多的访问数也只是把同一层铺宽。
+    double visitDepthSum = 0.0;   // Σ(边访问数 × 该边孩子的深度)
+    long long visitCount = 0;
+    int maxDepth = 0;
+    long long moveCount = 0;
 };
+
+// 从根开始把整棵树的深度标出来，然后按边上的访问数加权。
+void accumulateDepth(const Tree& tree, ChunkResult& out) {
+    const int nodes = static_cast<int>(tree.nodes.size());
+    if (nodes <= 0) return;
+    std::vector<int> depth(static_cast<std::size_t>(nodes), -1);
+    std::vector<int> stack{0};
+    depth[0] = 0;
+    int deepest = 0;
+    while (!stack.empty()) {
+        const int node = stack.back();
+        stack.pop_back();
+        const int begin = tree.firstEdge[node];
+        const int end = begin + tree.edgeCount[node];
+        for (int e = begin; e < end; ++e) {
+            const int child = tree.edges[e].child;
+            const int d = depth[node] + 1;
+            if (child >= 0 && depth[static_cast<std::size_t>(child)] < 0) {
+                depth[static_cast<std::size_t>(child)] = d;
+                stack.push_back(child);
+            }
+            out.visitDepthSum += static_cast<double>(tree.edges[e].visits) * d;
+            out.visitCount += static_cast<long long>(tree.edges[e].visits);
+            if (d > deepest) deepest = d;
+        }
+    }
+    if (deepest > out.maxDepth) out.maxDepth = deepest;
+    out.moveCount += 1;
+}
+
+// 根节点累计吃到过多少次访问。KataGo 的 `maxVisits` 是这个数的上限，不是"每手再加多少"：
+// 树复用之后，上一手的搜索已经算在这个数里了，所以一个局面常常只需要补几次甚至零次。
+double rootVisits(const Search& s) {
+    const Tree& t = s.tree;
+    const int begin = t.firstEdge[0];
+    const int end = begin + t.edgeCount[0];
+    double sum = 0.0;
+    for (int e = begin; e < end; ++e) sum += t.edges[e].visits;
+    return sum;
+}
+
+int runSearchCheck() {
+    Options o;
+    o.ruleset = g_ruleset = Ruleset::NoPass;
+    o.refreshReusedRoot = true;
+    o.noise = 0.35;
+    std::array<float, kNnPolicy> logits{};
+    Search game;
+    Node board;
+    board.rem.fill(3);
+    game.tree.reset(board);
+    const int child = game.tree.newNode(board);
+    expand(game, o, child, logits.data());
+    Tree& tree = game.tree;
+    const int oldEdge = tree.firstEdge[child];
+    const Move tracked = tree.move[oldEdge];
+    const int grandchild = tree.newNode(board);
+    tree.edges[oldEdge] = Edge{tree.edges[oldEdge].prior, 7, 4, 2, grandchild};
+    tree.nodeVisits[child] = 8;
+    tree.nodeVisits[grandchild] = 7;
+
+    tree.promote(child, o.refreshReusedRoot);
+    if (!needsRootRefresh(tree, o) || tree.nodeVisits != std::vector<int>{8, 7}) return 1;
+    // Make this inherited action fall below the new raw top 32.
+    logits[tracked.cell * kNumbers + tracked.number - 1] = -2;
+    expand(game, o, 0, logits.data(), true);
+    const int begin = tree.firstEdge[0];
+    const int end = begin + tree.edgeCount[0];
+    if (end - begin != 32 || rootVisits(game) != 7 || needsRootRefresh(tree, o)) return 1;
+    double priorSum = 0;
+    bool trackedEdge = false;
+    for (int e = begin; e < end; ++e) {
+        const Edge& edge = tree.edges[e];
+        priorSum += edge.prior;
+        if (tree.move[e].cell == tracked.cell && tree.move[e].number == tracked.number) {
+            trackedEdge = edge.visits == 7 && edge.value == 4 && edge.score == 2 && edge.child == 1;
+        }
+    }
+    if (!trackedEdge || std::abs(priorSum - 1.0) > 1e-6) return 1;
+    if (!advance(game, o, 0, true, false) || game.samples.size() != 1) return 1;
+    const auto& policy = game.samples.front().policy;
+    if (std::abs(std::accumulate(policy.begin(), policy.end(), 0.0) - 1.0) > 1e-6) return 1;
+    std::puts("searchcheck: promotion counts, root widening, and normalized policy passed");
+    return 0;
+}
 
 ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start, int count) {
     ChunkResult out;
@@ -1353,19 +1787,61 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
         seedOpenings(games[static_cast<std::size_t>(g)], o,
                      o.seed + 7919ULL * static_cast<std::uint64_t>(start + g));
     }
+    std::vector<int> live;
     for (int moveNo = 0; moveNo < kMaxPlies + 4; ++moveNo) {
         active.clear();
         for (int g = 0; g < count; ++g) {
             if (!terminalState(games[static_cast<std::size_t>(g)].tree.nodes[0])) active.push_back(g);
         }
         if (active.empty()) break;
-        for (int visit = 0; visit < o.visits; ++visit) {
-            tick(evaluator, games, active, scratch, o, o.stats ? &out.timing : nullptr);
+        live.clear();
+        for (int g : active) {
+            if (needsRootRefresh(games[g].tree, o)) live.push_back(g);
+        }
+        if (!live.empty()) tick(evaluator, games, live, scratch, o, nullptr, true);
+        {
+            // 每手先定**上限**（KataGo 的 maxVisits 口径），再减去已经继承的访问数。
+            // 两档时上限按 满算/快算 取；`--full-visits 0` 时上限就是 `--visits`，
+            // 且每个局面都写语料（老行为）。继承的已经够了的局面，这手一次都不搜。
+            int widest = 0;
+            for (int g : active) {
+                Search& s = games[static_cast<std::size_t>(g)];
+                int cap = o.visits;
+                bool full = true;
+                if (o.fullVisits > 0) {
+                    const double fullP = s.decided ? o.decidedFullProb : o.fullProb;
+                    full = s.forceFull ||
+                           std::uniform_real_distribution<double>(0.0, 1.0)(s.rng) < fullP;
+                    cap = full ? o.fullVisits : (s.decided ? o.decidedVisits : o.fastVisits);
+                }
+                s.budgetFull = full;
+                const int have = static_cast<int>(rootVisits(s));
+                s.haveAtMove = have;
+                s.budget = cap > have ? cap - have : 0;
+                s.ticksDone = 0;
+                if (s.budget > widest) widest = s.budget;
+            }
+            for (int visit = 0; visit < widest; ++visit) {
+                live.clear();
+                for (int g : active) {
+                    if (games[static_cast<std::size_t>(g)].ticksDone <
+                        games[static_cast<std::size_t>(g)].budget) {
+                        live.push_back(g);
+                    }
+                }
+                if (live.empty()) break;
+                tick(evaluator, games, live, scratch, o, o.stats ? &out.timing : nullptr);
+                for (int g : live) ++games[static_cast<std::size_t>(g)].ticksDone;
+            }
+        }
+        if (o.depthStats) {
+            for (int g : active) {
+                accumulateDepth(games[static_cast<std::size_t>(g)].tree, out);
+            }
         }
         for (int g : active) {
-            if (!advance(games[static_cast<std::size_t>(g)], o, moveNo, true, true)) {
-                games[static_cast<std::size_t>(g)].tree.terminal[0] = 1;
-            }
+            Search& s = games[static_cast<std::size_t>(g)];
+            if (!advance(s, o, moveNo, s.budgetFull, true)) s.tree.terminal[0] = 1;
         }
     }
     for (int g = 0; g < count; ++g) {
@@ -1387,6 +1863,8 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
             sample.finalScore = clampScoreByte(sample.side == 0 ? rawScore : -rawScore);
             sample.finalBoard = final.board;
         }
+        out.dbg.insert(out.dbg.end(), games[static_cast<std::size_t>(g)].dbg.begin(),
+                       games[static_cast<std::size_t>(g)].dbg.end());
         // Redistribute this game's write budget: (1-w) uniform, w by surprise.  The
         // weights sum to the number of positions, so the shard keeps its size, and
         // the fractional part is resolved by one coin flip (KataGo does the same).
@@ -1420,10 +1898,15 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
 int runSelfplay(Evaluator& evaluator, const Options& o) {
     const auto started = std::chrono::steady_clock::now();
     std::vector<Sample> all;
+    std::vector<std::array<float, 4>> dbgAll;
     int redWins = 0;
     int blackWins = 0;
     int draws = 0;
     TickTiming timing;
+    double depthSum = 0.0;
+    long long depthVisits = 0;
+    int maxDepth = 0;
+    long long moves = 0;
 
     // A "batch" is one CUDA call's worth of games.  `--groups` runs several of
     // them at once, each on its own thread with its own model instance and
@@ -1438,6 +1921,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     std::atomic<int> doneGames{0};
     std::atomic<long long> donePositions{0};
     std::mutex printMutex;
+    std::mutex partsMutex;
+    std::vector<std::string> parts;
 
     // `opts` is this group's copy: same run, but its own A.
     auto work = [&](Evaluator& ev, Options opts) {
@@ -1455,6 +1940,16 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
             const int start = c * opts.batchGames;
             const int count = std::min(opts.batchGames, opts.games - start);
             results[static_cast<std::size_t>(c)] = playSelfplayChunk(ev, opts, start, count);
+            // 这一块下完就立刻落盘（每块都是完整分片）。只在最后写一次的话，进程被
+            // kill 或机器重启会让已经烧掉的成小时显卡时间连同内存一起消失——2026-12-10
+            // 就因为这一点，3,840 局（7 小时）白跑。
+            if (!results[static_cast<std::size_t>(c)].samples.empty()) {
+                const std::string part = partPath(opts.out, c);
+                if (writeShard(part, results[static_cast<std::size_t>(c)].samples, opts.ruleset)) {
+                    std::lock_guard<std::mutex> lock(partsMutex);
+                    parts.push_back(part);
+                }
+            }
             const int done = doneGames.fetch_add(count) + count;
             const long long positions =
                 donePositions.fetch_add(static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size())) +
@@ -1510,6 +2005,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         all.insert(all.end(), std::make_move_iterator(r.samples.begin()),
                    std::make_move_iterator(r.samples.end()));
         r.samples.clear();
+        dbgAll.insert(dbgAll.end(), r.dbg.begin(), r.dbg.end());
+        r.dbg.clear();
         r.samples.shrink_to_fit();
         redWins += r.redWins;
         blackWins += r.blackWins;
@@ -1518,6 +2015,10 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         timing.eval += r.timing.eval;
         timing.expand += r.timing.expand;
         timing.ticks += r.timing.ticks;
+        depthSum += r.visitDepthSum;
+        depthVisits += r.visitCount;
+        if (r.maxDepth > maxDepth) maxDepth = r.maxDepth;
+        moves += r.moveCount;
     }
 
     const double seconds =
@@ -1526,12 +2027,33 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         std::cerr << "cannot write " << o.out << "\n";
         return 1;
     }
+    // 合并文件写成功了，分块副本就没用了（每个副本都是 600 MB 级）。
+    for (const std::string& p : parts) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+    }
     std::printf("wrote %zu samples to %s\n", all.size(), o.out.c_str());
     std::printf(
         "games=%d batch=%d groups=%d visits=%d seconds=%.1f games/s=%.3f positions/s=%.1f sims/s=%.0f\n",
         o.games, o.batchGames, groups, o.visits, seconds, o.games / seconds, all.size() / seconds,
         static_cast<double>(all.size()) * o.visits / seconds);
     std::printf("red=%d black=%d draw=%d\n", redWins, blackWins, draws);
+    if (o.fullVisits > 0) {
+        std::printf(
+            "two-tier full=%d(p=%.2f) fast=%d decided(p=%.2f visits=%d after %d plies of "
+            "|v-.5|>%.2f) odd=%.3f expected visits/move=%.0f\n",
+            o.fullVisits, o.fullProb, o.fastVisits, o.decidedFullProb, o.decidedVisits,
+            o.decidedWindow, 0.5 - o.decidedWinRate, o.oddProb,
+            o.fullProb * o.fullVisits + (1.0 - o.fullProb) * o.fastVisits);
+        std::fflush(stdout);
+    }
+    if (o.depthStats && depthVisits > 0) {
+        // 访问加权平均深度：一次搜索的访问分布在第几层。宽度优先会把访问压在 1~2，
+        // 钻深的能到 5~10；同一个访问数下这个数才是"搜得多深"。
+        std::printf("DEPTH visit_weighted_mean=%.2f max=%d moves=%lld\n",
+                    depthSum / static_cast<double>(depthVisits), maxDepth, moves);
+        std::fflush(stdout);
+    }
     if (timing.ticks > 0) {
         const double per = 1000.0 / static_cast<double>(timing.ticks);
         // `eval` summed over groups is the GPU busy time; dividing by wall time
@@ -1543,6 +2065,35 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
                     seconds > 0.0 ? 100.0 * timing.eval / seconds : 0.0);
     }
     reportTargets(all, o.ruleset);
+    // 诊断（`SHUYI_DBG_SAMPLES=1`）：语料行的目标里有多少访问是"继承来的"。
+    // 树复用之后 total = 继承 + 本手新增，继承的那部分是按祖先局面的预算分出来的，
+    // 它到底能不能当"这个局面搜了 800 次"的证据，就看这个比例。
+    if (std::getenv("SHUYI_DBG_SAMPLES") && !dbgAll.empty()) {
+        std::vector<float> share;
+        share.reserve(dbgAll.size());
+        double touched = 0.0;
+        double sum = 0.0;
+        int zeroNew = 0;
+        for (const std::array<float, 4>& r : dbgAll) {
+            const float total = r[2] > 0.0f ? r[2] : 1.0f;
+            const float s = std::clamp(r[1] / total, 0.0f, 1.0f);
+            share.push_back(s);
+            sum += static_cast<double>(s);
+            touched += static_cast<double>(r[3]);
+            if (r[1] >= total - 0.5f) ++zeroNew;
+        }
+        std::sort(share.begin(), share.end());
+        const auto pick = [&](double p) {
+            const auto i = static_cast<std::size_t>(p * static_cast<double>(share.size() - 1));
+            return share[i];
+        };
+        const double n = static_cast<double>(dbgAll.size());
+        std::printf("DBG_ROWS rows=%.0f inherited_share p10=%.3f p50=%.3f p90=%.3f mean=%.3f "
+                    "zero_new=%.1f%% touched=%.1f\n",
+                    n, pick(0.10), pick(0.50), pick(0.90), sum / n,
+                    100.0 * zeroNew / n, touched / n);
+        std::fflush(stdout);
+    }
     return 0;
 }
 
@@ -1738,8 +2289,23 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     if (o.utilityScoreB >= 0.0) oB.utilityScore = o.utilityScoreB;
     if (o.utilityScaleB > 0.0) oB.utilityScale = o.utilityScaleB;
     if (o.cpuctB > 0.0) oB.cpuct = o.cpuctB;
+    if (o.rootKB >= 0) oB.rootK = o.rootKB;
+    if (o.topKB >= 0) oB.topK = o.topKB;
+    if (o.noForcedFirstB) oB.noForcedFirst = true;
+    if (o.forcedFirstB) oB.noForcedFirst = false;
+    if (o.priorMassB >= 0.0) oB.priorMass = o.priorMassB;
     const bool perSideUtility = oB.utility != o.utility || oB.utilityScore != o.utilityScore ||
                                 oB.utilityScale != o.utilityScale || oB.cpuct != o.cpuct;
+    const bool perSideShape = oB.rootK != o.rootK || oB.topK != o.topK ||
+                              oB.noForcedFirst != o.noForcedFirst ||
+                              oB.priorMass != o.priorMass;
+    if (perSideShape) {
+        std::printf("search shape A: root-k=%d top-k=%d no-forced-first=%d | "
+                    "B: root-k=%d top-k=%d no-forced-first=%d\n",
+                    o.rootK, o.topK, o.noForcedFirst ? 1 : 0,
+                    oB.rootK, oB.topK, oB.noForcedFirst ? 1 : 0);
+        std::fflush(stdout);
+    }
     if (perSideUtility) {
         std::printf("utility A=%s (score %.3f at %.1f pts, cpuct %.2f) "
                     "B=%s (score %.3f at %.1f pts, cpuct %.2f)\n",
@@ -1776,6 +2342,7 @@ int runMatch(Evaluator& evaluator, const Options& o) {
             seedOpenings(games[g], o, o.seed + 7919ULL * static_cast<std::uint64_t>(start + g));
         }
         std::vector<int> active;
+        std::vector<int> live;
         for (int moveNo = 0; moveNo < kMaxPlies + 4; ++moveNo) {
             active.clear();
             for (int g = 0; g < count; ++g) {
@@ -1792,12 +2359,27 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                 group[aToMove ? 0 : 1].push_back(g);
             }
             for (int side = 0; side < 2; ++side) {
-                const int budget = side == 0 ? o.visits : budgetB;
+                const int cap = side == 0 ? o.visits : budgetB;
                 // side 0 是 A、1 是 B（由上面 aToMove 分组，跟随 A/B 而不是颜色），
                 // 所以 B 侧的效用和 cpuct 只作用在 B 要走的那一半局面上。
                 const Options& sideOptions = side == 0 ? o : oB;
-                for (int visit = 0; visit < budget; ++visit) {
-                    tick(evaluator, games, group[side], scratch, sideOptions);
+                // `maxVisits` 口径：上限减去继承来的访问数，已经够了就不再搜。
+                int widest = 0;
+                for (int g : group[side]) {
+                    const int have = static_cast<int>(rootVisits(games[g]));
+                    const int need = cap > have ? cap - have : 0;
+                    games[g].budget = need;
+                    games[g].ticksDone = 0;
+                    if (need > widest) widest = need;
+                }
+                for (int visit = 0; visit < widest; ++visit) {
+                    live.clear();
+                    for (int g : group[side]) {
+                        if (games[g].ticksDone < games[g].budget) live.push_back(g);
+                    }
+                    if (live.empty()) break;
+                    tick(evaluator, games, live, scratch, sideOptions);
+                    for (int g : live) ++games[g].ticksDone;
                 }
             }
             for (int g : active) {
@@ -1853,12 +2435,18 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                          "\"seed\": %llu, \"seconds\": %.1f, "
                          "\"utility\": \"%s\", \"utility_b\": \"%s\", "
                          "\"utility_score\": %.6f, \"utility_score_b\": %.6f, "
-                         "\"cpuct\": %.6f, \"cpuct_b\": %.6f}\n",
+                         "\"cpuct\": %.6f, \"cpuct_b\": %.6f, "
+                         "\"root_k\": %d, \"root_k_b\": %d, \"top_k\": %d, \"top_k_b\": %d, "
+                         "\"no_forced_first\": %d, \"no_forced_first_b\": %d, "
+                         "\"tree_reuse\": %s, \"root_noise\": %.6f, \"opening\": %d}\n",
                          o.nameA.c_str(), o.nameB.c_str(), o.games, aWins, bWins, draws, score,
                          o.komi, o.visits, o.visitsB > 0 ? o.visitsB : o.visits, rulesetName(o.ruleset),
                          static_cast<unsigned long long>(o.seed), seconds,
                          o.utility.c_str(), oB.utility.c_str(), o.utilityScore, oB.utilityScore,
-                         o.cpuct, oB.cpuct);
+                         o.cpuct, oB.cpuct,
+                         o.rootK, oB.rootK, o.topK, oB.topK,
+                         o.noForcedFirst ? 1 : 0, oB.noForcedFirst ? 1 : 0,
+                         o.noReuse ? "false" : "true", o.noise, o.opening);
             std::fclose(f);
         }
     }
@@ -2198,6 +2786,7 @@ int main(int argc, char** argv) {
 #endif
 
     if (options.mode == "random") return runRandom(options);
+    if (options.mode == "searchcheck") return runSearchCheck();
 
     std::string reason;
     if (!CudaPolicyValueNet::available(&reason)) {

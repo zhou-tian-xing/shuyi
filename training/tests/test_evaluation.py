@@ -7,10 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from elo import elo_from_score, fit_elo, fit_elo_checked, merge_reports
+from elo import bootstrap_ci, elo_from_score, fit_elo, fit_elo_checked, merge_reports
 from evalconfig import board_directory
 from leaderboard_import import append_into, import_all
-from leaderboard import read_table
+from leaderboard import fit_ladder, read_table
 from pipeline import plateau_report
 
 
@@ -193,6 +193,32 @@ class FitEloConvergenceTest(unittest.TestCase):
         self.assertAlmostEqual(weak, truth, delta=0.05 * truth)
         self.assertLess(strong, 0.9 * weak, "a 400-point prior must compress this pool, "
                                            "which is why the default is not 400")
+
+    def test_adding_a_two_way_leaf_does_not_move_existing_ladder_ratings(self):
+        names = ["random", "m0", "m1", "m2"]
+        pairs = [
+            ("m0", "random", 8, 0, 2, 1.0),
+            ("m1", "m0", 7, 0, 3, 1.0),
+            ("m2", "m1", 6, 0, 4, 1.0),
+            ("m2", "random", 9, 0, 1, 1.0),
+        ]
+        before = fit_ladder(names, pairs, "random")(pairs)
+
+        names.append("m3")
+        pairs.append(("m3", "m2", 11, 0, 9, 1.0))
+        after = fit_ladder(names, pairs, "random")(pairs)
+        for old, new in zip(before, after):
+            self.assertAlmostEqual(old, new, delta=1e-7)
+        self.assertAlmostEqual(after[-1] - after[-2], elo_from_score(0.55))
+
+    def test_ladder_bootstrap_keeps_the_anchor_at_zero(self):
+        names = ["random", "candidate"]
+        pairs = [("candidate", "random", 120, 0, 80, 1.0)]
+        fit = fit_ladder(names, pairs, "random")
+        intervals = bootstrap_ci(names, pairs, rounds=20, start=fit(pairs), fit_sample=fit)
+        self.assertEqual(intervals[0], (0.0, 0.0))
+        self.assertGreater(intervals[1][0], 0.0)
+        self.assertLess(intervals[1][1], 400.0)
 
 
 if __name__ == "__main__":

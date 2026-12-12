@@ -60,7 +60,9 @@ def main(argv):
         first_visits = last["visits"]
         reply = engine.command("analyze red 4")
         check(reply.ok and reply.infos, "second analyze")
-        check(reply.infos[-1]["visits"] > first_visits, "tree not inherited")
+        # The budget is a hard total at the root: a request below the visits
+        # already in the tree returns that tree instead of adding more.
+        check(reply.infos[-1]["visits"] == first_visits, "hard visit cap must not add")
 
         running = engine.send("analyze red 0 interval 20")
         time.sleep(0.3)

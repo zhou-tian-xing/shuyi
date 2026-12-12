@@ -17,9 +17,82 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
+
+// Parity on positions the network will actually see.
+//
+// The random-input table below is a throughput harness, not a correctness one:
+// with uniform features in [-1, 1] a twelve-block trunk amplifies the last bit of
+// every cuBLAS split, so the same build "fails" on one GPU and passes on another
+// (measured 2026-12-07: 2e-6 on a laptop MX350, 5e-1 on the server 3080, same
+// weights, same code).  Real features keep the activations in the range the
+// network was trained for, so what is left is a real difference.
+//
+// The file is the same layout `shuyi_nn_v5_dump` reads: "<count>", then per
+// position planes*81 floats followed by the globals.
+static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
+                           const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::fprintf(stderr, "cannot open %s\n", path.c_str());
+        return 2;
+    }
+    int count = 0;
+    if (!(in >> count) || count <= 0) {
+        std::fprintf(stderr, "bad position count in %s\n", path.c_str());
+        return 2;
+    }
+    const int planes = cpu.inputPlanes();
+    const int globals = cpu.globalFeatures();
+    const std::size_t planeSize = static_cast<std::size_t>(planes) * shuyi::kCells;
+    std::vector<float> x(static_cast<std::size_t>(count) * planeSize);
+    std::vector<float> g(static_cast<std::size_t>(count) * globals);
+    for (float& value : x) {
+        if (!(in >> value)) {
+            std::fprintf(stderr, "truncated features in %s\n", path.c_str());
+            return 2;
+        }
+    }
+    for (float& value : g) {
+        if (!(in >> value)) {
+            std::fprintf(stderr, "truncated globals in %s\n", path.c_str());
+            return 2;
+        }
+    }
+
+    std::vector<float> cpuLogits(static_cast<std::size_t>(count) * 729);
+    std::vector<float> cpuValue(count), cpuScore(count);
+    for (int b = 0; b < count; ++b) {
+        const shuyi::NbtftOutput out =
+            cpu.evaluate(x.data() + static_cast<std::size_t>(b) * planeSize,
+                         g.data() + static_cast<std::size_t>(b) * globals);
+        for (int i = 0; i < 729; ++i) {
+            cpuLogits[static_cast<std::size_t>(b) * 729 + i] = out.policy[i];
+        }
+        cpuValue[b] = out.value;
+        cpuScore[b] = out.expectedScore;
+    }
+    std::vector<float> gpuLogits(static_cast<std::size_t>(count) * 729);
+    std::vector<float> gpuValue(count), gpuScore(count);
+    gpu.evaluate(x.data(), g.data(), count, gpuLogits.data(), gpuValue.data(), gpuScore.data());
+
+    float policyDiff = 0.0f, valueDiff = 0.0f, scoreDiff = 0.0f;
+    for (std::size_t i = 0; i < cpuLogits.size(); ++i) {
+        policyDiff = std::max(policyDiff, std::fabs(cpuLogits[i] - gpuLogits[i]));
+    }
+    for (int i = 0; i < count; ++i) {
+        valueDiff = std::max(valueDiff, std::fabs(cpuValue[i] - gpuValue[i]));
+        scoreDiff = std::max(scoreDiff, std::fabs(cpuScore[i] - gpuScore[i]));
+    }
+    std::printf("  real features: %d positions, policy %.3e value %.3e score %.3e\n", count,
+                policyDiff, valueDiff, scoreDiff);
+    const bool ok = policyDiff < 5e-2f && valueDiff < 2e-3f && scoreDiff < 2e-1f;
+    std::printf("  %s\n", ok ? "ok" : "FAIL, the two disagree");
+    return ok ? 0 : 1;
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -28,6 +101,7 @@ int main(int argc, char** argv) {
     }
     std::vector<int> batches{1, 16, 64, 128};
     int rounds = 20;
+    std::string featuresPath;
     for (int i = 2; i + 1 < argc; i += 2) {
         const std::string flag = argv[i];
         if (flag == "--batch") {
@@ -42,6 +116,8 @@ int main(int argc, char** argv) {
             }
         } else if (flag == "--rounds") {
             rounds = std::atoi(argv[i + 1]);
+        } else if (flag == "--features") {
+            featuresPath = argv[i + 1];
         }
     }
 
@@ -58,6 +134,7 @@ int main(int argc, char** argv) {
     }
     std::printf("model %s\n  cpu %d layers, cuda device %s\n", argv[1],
                 static_cast<int>(cpu.blockCount()), gpu.deviceName().c_str());
+    if (!featuresPath.empty()) return compareFeatures(cpu, gpu, featuresPath);
 
     const int planes = cpu.inputPlanes();
     const int globals = cpu.globalFeatures();

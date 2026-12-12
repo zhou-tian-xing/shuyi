@@ -20,7 +20,10 @@ What is asserted:
   fixtures, and listing it produced the same model twice;
 * a model whose header says `nopass` (2) is listed as such.  `readModelRuleset`
   used to collapse every non-blocking byte onto classic, which hid a nopass model
-  under the nopass rule set -- the same way the v4 header bug emptied the menu.
+  under the nopass rule set -- the same way the v4 header bug emptied the menu;
+* the ONNX route's `model/numerith_fp32.onnx` is listed as `[ONNX]` when that
+  file exists, so choosing it can start `numerith_onnx_engine.exe` rather than
+  handing an .onnx file to the SHUYINN loader.
 """
 import re
 import subprocess
@@ -31,7 +34,7 @@ REPO = Path(__file__).resolve().parents[2]
 ID_MODEL_BASE = 6100
 ID_MODEL_LIMIT = 6400
 ID_MODEL_RESCAN = 6090
-TAGS = ("[现行]", "[阻挡]", "[无过手]", "[未知]")
+TAGS = ("[现行]", "[阻挡]", "[无过手]", "[未知]", "[ONNX]")
 
 
 def dump(binary, out):
@@ -87,6 +90,14 @@ def check_first_dump(binary, problems):
     for fixture in sorted((REPO / "models").glob("*.bin")):
         if fixture.name not in offered:
             problems.append(f"models/{fixture.name} is not offered in the menu")
+
+    onnx_fixture = REPO / "numerith_onnx" / "model" / "numerith_fp32.onnx"
+    if onnx_fixture.is_file():
+        matches = [label for label in labels if label.rstrip().endswith("[ONNX]")]
+        if not matches:
+            problems.append("the ONNX model is not offered with an [ONNX] tag")
+        elif not any("numerith_fp32.onnx" in label for label in matches):
+            problems.append(f"the ONNX fixture is not offered: {matches}")
 
 
 def check_nopass_tag(binary, problems):

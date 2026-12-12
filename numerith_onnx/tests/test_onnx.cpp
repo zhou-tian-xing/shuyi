@@ -225,6 +225,59 @@ void testSearch(std::shared_ptr<numerith::OnnxNet> net) {
     }
 }
 
+void testMinimumSearch(std::shared_ptr<numerith::OnnxNet> net) {
+    numerith::ScoreMctsConfig config;
+    config.useEndgameSolver = false;
+    numerith::ScoreMcts engine(std::move(net), config);
+    shuyi::Position position;
+    shuyi::SearchRequest request;
+    request.visits = 2;  // one root expansion plus the first root child
+    request.timeLimitMs = 0;
+    request.reportIntervalMs = 1000000;
+    const shuyi::Analysis analysis = engine.search(position, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.best.valid());
+    CHECK(position.isLegal(analysis.best));
+}
+
+void testRootWidening(std::shared_ptr<numerith::OnnxNet> net) {
+    numerith::ScoreMctsConfig config;
+    config.rootWidth = 64;
+    config.innerWidth = 2;
+    config.useEndgameSolver = false;  // keep the empty-board root in the tree
+    numerith::ScoreMcts engine(std::move(net), config);
+    shuyi::SearchRequest request;
+    request.visits = 100;
+    request.timeLimitMs = 0;
+    request.reportIntervalMs = 1000000;
+    const shuyi::Analysis analysis = engine.search(shuyi::Position{}, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.visits == 100);
+    const std::vector<shuyi::PolicyVisit> policy = engine.rootPolicy();
+    // At 100 visits the opening is still eight moves.  Sizing the root from the
+    // requested budget made this sixteen; opening the clock ceiling made it 64.
+    CHECK(policy.size() == 8);
+    int visited = 0;
+    int distinctCells = 0;
+    std::array<bool, 81> seen{};
+    for (const shuyi::PolicyVisit& move : policy) {
+        if (move.visits > 0) ++visited;
+        if (!shuyi::isPass(move.move) && !seen[static_cast<std::size_t>(move.move.cell)]) {
+            seen[static_cast<std::size_t>(move.move.cell)] = true;
+            ++distinctCells;
+        }
+    }
+    CHECK(visited == 8);
+    CHECK(distinctCells == 8);
+
+    // The budget is a total at the root, not "new simulations per call".  The
+    // same position already has 100 visits, so asking for 100 again must return
+    // that tree without spending another 100.
+    const shuyi::Analysis again = engine.search(shuyi::Position{}, request);
+    CHECK(again.valid);
+    CHECK(again.visits == 100);
+}
+
 void testExactEndgame(std::shared_ptr<numerith::OnnxNet> net) {
     shuyi::Position position;
     // Deterministic filler moves; the exact solver should take over at six
@@ -444,6 +497,8 @@ int main() {
         testBatch(*net);
         testSymmetry(*net);
         testSearch(net);
+        testMinimumSearch(net);
+        testRootWidening(net);
         testExactEndgame(net);
         testBackpropSign(net);
         testCudaParity();

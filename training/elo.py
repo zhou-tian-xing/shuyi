@@ -148,7 +148,8 @@ def _fit_elo(names, pairs, prior_sigma, passes, tolerance, start):
     return rating, moved
 
 
-def bootstrap_ci(names, pairs, rounds=200, seed=7, passes=4000, start=None):
+def bootstrap_ci(names, pairs, rounds=200, seed=7, passes=4000, start=None,
+                 fit_sample=None):
     """95% interval from resampling the games.
 
     Each round is warmed up from the previous solution: the point estimate is
@@ -175,14 +176,16 @@ def bootstrap_ci(names, pairs, rounds=200, seed=7, passes=4000, start=None):
                 else:
                     sb += 1
             resampled.append((a, b, sa, sd, sb, weight))
-        warm = fit_elo(names, resampled, passes=passes, start=warm)
+        warm = (fit_sample(resampled, warm) if fit_sample is not None else
+                fit_elo(names, resampled, passes=passes, start=warm))
         for i, r in enumerate(warm):
             samples[i].append(r)
     ci = []
     for values in samples:
         values.sort()
-        lo = values[int(0.05 * len(values))]
-        hi = values[int(0.95 * len(values)) - 1]
+        tail = 0.025 if fit_sample is not None else 0.05
+        lo = values[int(tail * len(values))]
+        hi = values[int((1 - tail) * len(values)) - 1]
         ci.append((lo, hi))
     return ci
 

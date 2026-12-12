@@ -35,6 +35,7 @@ struct NbtftScratch {
     std::vector<float> scores;       // [kCells * kCells]
     std::vector<float> attended;     // [kCells * channels]
     std::vector<float> head;         // one block's working set
+    std::vector<float> mid;          // bottleneck activation kept by kind 1 [mid * kCells]
     std::vector<float> valueMap;     // [valueChannels * kCells]
     std::vector<float> cellMass;     // [kCells], format 5 heads only
     std::vector<float> trunk;        // trunk output [channels * kCells]
@@ -174,7 +175,7 @@ private:
     int heads_ = 8;
     int attention_ = 0;
     int stemKernel_ = 5;
-    std::vector<std::uint8_t> kinds_;   // 0 = nbt, 2 = attention
+    std::vector<std::uint8_t> kinds_;   // 0 = nbt, 1 = nested nbt, 2 = attention
     std::vector<float> stemW_;          // [channels][planes][k][k]
     std::vector<float> stemScale_, stemBias_;
     std::vector<float> stemGlobalW_, stemGlobalB_;

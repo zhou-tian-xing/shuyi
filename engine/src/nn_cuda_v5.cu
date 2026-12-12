@@ -89,13 +89,34 @@ __global__ void im2colKernel(const float* __restrict__ x, float* __restrict__ co
     }
 }
 
-// y = act(y + bias); act 0 none, 1 mish.
+// y = act(y + bias); act 0 none, 1 mish.  This one is for a *channel-major*
+// buffer [cout][n] (a convolution output), where the flat index is c*n + t, so
+// the channel is idx / n.
 __global__ void biasActKernel(float* __restrict__ y, const float* __restrict__ bias,
                               int cout, int n, int act) {
     const long long total = static_cast<long long>(cout) * n;
     for (long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<long long>(gridDim.x) * blockDim.x) {
         const float value = y[idx] + bias[idx / n];
+        y[idx] = act ? mishf(value) : value;
+    }
+}
+
+// The same, for a buffer a GEMM wrote: `gemm` is column-major, so its result is
+// token-major [t][cout] and the channel is idx % cout.
+//
+// Using the channel-major version here is not a small mistake: it added channel
+// (idx / n) to token (idx % n), i.e. the wrong bias to most elements, which is
+// what made the CUDA attention blocks disagree with PyTorch/the CPU by 1.4 policy
+// logits on the shipped model (measured 2026-12-07).  The convolution blocks were
+// unaffected, which is why conv-only trunks agreed to 1e-7 and any model with an
+// attention block did not.
+__global__ void biasActTokenKernel(float* __restrict__ y, const float* __restrict__ bias,
+                                   int cout, int n, int act) {
+    const long long total = static_cast<long long>(cout) * n;
+    for (long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float value = y[idx] + bias[idx % cout];
         y[idx] = act ? mishf(value) : value;
     }
 }
@@ -450,6 +471,10 @@ struct CudaNbtftNet::Impl {
     cublasHandle_t blas = nullptr;
     cudaStream_t stream = nullptr;
     bool ready = false;
+    // SHUYI_LEGACY_ATTN=1 reproduces the attention block as it was before the
+    // 2026-12-07 bias fix (q/k/v biases dropped, bias added channel-major), so a
+    // match can measure what that bug cost without keeping a second binary.
+    bool legacyAttn = false;
     std::string device;
 
     int planes = 37;
@@ -490,6 +515,7 @@ struct CudaNbtftNet::Impl {
     long long n = 0;
     float *dIn = nullptr, *dGlobalsT = nullptr, *dProj = nullptr;
     float *dA = nullptr, *dB = nullptr, *dC = nullptr, *dD = nullptr, *dWide = nullptr;
+    float *dMid = nullptr;   // bottleneck activation, kept for the nested kind
     float *dCol = nullptr;
     float *dTok = nullptr, *dTok2 = nullptr, *dQ = nullptr, *dK = nullptr, *dV = nullptr;
     float *dQh = nullptr, *dKh = nullptr, *dVh = nullptr, *dScores = nullptr, *dAtt = nullptr;
@@ -509,7 +535,7 @@ struct CudaNbtftNet::Impl {
                          float* c, int ldc);
     void conv(const float* x, int cin, int cout, int k, const float* wgt, const float* bias,
               float* y, int act);
-    void runBlockNbt(const DNbt& block);
+    void runBlockNbt(const DNbt& block, bool nested);
     void runBlockAttn(const DAttn& block);
 };
 
@@ -640,7 +666,7 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
     std::vector<void*> old;
     float* scratch[] = {dIn, dGlobalsT, dProj, dA, dB, dC, dD, dWide, dCol, dTok, dTok2,
                         dQ, dK, dV, dQh, dKh, dVh, dScores, dAtt, dPerCell, dMass,
-                        dValueMap, dZ, dHidden, dLogits, dValue, dScore};
+                        dValueMap, dZ, dHidden, dLogits, dValue, dScore, dMid};
     for (float* p : scratch) {
         if (p) old.push_back(p);
     }
@@ -648,6 +674,7 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
     dIn = dGlobalsT = dProj = dA = dB = dC = dD = dWide = dCol = nullptr;
     dTok = dTok2 = dQ = dK = dV = dQh = dKh = dVh = dScores = dAtt = nullptr;
     dPerCell = dMass = dValueMap = dZ = dHidden = dLogits = dValue = dScore = nullptr;
+    dMid = nullptr;
     delete[] hLogits;
     delete[] hValue;
     delete[] hScore;
@@ -670,6 +697,7 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
               alloc(&dGlobalsT, static_cast<long long>(globals) * batch) &&
               alloc(&dProj, static_cast<long long>(channels) * batch) &&
               alloc(&dA, nc) && alloc(&dB, nc) && alloc(&dC, nm) && alloc(&dD, nm) &&
+              alloc(&dMid, nm) &&
               alloc(&dWide, 2 * nc) && alloc(&dCol, maxCol) &&
               alloc(&dTok, nc) && alloc(&dTok2, nc) && alloc(&dQ, nc) && alloc(&dK, nc) &&
               alloc(&dV, nc) && alloc(&dQh, nc) && alloc(&dKh, nc) && alloc(&dVh, nc) &&
@@ -743,7 +771,7 @@ void CudaNbtftNet::Impl::conv(const float* x, int cin, int cout, int k, const fl
     }
 }
 
-void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b) {
+void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b, bool nested) {
     const int C = channels;
     const int M = mid;
     const long long nc = static_cast<long long>(C) * n;
@@ -751,9 +779,15 @@ void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b) {
     // mish on the block input, then the bottleneck.
     cudaMemcpyAsync(dB, dA, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     mishKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dB, nc);
-    conv(dB, C, M, 1, b.downW, b.downB, dC, 1);
-    conv(dC, M, M, 3, b.conv1W, b.conv1B, dD, 1);
+    conv(dB, C, M, 1, b.downW, b.downB, nested ? dMid : dC, 1);
+    conv(nested ? dMid : dC, M, M, 3, b.conv1W, b.conv1B, dD, 1);
     conv(dD, M, M, 3, b.conv2W, b.conv2B, dC, 1);
+    if (nested) {
+        // The inner residual: kind 1 adds the bottleneck activation back before
+        // the up-projection (see NestedNbtBlock in training/arch_nbtft.py).
+        addInPlaceKernel<<<static_cast<int>((nm + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            dC, dMid, nm);
+    }
     conv(dC, M, C, 1, b.upW, b.upB, dTok2, 0);
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dA, dTok2,
                                                                                          nc);
@@ -774,10 +808,20 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
     toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
         dA, dTok2, C, cells);
     layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln1G, b.ln1B, C);
-    // QKV
+    // QKV.  The biases are part of the projection: the CPU path and PyTorch add
+    // them, and dropping them here made the CUDA net a different function of the
+    // same weights -- measured on 52 real positions, the shipped s850859 model
+    // disagreed with the CPU by 1.5 policy logits, 0.011 value and 0.35 points of
+    // score before this line existed (2026-12-07).
     gemm(C, cells, C, b.qW, C, dTok2, C, dQ, C);
     gemm(C, cells, C, b.kW, C, dTok2, C, dK, C);
     gemm(C, cells, C, b.vW, C, dTok2, C, dV, C);
+    const int qkvBlocks = static_cast<int>(((static_cast<long long>(C) * cells) + kBlock - 1) / kBlock);
+    if (!legacyAttn) {
+        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dQ, b.qB, C, cells, 0);
+        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dK, b.kB, C, cells, 0);
+        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dV, b.vB, C, cells, 0);
+    }
     splitHeadsKernel<<<static_cast<int>(((static_cast<long long>(batch) * kCells * C) + kBlock - 1) / kBlock),
                        kBlock, 0, stream>>>(dQ, dK, dV, dQh, dKh, dVh, batch, heads, unit);
     // scores per (batch, head)
@@ -819,19 +863,34 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
         dAtt, dTok2, batch, heads, unit);
     // tokens += out(attended)
     gemm(C, cells, C, b.outW, C, dTok2, C, dQ, C);
-    biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dQ, b.outB,
-                                                                                       C, cells, 0);
+    if (legacyAttn) {
+        biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            dQ, b.outB, C, cells, 0);
+    } else {
+        biasActTokenKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            dQ, b.outB, C, cells, 0);
+    }
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dTok, dQ,
                                                                                          nc);
     // FFN on LN2(tokens)
     cudaMemcpyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln2G, b.ln2B, C);
     gemm(2 * C, cells, C, b.ff1W, C, dTok2, C, dWide, 2 * C);
-    biasActKernel<<<static_cast<int>(((static_cast<long long>(2 * C) * cells) + kBlock - 1) / kBlock),
-                    kBlock, 0, stream>>>(dWide, b.ff1B, 2 * C, cells, 1);
+    const int wideBlocks =
+        static_cast<int>(((static_cast<long long>(2 * C) * cells) + kBlock - 1) / kBlock);
+    if (legacyAttn) {
+        biasActKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, 2 * C, cells, 1);
+    } else {
+        biasActTokenKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, 2 * C, cells, 1);
+    }
     gemm(C, cells, 2 * C, b.ff2W, 2 * C, dWide, 2 * C, dQ, C);
-    biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dQ, b.ff2B,
-                                                                                       C, cells, 0);
+    if (legacyAttn) {
+        biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            dQ, b.ff2B, C, cells, 0);
+    } else {
+        biasActTokenKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+            dQ, b.ff2B, C, cells, 0);
+    }
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dTok, dQ,
                                                                                          nc);
     fromTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
@@ -878,6 +937,8 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) {
     d.heads = cpu.heads();
     d.unit = d.channels / d.heads;
     d.stemKernel = cpu.stemKernel();
+    const char* legacy = std::getenv("SHUYI_LEGACY_ATTN");
+    d.legacyAttn = legacy != nullptr && std::strcmp(legacy, "1") == 0;
     d.kinds = cpu.blockKinds();
     d.nbtCount = static_cast<int>(cpu.nbtCount());
     d.attnCount = static_cast<int>(cpu.attnCount());
@@ -889,7 +950,16 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) {
     }
     cudaStreamCreate(&d.stream);
     cublasSetStream(d.blas, d.stream);
-    cublasSetMathMode(d.blas, CUBLAS_TF32_TENSOR_OP_MATH);
+    // TF32 tensor cores keep 10 mantissa bits.  The attention block is where that
+    // shows: a conv-only 12-block 336-wide trunk agrees with the CPU to 1e-7, while
+    // adding one attention block moves policy logits by ~2e-2 and the score by
+    // ~0.15 (measured 2026-12-07, same weights, 52 real positions).  The CPU path is
+    // the one PyTorch agrees with (5e-5), so SHUYI_TF32=0 tells a real difference
+    // from a tensor-core artefact.
+    const char* tf32 = std::getenv("SHUYI_TF32");
+    cublasSetMathMode(d.blas, (tf32 != nullptr && std::strcmp(tf32, "0") == 0)
+                                 ? CUBLAS_DEFAULT_MATH
+                                 : CUBLAS_TF32_TENSOR_OP_MATH);
     int device = 0;
     cudaGetDevice(&device);
     cudaDeviceProp props{};
@@ -1006,8 +1076,8 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
 
     int seenNbt = 0, seenAttn = 0;
     for (std::uint8_t kind : d.kinds) {
-        if (kind == 0) {
-            d.runBlockNbt(d.dNbt[seenNbt++]);
+        if (kind == 0 || kind == 1) {
+            d.runBlockNbt(d.dNbt[seenNbt++], kind == 1);
         } else {
             d.runBlockAttn(d.dAttn[seenAttn++]);
         }

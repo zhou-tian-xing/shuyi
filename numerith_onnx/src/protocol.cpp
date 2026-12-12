@@ -430,7 +430,9 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
             if (stopped) {
                 respond(id, true, "stopped");
             } else if (!last.valid) {
-                respond(id, false, "no legal move");
+                const std::string reason = engine->lastError();
+                respond(id, false, reason.empty() ? "no legal move"
+                                                  : "no legal move: " + reason);
             } else if (shuyi::isPass(last.best)) {
                 respond(id, true, "pass");
             } else {

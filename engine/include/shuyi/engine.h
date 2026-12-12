@@ -126,10 +126,15 @@ struct EngineOptions {
     // ~35k visits that way).  The tree grows until the visit budget is spent, and
     // the only stop conditions are the budget, the clock and `stop`.
     double mctsC = 1.2;
-    double mctsPuct = 1.7;
-    // `searchUtility = Score` keeps the numerith_onnx convention: Q is the
-    // score head's expected margin / scoreScale, and exploration uses
-    // `scorePuct` in those units, so 0.25 is the ONNX-route starting point.
+    // Exploration constant for `winloss` and `mixed`.  It used to be 1.7, on the
+    // argument that cpuct has to match the scale of Q.  Measurement retired that
+    // argument: one model, 128 visits, 400 games, cpuct 0.25 beat 1.5 by
+    // 241:159 (0.6025, 4.2σ, ~+72 Elo), and visit-weighted depth was flat
+    // (3.03 to 3.07) anywhere from 0.75 to 10.  cpuct here weights value
+    // against prior; it does not buy depth, and no unit dictates its value.
+    double mctsPuct = 0.25;
+    // Exploration constant for `searchUtility = Score`.  A separate field so the
+    // two routes stay independently tunable; it carries no claim about units.
     double scorePuct = 0.25;
     double scoreScale = 10.0;
     double nnPriorBlend = 0.5; // 1 = pure policy, 0 = uniform

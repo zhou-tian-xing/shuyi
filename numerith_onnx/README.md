@@ -62,8 +62,12 @@ Implementation notes:
 * Terminal nodes contribute their exact margin (`raw + A`, side-to-move
   perspective).  `A` is folded into the network leaf score the same way, so
   sampled and exact values share one scale.
-* A leaf is evaluated once per simulation (one ONNX forward).  The root and
-  inner widths are capped; the root width scales with the visit budget.
+* A leaf is evaluated once per simulation (one ONNX forward).  The root opens
+  eight moves and one more per sixteen visits spent (capped by `rootWidth`); the
+  inner width is fixed.  The opening takes the best move of each cell before a
+  second number on the same cell, so eight open moves are eight cells rather than
+  eight numbers on one square.  Opening the whole requested width up front made a
+  short search spend its budget on one-visit leaves instead of a tree.
 * At `exactEndgamePlies` (6) stones remaining, the exact negamax solver takes
   over and returns every legal move's exact margin with `visits=0`, `proven=true`.
 * The protocol's `winrate` field is a display transform only:
@@ -205,9 +209,9 @@ runtime and `capabilities` reports the provider actually in use.
 
 ## Known limitations / next steps
 
-* The main UI discovers `models/*.bin`; it does not know about
-  `numerith_onnx/model/*.onnx` yet.  Drive this engine through the protocol for
-  now, or add an `.onnx` branch to UI model discovery.
+* The UI now lists `model/*.onnx` and starts this binary when one is selected; the
+  ONNX model has no SHUYINN ruleset byte, so the UI tags it `[ONNX]` instead of
+  guessing a ruleset.  The engine still defaults to `nopass`.
 * `info.engine` is `mcts_nn`: the shared serializer's `EngineKind` enum has no
   ONNX member.  `capabilities` (`engine=numerith_onnx`) is the authoritative
   name of this route.

@@ -362,6 +362,12 @@ def load_shards(paths, max_samples=0, seed=1, ruleset=0):
             count += int(mask.sum())
             if count >= max_samples:
                 break
+        # 截断必须出声：s128 那一档就是因为默认 40 万的帽子，静默扔掉了 63% 的语料。
+        kept_games = len(selected)
+        print(f"--max-samples {max_samples}: kept {count} of {len(data)} rows "
+              f"({kept_games} of {len(games)} games), dropped "
+              f"{len(data) - count} rows ({100.0 * (1.0 - count / len(data)):.0f}%)",
+              flush=True)
         data = np.concatenate(selected)
     return data
 
@@ -860,6 +866,8 @@ def main(argv=None):
     parser.add_argument("--ruleset", choices=["classic", "blocking", "nopass"], default="nopass",
                         help="rule set the data and the model belong to")
     parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--max-steps", type=int, default=0,
+                        help="cap optimizer batches and the learning-rate schedule; 0 uses all epochs")
     parser.add_argument("--batch", type=int, default=512)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--min-lr", type=float, default=1e-4)
@@ -912,7 +920,9 @@ def main(argv=None):
                              "response between and outside them is unconstrained "
                              "interpolation and extrapolation.")
     parser.add_argument("--val", type=float, default=0.08)
-    parser.add_argument("--max-samples", type=int, default=400000)
+    # 默认不截断：语料的多少由文件决定，不由一个默认值悄悄决定。要给上限就显式传，
+    # 传了会在日志里打印扔掉了多少。
+    parser.add_argument("--max-samples", type=int, default=0)
     parser.add_argument("--augment", action="store_true", default=True)
     parser.add_argument("--no-augment", dest="augment", action="store_false")
     parser.add_argument("--amp", action="store_true", default=True)
@@ -1073,11 +1083,16 @@ def main(argv=None):
         scaler.load_state_dict(checkpoint["scaler"])
     steps_per_epoch = max(1, math.ceil(len(train_idx) / args.batch))
     total_steps = max(1, args.epochs * steps_per_epoch)
+    if args.max_steps < 0:
+        raise SystemExit("--max-steps must be nonnegative")
+    if args.max_steps:
+        total_steps = min(total_steps, args.max_steps)
     warmup_steps = int(total_steps * args.warmup)
     best_score = float("inf")
     if history:
         best_score = min(float(row.get("val_loss", 1e9)) for row in history)
-    global_step = start_epoch * steps_per_epoch
+    global_step = (checkpoint.get("steps", start_epoch * steps_per_epoch)
+                   if checkpoint is not None else 0)
 
     # A-conditioned training: every epoch redraws A per sample, so one position
     # teaches the head "wins under A=-6, loses under A=+6" instead of memorising
@@ -1145,6 +1160,8 @@ def main(argv=None):
             )
 
     for epoch in range(start_epoch, args.epochs):
+        if global_step >= total_steps:
+            break
         model.train()
         if args.freeze_bn:
             keep_bn_folded(model)
@@ -1154,6 +1171,8 @@ def main(argv=None):
         seen = 0
         started = time.time()
         for start in range(0, len(order), args.batch):
+            if global_step >= total_steps:
+                break
             idx = order[start : start + args.batch]
             profiling = args.profile_steps > 0 and global_step < args.profile_steps
             if profiling:
@@ -1262,6 +1281,7 @@ def main(argv=None):
                 "optimizer": optimizer.state_dict(),
                 "scaler": scaler.state_dict(),
                 "epoch": epoch,
+                "steps": global_step,
                 "channels": args.channels,
                 "blocks": args.blocks,
                 "input_planes": args.input_planes,
@@ -1301,6 +1321,7 @@ def main(argv=None):
         "train": int(len(train_idx)),
         "val": int(len(val_idx)),
         "epochs": int(args.epochs),
+        "steps": global_step,
         "channels": int(args.channels),
         "blocks": int(args.blocks),
         "input_planes": int(args.input_planes),

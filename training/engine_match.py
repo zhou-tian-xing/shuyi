@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -130,6 +131,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine", default=str(ROOT / "build" / "shuyi_engine.exe"))
+    parser.add_argument("--env-a", action="append", default=[], metavar="KEY=VALUE",
+                        help="环境变量，只给 A 侧的引擎进程（可重复）")
+    parser.add_argument("--env-b", action="append", default=[], metavar="KEY=VALUE",
+                        help="同上，B 侧")
     parser.add_argument("--model", required=True, help="两边用同一个模型，只比配置")
     parser.add_argument("--config-a", default="", help="A 侧的 shuyi.cfg（空 = 默认）")
     parser.add_argument("--config-b", default="")
@@ -152,10 +157,18 @@ def main():
     # long before a 512-visit search finishes.
     parser.add_argument("--timeout", type=float, default=600.0)
     args = parser.parse_args()
+    for side in ("a", "b"):
+        pairs = {}
+        for item in getattr(args, f"env_{side}"):
+            key, _, value = item.partition("=")
+            pairs[key] = value
+        setattr(args, f"env_{side}", pairs)
 
-    def spawn(cfg):
+    def spawn(cfg, side="a"):
         extra = [f"--config={cfg}"] if cfg else []
-        return EngineProcess(args.engine, cwd=str(ROOT), args=extra)
+        env = dict(os.environ)
+        env.update(getattr(args, f"env_{side}") or {})
+        return EngineProcess(args.engine, cwd=str(ROOT), args=extra, env=env)
 
     def seeded_config(cfg, seed, directory):
         """基础配置的副本 + 一行 search.seed。
@@ -209,7 +222,7 @@ def main():
             for game in range(args.games):
                 cfg_a = seeded_config(args.config_a, args.seed_base + 2 * game, tmp)
                 cfg_b = seeded_config(args.config_b, args.seed_base + 2 * game + 1, tmp)
-                with spawn(cfg_a) as engine_a, spawn(cfg_b) as engine_b:
+                with spawn(cfg_a, "a") as engine_a, spawn(cfg_b, "b") as engine_b:
                     prepare(engine_a, "A")
                     prepare(engine_b, "B")
                     play_one(engine_a, engine_b, game)

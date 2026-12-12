@@ -96,6 +96,10 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 ## 3.5 排行榜：`training/leaderboard.py`
 
+从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步已完成的代、评测报告和 512 visits 榜。新模型会校验 SHA-256，已有榜单记录冲突时会报错。通用目录拉取仍可用 `pull.py`。
+
+榜单把只和一个对手交手的分支按直接对局分差接到对手的评分上。加入这种分支时，已有模型的点估计保持稳定。有多个对手的部分继续用 Bradley–Terry 拟合。
+
 每种评测配置生成一张二维 CSV，`runs/leaderboard/<规则>/komi_<A>/matches_<visits>.csv`：
 
 ```

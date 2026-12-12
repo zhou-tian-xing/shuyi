@@ -1,0 +1,218 @@
+#!/bin/bash
+# 单向一代：给一个模型，它自己生成一份新语料，只拿这一份训一次，再和它自己打 400 局。
+#
+# 规则（反复强调过的那条）：**训练是单向的，同一份数据只训练一次**。所以这里没有
+# "replay 上一代 shard"，也没有 current.txt：上一份语料用完之后就不再出现在训练里；
+# 下一代由这一代产出的模型重新采。语料只在本代目录下留档，供复查，不再喂模型。
+#
+# 唯一的例外由 PREV_SHARDS 打开（默认关）：给它一组最近 K 代的 shard，就把它们和本代
+# 新语料一起训。这条是 2026-12-09 的臂，用来回答"每代只吃 21 万局面是不是瓶颈"；它是
+# 实验开关，不是默认配方——默认仍然是单向。
+#
+# 用法（服务器上）：
+#   GEN=gen_001 MODEL=runs/.../gen_000/models/xxx.bin bash training/oneway_step.sh
+#
+# GEN 用跟链条一样的 `gen_XXX`（三位数），不要再出现 g001 这种第二种写法。
+#
+# 产物：
+#   $RUN/$GEN/selfplay/shard_000.bin
+#   $RUN/$GEN/models/<prefix>-s<steps>-d<data>.bin
+#   $RUN/$GEN/arena_vs_parent.log      （400 局 @512，对上一代）
+#   runs/eval/v512/<new>__<old>.json   （进排行榜的那份报告）
+set -u
+cd /root/shuyi_v6 || exit 1
+
+RUN="${RUN:-runs/training/tf2-b12c336nbt2-nopass-20261208}"
+GEN="${GEN:?set GEN, e.g. gen_001}"
+MODEL="${MODEL:?set MODEL to the parent .bin}"
+GAMES="${GAMES:-4000}"
+VISITS="${VISITS:-256}"
+BATCH_GAMES="${BATCH_GAMES:-64}"
+PLAY_GROUPS="${PLAY_GROUPS:-4}"
+EPOCHS="${EPOCHS:-24}"
+LR="${LR:-1e-4}"
+MIN_LR="${MIN_LR:-1e-5}"
+ARENA_GAMES="${ARENA_GAMES:-400}"
+ARENA_VISITS="${ARENA_VISITS:-512}"
+SEARCH_SHAPE="${SEARCH_SHAPE:---root-k 0 --top-k 0 --no-forced-first}"
+UTILITY="${UTILITY:-mixed}"
+UTILITY_SCORE="${UTILITY_SCORE:-0.35}"
+UTILITY_SCALE="${UTILITY_SCALE:-3.0}"
+CPUCT="${CPUCT:-1.5}"
+# 探索：temp-moves 是前几手按 temperature 1.0 采样，之后基本贪心。12 手之后
+# 自对弈几乎没有随机性，同一批开局会反复走成同几条线；提高到 24 手是给语料
+# 加多样性（2026-12-09 用户：没有随机性模型很难增长）。
+TEMP_MOVES="${TEMP_MOVES:-12}"
+NOISE="${NOISE:-0.25}"
+DIRICHLET="${DIRICHLET:-0.3}"
+# 自对弈的两档搜索（2026-12-10 起是默认）：25% 的局面做 800 次满算并写进语料，其余
+# 只做 100 次快算把棋走下去、不写；胜负已分（连续 5 手 |v-0.5|>0.45）后满算比例降到
+# 5%、快算降到 50；另有 2.5% 的概率走一手非常规分支并让下一个局面强制满算。
+# 设 TIER_ARGS="" 就回到老行为（每步 --visits、每局面都写）。
+TIER_ARGS="${TIER_ARGS:---full-visits 800 --fast-visits 100 --full-prob 0.25 --odd-prob 0.025}"
+KOMI="${KOMI:-0.5}"
+CHANNELS="${CHANNELS:-336}"
+MID="${MID:-168}"
+HEADS_NBT="${HEADS_NBT:-8}"
+TRUNK="${TRUNK:-nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf}"
+# 数据：默认只有本代新采的这一份（单向规则）。PREV_SHARDS 给一个空格分隔的清单时，
+# 把最近 K 代的语料一起训（"K 代 replay"）——这是 2026-12-09 数据量实验的正题：
+# 步数相同的前提下，多喂不同局面能不能比反复看同一份强。
+# TARGET_STEPS 设了以后 EPOCHS 由它反推，保证各条臂步数一样，只有数据量在变。
+PREV_SHARDS="${PREV_SHARDS:-}"
+TARGET_STEPS="${TARGET_STEPS:-}"
+
+DIR="$RUN/$GEN"
+LOG="$RUN/oneway.log"
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
+
+selfplay_args=()
+arena_args=()
+if [[ -s "$RUN/search_refresh_from" ]]; then
+    read -r first_gen < "$RUN/search_refresh_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
+        selfplay_args=(--refresh-reused-root)
+        arena_args=(--no-reuse --noise 0)
+    fi
+fi
+
+# 同一个目录只跑一次：有了 shard 就不再采，有了模型就不再训。
+mkdir -p "$DIR/selfplay" "$DIR/models"
+
+# 等 GPU 空出来（上一场对局可能还在跑）
+while pgrep -f shuyi_selfplay_gpu >/dev/null 2>&1; do
+    log "gpu busy, waiting"
+    sleep 60
+done
+
+source .venv/bin/activate 2>/dev/null || true
+
+# 自对弈产物：正常是一次跑完写的 shard_000.bin。自对弈现在每下完一块（64 局）就落一份
+# 完整分片 shard_000.partNNN.bin，所以进程被杀、机器重启时，已经下完的棋还在；这种
+# 情况下就拿这些分块训练，而不是把烧掉的显卡时间扔掉（2026-12-10 白烧过 7 小时）。
+own_shards() {
+    if [ -s "$DIR/selfplay/shard_000.bin" ]; then
+        echo "$DIR/selfplay/shard_000.bin"
+    else
+        ls "$DIR"/selfplay/shard_000.part*.bin 2>/dev/null | sort
+    fi
+}
+
+if [ -z "$(own_shards)" ]; then
+    log "$GEN self-play begins, parent $(basename "$MODEL"), tier: ${TIER_ARGS:-none}, ${selfplay_args[*]:-legacy root search}"
+    if ! ./build/shuyi_selfplay_gpu --mode selfplay --model "$MODEL" \
+        --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
+        --ruleset nopass --opening 1 --komi "$KOMI" --temp-moves "$TEMP_MOVES" --temperature 1.0 \
+        --a-values 0.5,1.5,-0.5 --visits "$VISITS" $SEARCH_SHAPE $TIER_ARGS "${selfplay_args[@]}" \
+        --noise "$NOISE" --dirichlet "$DIRICHLET" \
+        --utility "$UTILITY" --utility-score "$UTILITY_SCORE" --utility-scale "$UTILITY_SCALE" \
+        --cpuct "$CPUCT" --surprise-weight 0.5 --chunk 1024 --seed "$(date +%s)" \
+        --out "$DIR/selfplay/shard_000.bin" > "$DIR/selfplay.log" 2>&1; then
+        log "$GEN self-play failed"; exit 1
+    fi
+fi
+own=$(own_shards | tr '\n' ' ')
+[ -n "$own" ] || { log "$GEN no self-play data"; exit 1; }
+rows=0
+for f in $own; do
+    rows=$(( rows + ($(stat -c %s "$f") - 20) / 3112 ))
+done
+if [ -s "$DIR/selfplay/shard_000.bin" ]; then
+    log "$GEN self-play done: $rows positions"
+else
+    log "$GEN self-play PARTIAL (interrupted): $rows positions in $(echo $own | wc -w) chunk(s), training on those"
+fi
+
+SHARDS="$PREV_SHARDS $own"
+total_rows=0
+for f in $SHARDS; do
+    total_rows=$(( total_rows + ($(stat -c %s "$f") - 20) / 3112 ))
+done
+if [ -n "$TARGET_STEPS" ] && [ -z "$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)" ]; then
+    per_epoch=$(( (total_rows * 95 / 100 + 511) / 512 ))
+    EPOCHS=$(( (TARGET_STEPS + per_epoch - 1) / per_epoch ))
+    [ "$EPOCHS" -lt 1 ] && EPOCHS=1
+    log "$GEN data: $total_rows positions over $(echo $SHARDS | wc -w) shard(s) -> ${per_epoch} steps/epoch, $EPOCHS epochs for ~$TARGET_STEPS steps"
+fi
+
+parse_s() { basename "$1" | sed -n 's/.*-s\([0-9]*\)-d[0-9]*\.bin/\1/p'; }
+parse_d() { basename "$1" | sed -n 's/.*-d\([0-9]*\)\.bin/\1/p'; }
+parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
+
+new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
+if [ -z "$new_model" ]; then
+    log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR"
+    if ! python training/train_resnet.py \
+        --data $SHARDS --init-model "$MODEL" --freeze-bn \
+        --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
+        --input-planes 37 --ruleset nopass --epochs "$EPOCHS" --batch 512 \
+        --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
+        --ownership-weight 0.1 --val 0.05 --seed "$(date +%s)" --device cuda \
+        --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
+        --a-augment --policy-prune 0.1 --amp \
+        --out "$DIR/models/candidate.bin" --checkpoint "$DIR/candidate_last.pt" \
+        --log-csv "$DIR/train_metrics.csv" > "$DIR/train.log" 2>&1; then
+        log "$GEN training failed"; exit 1
+    fi
+    per=$(grep -o 'step [0-9]*/[0-9]*' "$DIR/train.log" | head -1 | sed 's|.*/||')
+    samples=$(head -1 "$DIR/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+    prev_s=$(parse_s "$MODEL"); prev_d=$(parse_d "$MODEL"); prefix=$(parse_prefix "$MODEL")
+    [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$GEN cannot derive s/d"; exit 1; }
+    new_s=$((10#$prev_s + EPOCHS * per))
+    new_d=$((10#$prev_d + samples))
+    name=$(printf '%s-s%d-d%d.bin' "$prefix" "$new_s" "$new_d")
+    mv -f "$DIR/models/candidate.bin" "$DIR/models/$name"
+    new_model="$DIR/models/$name"
+    log "$GEN trained: $name (val $(grep -o 'val=[0-9.]*' "$DIR/train.log" | tail -1))"
+fi
+
+parent_name=$(basename "$MODEL" .bin)
+new_name=$(basename "$new_model" .bin)
+report="runs/eval/v${ARENA_VISITS}/${new_name}__${parent_name}.json"
+raw_report="$DIR/arena_vs_parent.json"
+arena_output=()
+if ((${#arena_args[@]})); then
+    arena_output=(--name-a "$new_name" --name-b "$parent_name" --json "$raw_report")
+fi
+
+if ! grep -qs '^MATCH_RESULT ' "$DIR/arena_vs_parent.log" ||
+   { ((${#arena_output[@]})) && [ ! -s "$raw_report" ]; }; then
+    if ! ./build/shuyi_selfplay_gpu --mode match --model "$new_model" --model-b "$MODEL" \
+        --games "$ARENA_GAMES" --batch-games 16 --visits "$ARENA_VISITS" \
+        --ruleset nopass --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 $SEARCH_SHAPE \
+        "${arena_args[@]}" "${arena_output[@]}" \
+        > "$DIR/arena_vs_parent.log" 2>&1; then
+        log "$GEN arena failed"; exit 1
+    fi
+fi
+score=$(sed -n 's/.*"score_a": \([0-9.]*\).*/\1/p' "$DIR/arena_vs_parent.log" | tail -1)
+[ -n "$score" ] || { log "$GEN no score in arena log"; exit 1; }
+
+mkdir -p "$(dirname "$report")"
+if grep -q '^MATCH_RESULT ' "$DIR/arena_vs_parent.log"; then
+    if ((${#arena_output[@]})); then
+        cp -- "$raw_report" "$report.tmp" && mv -f -- "$report.tmp" "$report" || exit 1
+    else
+        grep '^MATCH_RESULT ' "$DIR/arena_vs_parent.log" | tail -1 \
+            | sed -e 's/^MATCH_RESULT //' \
+                  -e "s/\"a\": \"A\"/\"a\": \"$new_name\"/" \
+                  -e "s/\"b\": \"B\"/\"b\": \"$parent_name\"/" > "$report"
+    fi
+    .venv/bin/python training/leaderboard_import.py --root runs/eval \
+        --into runs/leaderboard/matches_512.csv >> "$LOG" 2>&1 || exit 1
+    .venv/bin/python training/leaderboard.py --visits 512 >> "$LOG" 2>&1 || exit 1
+fi
+
+gain=$(awk -v s="$score" 'BEGIN {
+    if (s <= 0) { printf "-999"; exit }
+    if (s >= 1) { printf "999"; exit }
+    printf "%.1f", 400 * log(s / (1 - s)) / log(10)
+}')
+log "$GEN result: $score vs $parent_name = ${gain} Elo"
+printf '{"gen": "%s", "model": "%s", "parent": "%s", "score_a": %s, "elo_gain": %s, "rows": %s, "total_rows": %s, "shards": %s, "epochs": %s, "games": %s, "visits": %s, "arena_visits": %s, "time": "%s"}\n' \
+    "$GEN" "$new_name" "$parent_name" "$score" "$gain" "$rows" "$total_rows" \
+    "$(echo $SHARDS | wc -w)" "$EPOCHS" \
+    "$GAMES" "$VISITS" "$ARENA_VISITS" "$(date '+%F %T')" \
+    >> "$RUN/generations.jsonl"
+log "$GEN done; next parent is $new_model"

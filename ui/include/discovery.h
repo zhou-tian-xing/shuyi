@@ -11,6 +11,7 @@
 
 struct EngineProbe {
     bool answered = false;
+    std::string engine;    // "numerith_onnx" for the ONNX route, "" for the mainline
     std::string backend;   // "cuda" or "cpu"
     std::string proto;     // protocol major version, "" when it did not answer
     bool visitBudget = false;
@@ -24,6 +25,11 @@ std::wstring engineClientDirectory();
 // come first (SHUYI_ENGINE, then the exe directory), then the build directories
 // a developer checkout keeps next to it.
 std::vector<std::wstring> engineCandidates();
+
+// The same for the ONNX front end.  It is a separate product with a separate
+// model format, so it is never the automatic default; the UI only asks for it
+// when an `.onnx` model is selected (or SHUYI_ONNX_ENGINE names it).
+std::vector<std::wstring> onnxEngineCandidates();
 
 // Every path engineCandidates() looked at, whether it existed or not.
 const std::vector<std::wstring>& enginePathsTried();

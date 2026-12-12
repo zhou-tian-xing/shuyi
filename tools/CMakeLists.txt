@@ -53,6 +53,9 @@ if(SHUYI_CUDA AND TARGET shuyi_cuda)
 endif()
 
 enable_testing()
+if(TARGET shuyi_selfplay_gpu)
+    add_test(NAME shuyi_searchcheck COMMAND shuyi_selfplay_gpu --mode searchcheck)
+endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME shuyi_match_smoke

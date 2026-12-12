@@ -24,8 +24,9 @@ namespace numerith {
 struct ScoreMctsConfig {
     // PUCT constant, in score/10 units.
     double cpuct = 0.25;
-    // Root and inner width.  A root width of 64 means at most 64 (cell, number)
-    // edges are created; the rest keep their prior but have no data.
+    // Root and inner width.  The root opens `kRootOpeningWidth` moves and grows
+    // with the visits actually spent (about one extra move per 16 visits), capped
+    // by `rootWidth`.  `innerWidth` caps every non-root node.
     int rootWidth = 64;
     int innerWidth = 16;
     // The score network is evaluated once per new leaf.  The exact endgame
@@ -77,7 +78,13 @@ private:
         std::uint32_t visits = 0;
         double scoreSum = 0.0;
         float prior = 0.0f;
+        // A root move outside the current opening is kept for display and for
+        // its prior, but PUCT cannot select it until widening opens it.
+        bool selectable = true;
     };
+
+    static constexpr int kRootOpeningWidth = 8;
+    static constexpr int kRootWidenPerVisits = 16;
 
     void resetTree();
     void ensureRoot(const shuyi::Position& position);
@@ -87,7 +94,7 @@ private:
     int chooseChild(int node) const;
     bool simulate(const shuyi::Position& rootPosition, std::string* error);
     double terminalScore(const shuyi::Position& position) const;
-    int rootWidthFor(int visitLimit) const;
+    void widenRoot(int spent);
 
     shuyi::Analysis snapshot() const;
     shuyi::Analysis exactAnalysis(const shuyi::Position& position) const;
@@ -104,7 +111,9 @@ private:
     int root_ = 0;
     std::uint64_t rootKey_ = 0;
     bool rootValid_ = false;
-    int rootWidth_ = 64;
+    // Current selectable root width: the opening, then whatever `widenRoot` has
+    // opened from the visits spent.  `config_.rootWidth` is the ceiling.
+    int rootWidth_ = kRootOpeningWidth;
     std::string lastError_;
 };
 

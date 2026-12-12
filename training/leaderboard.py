@@ -16,7 +16,7 @@
 
 它只做一件事
 ------------
-读表格 → 用 `training/elo.py` 的同一个 `fit_elo`（逻辑回归 + 高斯先验）拟合，
+读表格 → 拟合多对手部分，单对手分支按直接对局分差接入，
 **random 钉在 0**，附 200 次 bootstrap 的 95% 区间 → 打印排行榜 + 写
 `runs/leaderboard/leaderboard.md`。不同 `visits` 各是一张表、各算各的，
 从不混在一起（混预算等于比较不同搜索量）。
@@ -32,10 +32,11 @@ import csv
 import json
 import math
 import sys
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from elo import bootstrap_ci, fit_elo_checked  # noqa: E402  (同一个拟合，别的表才能比)
+from elo import bootstrap_ci, elo_from_score, fit_elo, fit_elo_checked  # noqa: E402
 
 from evalconfig import KOMI_BY_RULESET, board_directory
 
@@ -108,6 +109,54 @@ def decisive(wins: int, draws: int, losses: int) -> bool:
     return wins > 0 and losses > 0
 
 
+def fit_ladder(names, pairs, reference, offset=0):
+    """Fit the multi-opponent graph, then restore single-opponent branches."""
+    neighbors = {name: {} for name in names}
+    for index, (a, b, *_) in enumerate(pairs):
+        neighbors[a][b] = neighbors[b][a] = index
+    pending = deque(name for name in names if name != reference and len(neighbors[name]) == 1)
+    branches = []
+    while pending:
+        name = pending.popleft()
+        if len(neighbors[name]) != 1:
+            continue
+        parent, index = neighbors[name].popitem()
+        del neighbors[parent][name]
+        branches.append((name, parent, index))
+        if parent != reference and len(neighbors[parent]) == 1:
+            pending.append(parent)
+    leaves = {name for name, _, _ in branches}
+    core = [name for name in names if name not in leaves]
+    branch_edges = {index for _, _, index in branches}
+    core_edges = [index for index in range(len(pairs)) if index not in branch_edges]
+    name_index = {name: index for index, name in enumerate(names)}
+
+    def fit(results, start=None):
+        core_results = [results[i] for i in core_edges]
+        if start is None:
+            values, moved = fit_elo_checked(core, core_results)
+            if moved > 1.0:
+                print(f"warning: 榜单拟合未收敛，最后一步移动 {moved:.1f} Elo", file=sys.stderr)
+        else:
+            core_start = [start[name_index[name]] for name in core]
+            mean = sum(core_start) / len(core_start)
+            values = fit_elo(core, core_results, start=[value - mean for value in core_start])
+        ratings = dict(zip(core, values))
+        for name, parent, index in reversed(branches):
+            a, _, wins, draws, losses, _ = results[index]
+            score_a, score_b = wins + draws / 2, losses + draws / 2
+            # A bootstrap draw can be a sweep even when the original was mixed.
+            if min(score_a, score_b) == 0:
+                score_a += 0.5
+                score_b += 0.5
+            gap = elo_from_score(score_a / (score_a + score_b))
+            ratings[name] = ratings[parent] + (gap if name == a else -gap)
+        zero = ratings[reference] - offset
+        return [ratings[name] - zero for name in names]
+
+    return fit
+
+
 def leaderboard(path: Path, anchor: str = "random"):
     """(名字, 分数, 区间, 局数, 锚信息)。
 
@@ -127,8 +176,7 @@ def leaderboard(path: Path, anchor: str = "random"):
     # A table with no path between two groups has no rating for one of them: the
     # prior alone would place both at zero and quietly compress everything toward
     # it.  Rate the anchor's group, and say what was left out.
-    groups = components(names, {k: v for k, v in results.items()
-                                if k[0] in set(names) and k[1] in set(names)})
+    groups = components(names, {(a, b): None for a, b, *_ in pairs})
     if len(groups) > 1:
         home = next((g for g in groups if anchor in g), groups[0])
         stranded = [g for g in groups if g is not home]
@@ -139,16 +187,10 @@ def leaderboard(path: Path, anchor: str = "random"):
         names = sorted(home)
         pairs = [p for p in pairs if p[0] in home and p[1] in home]
 
-    rating, moved = fit_elo_checked(names, pairs)
-    if moved > 1.0:  # an unconverged fit is compressed toward the prior, i.e. it lies small
-        print(f"warning: {path.name}: 拟合没收敛，最后一步还差 {moved:.1f} Elo", file=sys.stderr)
-    ratings = dict(zip(names, rating))
-    intervals = dict(zip(names, bootstrap_ci(names, pairs, start=rating)))
-
     info: dict = {}
-    zero = None
-    if anchor in ratings:
-        zero = ratings[anchor]
+    reference, offset = None, 0.0
+    if anchor in names:
+        reference = anchor
         info = {"kind": "played"}
     else:
         # The anchor itself has no decisive game: use its one-sided result against
@@ -157,7 +199,7 @@ def leaderboard(path: Path, anchor: str = "random"):
             if anchor not in (a, b):
                 continue
             other = b if a == anchor else a
-            if other not in ratings:
+            if other not in names:
                 continue
             scored, conceded = (losses, wins) if a == anchor else (wins, losses)
             total = wins + draws + losses
@@ -167,12 +209,17 @@ def leaderboard(path: Path, anchor: str = "random"):
                 bound = -elo_gap(wilson_lower(conceded, total))
             else:
                 continue
-            zero = ratings[other] - bound
+            reference, offset = other, bound
             info = {"kind": "bound", "from": other, "bound": bound, "games": total}
             break
-    if zero is not None:
-        ratings = {name: value - zero for name, value in ratings.items()}
-        intervals = {name: (low - zero, high - zero) for name, (low, high) in intervals.items()}
+    if reference is None:
+        # Keep a fixed origin for an unanchored tree as its leaves are removed.
+        reference = next(name for name in order if name in names)
+    pairs.sort()
+    fit = fit_ladder(names, pairs, reference, offset)
+    rating = fit(pairs)
+    ratings = dict(zip(names, rating))
+    intervals = dict(zip(names, bootstrap_ci(names, pairs, start=rating, fit_sample=fit)))
     return order, ratings, intervals, games, info
 
 
@@ -381,7 +428,8 @@ def main(argv=None):
     lines = ["# 模型排行榜", "",
              f"评测条件：{description}。",
              "格子是 `胜-和-负`（从行方看），`·` = 没打过。",
-             f"ELO 以 **{args.anchor} = 0** 为锚，95% 区间是 200 次 bootstrap；",
+             f"ELO 以 **{args.anchor} = 0** 为锚。单对手分支按直接对局分差接入。",
+             "95% 区间由 200 次 bootstrap 估计。",
              "不同 visits 从不混算。", ""]
     for path in paths:
         lines += render(path, args.anchor)

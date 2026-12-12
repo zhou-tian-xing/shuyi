@@ -80,6 +80,49 @@ class NbtBlock(nn.Module):
         return x + self.up(y)
 
 
+class NestedNbtBlock(nn.Module):
+    """NbtBlock plus the two things every reference trunk has and this one did not.
+
+    1) An *inner* residual inside the bottleneck.  Measured on the 6-block
+       s850859 trunk, the first and third blocks had degenerated into near
+       identity maps (cos(in,out) 0.96, |delta|/|x| 0.28) while the last block
+       rewrote its input (|delta|/|x| 1.06, |out| = 1.62|x|): with no inner path
+       the network has nowhere to put a gentle correction, so the work piles up
+       at the end where the next layer can still fix it.  KataGo's nbt and the
+       Numerith onnx both carry an inner residual for this reason.
+    2) Normalisation after every convolution.  Nothing can fold a BatchNorm into
+       a *residual sum*, but every BN here sits directly after a convolution and
+       before the nonlinearity, so `v5_tensors` folds it into that convolution's
+       weight/bias (`W' = a*W`, `b' = a*(c - mean) + beta`).  The file layout,
+       the engine's reader and the tensor order therefore do not change: kind 1
+       in the header is the only difference, and it tells the forward pass to add
+       the inner residual.
+
+    Shape, with y the bottleneck activation:
+
+        y   = mish(bn_down(down(mish(x))))
+        z   = mish(bn2(conv2(mish(bn1(conv1(y))))))
+        out = x + bn_up(up(y + z))
+    """
+
+    def __init__(self, channels, mid):
+        super().__init__()
+        self.down = nn.Conv2d(channels, mid, 1, bias=True)
+        self.bn_down = nn.BatchNorm2d(mid)
+        self.conv1 = nn.Conv2d(mid, mid, 3, padding=1, bias=True)
+        self.bn1 = nn.BatchNorm2d(mid)
+        self.conv2 = nn.Conv2d(mid, mid, 3, padding=1, bias=True)
+        self.bn2 = nn.BatchNorm2d(mid)
+        self.up = nn.Conv2d(mid, channels, 1, bias=True)
+        self.bn_up = nn.BatchNorm2d(channels)
+
+    def forward(self, x):
+        y = F.mish(self.bn_down(self.down(F.mish(x))))
+        z = F.mish(self.bn2(self.conv2(F.mish(self.bn1(self.conv1(y))))))
+        y = y + z
+        return x + self.bn_up(self.up(y))
+
+
 def relative_bias_index(height, width):
     """Two [h*w*h*w] long tensors indexing a (2h-1)x(2w-1) relative table."""
     rows = torch.arange(height)
@@ -269,6 +312,8 @@ class NbtftNet(nn.Module):
         for kind in self.trunk:
             if kind == "nbt":
                 blocks.append(NbtBlock(channels, mid))
+            elif kind == "nbt2":
+                blocks.append(NestedNbtBlock(channels, mid))
             elif kind == "tf":
                 blocks.append(AttentionBlock(channels, heads))
             else:
@@ -304,7 +349,7 @@ def fixed_scale_init(model):
     on the shipping 6-block trunk the same activation scale came out at 4.5x,
     which put the fresh value head at sigmoid(-7).
     """
-    branches = sum(1 for b in model.blocks if isinstance(b, NbtBlock))
+    branches = sum(1 for b in model.blocks if isinstance(b, (NbtBlock, NestedNbtBlock)))
     branches += 2 * sum(1 for b in model.blocks if isinstance(b, AttentionBlock))
     scale = 1.0 / math.sqrt(2.0 * max(1, branches))
     for module in model.modules():
@@ -317,7 +362,7 @@ def fixed_scale_init(model):
                     module.bias.zero_()
     with torch.no_grad():
         for block in model.blocks:
-            if isinstance(block, NbtBlock):
+            if isinstance(block, (NbtBlock, NestedNbtBlock)):
                 block.up.weight.mul_(scale)
             elif isinstance(block, AttentionBlock):
                 block.out.weight.mul_(scale)
@@ -390,6 +435,11 @@ def macs_per_eval(model):
 HEADER_SIZE = 48
 VERSION = 6
 KIND_NBT = 0
+# Nested bottleneck: same four convolution tensors as KIND_NBT (so the file
+# layout and the reader are unchanged), but the forward pass keeps the bottleneck
+# output as an inner residual.  The BatchNorm layers are folded into those four
+# convolutions on export, so nothing new is written.
+KIND_NBT_NESTED = 1
 KIND_ATTENTION = 2
 FLAG_SCORE = 1
 FLAG_OWNERSHIP = 1 << 1
@@ -408,6 +458,20 @@ def _flat(tensor):
     return tensor.detach().cpu().to(torch.float32).contiguous().flatten()
 
 
+def _fold_into(conv, bn):
+    """Fold BatchNorm after `conv` into that convolution's own weight and bias.
+
+    y = conv(x) then bn(y) is the affine  a * (W x + c) + b  with a = gamma/sigma
+    and b = beta - mean * a, so it is exactly the convolution (a*W, a*(c-mean)+beta).
+    Doing it this way -- rather than writing separate scale/bias tensors -- keeps
+    the file layout, the tensor order and the engine's reader untouched.
+    """
+    scale, bias = _affine(bn)
+    weight = conv.weight.detach() * scale.reshape(-1, 1, 1, 1)
+    shifted = (conv.bias.detach() - bn.running_mean.detach()) * scale + bn.bias.detach()
+    return weight, shifted
+
+
 def v5_tensors(model):
     """Yield (name, tensor) in file order.  The C++ reader mirrors this list."""
     yield "stem.conv", _flat(model.stem_conv.weight)
@@ -417,7 +481,14 @@ def v5_tensors(model):
     yield "stem.global", _flat(model.stem_global.weight)
     yield "stem.global.bias", _flat(model.stem_global.bias)
     for index, block in enumerate(model.blocks):
-        if isinstance(block, NbtBlock):
+        if isinstance(block, NestedNbtBlock):
+            norms = {"down": block.bn_down, "conv1": block.bn1,
+                     "conv2": block.bn2, "up": block.bn_up}
+            for name in ("down", "conv1", "conv2", "up"):
+                weight, bias = _fold_into(getattr(block, name), norms[name])
+                yield f"blocks.{index}.{name}", _flat(weight)
+                yield f"blocks.{index}.{name}.bias", _flat(bias)
+        elif isinstance(block, NbtBlock):
             for name in ("down", "conv1", "conv2", "up"):
                 yield f"blocks.{index}.{name}", _flat(getattr(block, name).weight)
                 yield f"blocks.{index}.{name}.bias", _flat(getattr(block, name).bias)
@@ -480,7 +551,12 @@ def save_v5(model, path, ruleset=2):
         raise ValueError(f"{blocks} blocks does not fit the 2-bit kind field")
     kinds = 0
     for index, block in enumerate(model.blocks):
-        kind = KIND_ATTENTION if isinstance(block, AttentionBlock) else KIND_NBT
+        if isinstance(block, AttentionBlock):
+            kind = KIND_ATTENTION
+        elif isinstance(block, NestedNbtBlock):
+            kind = KIND_NBT_NESTED
+        else:
+            kind = KIND_NBT
         kinds |= kind << (2 * index)
     # bit 0 is the score head (always on in v5); bits 8..15 carry the stem kernel
     # size, which changes the length of the first tensor.
@@ -519,8 +595,9 @@ def load_v5(path, model=None):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != FEATURE_VERSION:
         raise ValueError(f"unsupported feature layout {features}")
-    kinds_list = ["tf" if (kinds >> (2 * i)) & 0b11 == KIND_ATTENTION else "nbt"
-                  for i in range(blocks)]
+    _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf"}
+    codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
+    kinds_list = [_KIND_NAMES.get(code, "nbt") for code in codes]
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads)
     offset = [HEADER_SIZE]
@@ -548,7 +625,22 @@ def load_v5(path, model=None):
         put(model.stem_global.weight)
         put(model.stem_global.bias)
         for block in model.blocks:
-            if isinstance(block, NbtBlock):
+            if isinstance(block, NestedNbtBlock):
+                for name in ("down", "conv1", "conv2", "up"):
+                    layer = getattr(block, name)
+                    put(layer.weight)
+                    put(layer.bias)
+                # The file carries the BN already folded into those convolutions,
+                # so the in-memory BNs must be the identity for the Python forward
+                # to reproduce what the engine computes.  Resetting them here
+                # reads nothing: unlike `unfold_bn`, there are no tensors for them
+                # in the file.
+                for norm in (block.bn_down, block.bn1, block.bn2, block.bn_up):
+                    norm.running_mean.zero_()
+                    norm.running_var.fill_(1.0 - norm.eps)
+                    norm.weight.fill_(1.0)
+                    norm.bias.zero_()
+            elif isinstance(block, NbtBlock):
                 for name in ("down", "conv1", "conv2", "up"):
                     layer = getattr(block, name)
                     put(layer.weight)

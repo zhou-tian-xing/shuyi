@@ -95,13 +95,6 @@ double ScoreMcts::terminalScore(const shuyi::Position& position) const {
     return position.sideToMove() == shuyi::Player::Red ? total : -total;
 }
 
-int ScoreMcts::rootWidthFor(int visitLimit) const {
-    const int ceiling = std::max(1, config_.rootWidth);
-    if (visitLimit <= 0) return ceiling;
-    const int width = std::max(16, visitLimit / 8);
-    return std::clamp(width, 1, ceiling);
-}
-
 bool ScoreMcts::expand(int node, const shuyi::Position& position, std::string* error) {
     if (nodes_[node].edgeCount != 0 || nodes_[node].terminal) return true;
     std::vector<shuyi::Move> moves = position.searchMoves();
@@ -137,11 +130,39 @@ bool ScoreMcts::expand(int node, const shuyi::Position& position, std::string* e
         // Forced pass: it is the only move.
         ranked.front().second = 1.0f;
     }
-    const int width = node == root_ ? rootWidth_ : std::max(1, config_.innerWidth);
-    if (static_cast<int>(ranked.size()) > width) {
+    const int width = node == root_ ? std::min(rootWidth_, static_cast<int>(ranked.size()))
+                                    : std::max(1, config_.innerWidth);
+    std::vector<char> selectable(ranked.size(), node != root_ ? 1 : 0);
+    if (node == root_) {
+        // The policy indexes (cell, number), and the top few numbers of one cell
+        // can all outrank every other cell.  Opening those alone would search one
+        // square with eight different numbers.  Take the best move of each cell
+        // first, then fill any remaining width with the next-best priors.
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::array<char, kBoardCells + 1> cellSeen{};
+        std::vector<char> taken(ranked.size(), 0);
+        std::vector<int> picked;
+        picked.reserve(ranked.size());
+        for (std::size_t i = 0; i < ranked.size(); ++i) {
+            const shuyi::Move move = moves[static_cast<std::size_t>(ranked[i].first)];
+            const int cell = shuyi::isPass(move) ? kBoardCells : static_cast<int>(move.cell);
+            if (cellSeen[static_cast<std::size_t>(cell)]) continue;
+            cellSeen[static_cast<std::size_t>(cell)] = 1;
+            taken[i] = 1;
+            picked.push_back(static_cast<int>(i));
+        }
+        for (std::size_t i = 0; i < ranked.size(); ++i) {
+            if (!taken[i]) picked.push_back(static_cast<int>(i));
+        }
+        for (int i = 0; i < width && i < static_cast<int>(picked.size()); ++i) {
+            selectable[static_cast<std::size_t>(picked[static_cast<std::size_t>(i)])] = 1;
+        }
+    } else if (static_cast<int>(ranked.size()) > width) {
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const auto& a, const auto& b) { return a.second > b.second; });
         ranked.resize(static_cast<std::size_t>(width));
+        selectable.assign(ranked.size(), 1);
     }
     double sum = 0.0;
     for (const auto& entry : ranked) sum += std::max(0.0f, entry.second);
@@ -152,14 +173,60 @@ bool ScoreMcts::expand(int node, const shuyi::Position& position, std::string* e
     const float inverse = static_cast<float>(1.0 / sum);
     nodes_[node].firstEdge = static_cast<std::int32_t>(edges_.size());
     nodes_[node].edgeCount = static_cast<std::uint32_t>(ranked.size());
-    for (const auto& entry : ranked) {
+    for (std::size_t i = 0; i < ranked.size(); ++i) {
+        const auto& entry = ranked[i];
         Edge edge;
         edge.move = moves[static_cast<std::size_t>(entry.first)];
         edge.prior = std::max(0.0f, entry.second) * inverse;
+        edge.selectable = selectable[i] != 0;
         edges_.push_back(edge);
     }
     nodes_[node].netScore10 = static_cast<float>(netScore / 10.0);
     return true;
+}
+
+void ScoreMcts::widenRoot(int spent) {
+    if (nodes_.empty()) return;
+    const Node& root = nodes_[root_];
+    if (root.edgeCount == 0) return;
+    const int begin = root.firstEdge;
+    const int end = begin + static_cast<int>(root.edgeCount);
+    int opened = 0;
+    for (int e = begin; e < end; ++e) {
+        if (edges_[e].selectable) ++opened;
+    }
+    rootWidth_ = opened;
+    const int ceiling = std::min(static_cast<int>(root.edgeCount),
+                                 std::max(1, config_.rootWidth));
+    // One new root move per sixteen visits.  Every opened move costs one leaf
+    // evaluation before PUCT can compare it, so opening the requested width up
+    // front spends a short search on one-visit placeholders instead of a tree.
+    const int desired = std::min(ceiling, std::max(opened, spent / kRootWidenPerVisits));
+    if (desired <= opened) return;
+    std::vector<int> order;
+    order.reserve(static_cast<std::size_t>(end - begin));
+    for (int e = begin; e < end; ++e) order.push_back(e);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return edges_[a].prior > edges_[b].prior; });
+    std::array<char, kBoardCells + 1> cellSeen{};
+    std::vector<char> taken(order.size(), 0);
+    std::vector<int> picked;
+    picked.reserve(order.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const shuyi::Move move = edges_[order[i]].move;
+        const int cell = shuyi::isPass(move) ? kBoardCells : static_cast<int>(move.cell);
+        if (cellSeen[static_cast<std::size_t>(cell)]) continue;
+        cellSeen[static_cast<std::size_t>(cell)] = 1;
+        taken[i] = 1;
+        picked.push_back(order[i]);
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        if (!taken[i]) picked.push_back(order[i]);
+    }
+    for (std::size_t i = 0; i < picked.size() && static_cast<int>(i) < desired; ++i) {
+        edges_[picked[i]].selectable = true;
+    }
+    rootWidth_ = desired;
 }
 
 int ScoreMcts::chooseUntried(int node) const {
@@ -168,7 +235,7 @@ int ScoreMcts::chooseUntried(int node) const {
     const Node& parent = nodes_[node];
     for (std::uint32_t i = 0; i < parent.edgeCount; ++i) {
         const int e = parent.firstEdge + static_cast<int>(i);
-        if (edges_[e].child >= 0) continue;
+        if (!edges_[e].selectable || edges_[e].child >= 0) continue;
         if (best < 0 || edges_[e].prior > bestPrior) {
             best = e;
             bestPrior = edges_[e].prior;
@@ -196,7 +263,7 @@ int ScoreMcts::chooseChild(int node) const {
     for (std::uint32_t i = 0; i < parent.edgeCount; ++i) {
         const int e = parent.firstEdge + static_cast<int>(i);
         const Edge& edge = edges_[e];
-        if (edge.child < 0 || edge.visits == 0) continue;
+        if (!edge.selectable || edge.child < 0 || edge.visits == 0) continue;
         // Q in score/10 units; U in the same units, hence cpuct 0.25.
         const double q = edgeMeanScore(edge) / 10.0;
         const double u = config_.cpuct * static_cast<double>(edge.prior) * sqrtVisits /
@@ -334,6 +401,9 @@ std::vector<shuyi::PolicyVisit> ScoreMcts::rootPolicy() const {
     if (nodes_.empty()) return visits;
     for (std::uint32_t i = 0; i < nodes_[root_].edgeCount; ++i) {
         const Edge& edge = edges_[nodes_[root_].firstEdge + static_cast<int>(i)];
+        // Moves outside the current opening are retained for the priors and for
+        // widening, but they are not part of the policy the search has produced.
+        if (!edge.selectable) continue;
         visits.push_back({edge.move, static_cast<int>(edge.visits), edge.prior});
     }
     return visits;
@@ -503,12 +573,31 @@ shuyi::Analysis ScoreMcts::search(const shuyi::Position& position,
 
     const int visitLimit = std::max(0, request.visits);
     const int timeLimit = std::max(0, request.timeLimitMs);
-    rootWidth_ = rootWidthFor(visitLimit);
+    // Same opening for a visit or a clock budget: eight moves, then one more per
+    // sixteen visits actually spent.  Sizing it from the requested budget was the
+    // bug: a 100-visit move opened sixteen root moves (and a clock search opened
+    // the full ceiling), so most of the short search went into one-visit leaves.
+    rootWidth_ = std::min(std::max(1, config_.rootWidth), kRootOpeningWidth);
+    // A visit budget is a hard total at the root.  The tree can already contain
+    // visits on this position from previous moves; if the requested total is
+    // reached, answer from that tree instead of adding another 64 simulations.
+    if (visitLimit > 0 && nodes_[root_].visits >= static_cast<std::uint32_t>(visitLimit)) {
+        analysis = snapshot();
+        if (analysis.valid) {
+            if (request.onUpdate) request.onUpdate(analysis);
+            return analysis;
+        }
+    }
     const int reportInterval = std::max(1, request.reportIntervalMs);
     const auto started = Clock::now();
     auto lastReport = started - std::chrono::milliseconds(1000);
 
     int simulated = 0;
+    // The first simulation only expands the root; the second creates the first
+    // root child.  A time budget that expires after one forward used to return
+    // "no legal move" even though the position had plenty.  Never end before a
+    // root move exists: one extra visit is cheaper than a lost game.
+    constexpr int kMinimumSimulations = 2;
     while (true) {
         if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
         std::string error;
@@ -517,6 +606,7 @@ shuyi::Analysis ScoreMcts::search(const shuyi::Position& position,
             return analysis;
         }
         ++simulated;
+        widenRoot(simulated);
         const auto now = Clock::now();
         if (request.onUpdate &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count() >=
@@ -524,8 +614,11 @@ shuyi::Analysis ScoreMcts::search(const shuyi::Position& position,
             lastReport = now;
             request.onUpdate(snapshot());
         }
-        if (visitLimit > 0 && simulated >= visitLimit) break;
-        if (timeLimit > 0 &&
+        if (visitLimit > 0 &&
+            nodes_[root_].visits >= static_cast<std::uint32_t>(visitLimit)) {
+            break;
+        }
+        if (timeLimit > 0 && simulated >= kMinimumSimulations &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count() >=
                 timeLimit) {
             break;

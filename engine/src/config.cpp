@@ -192,6 +192,33 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
             if (!toInt(line.value, &count))
                 return fail(lineNumber, "search.seed needs an integer");
             options.seed = static_cast<std::uint64_t>(count);
+        } else if (key == "search.proof_top_moves") {
+            // The prover's budget used to be compile-time only, so the UI could
+            // not be made to solve a wide position: 400k nodes and 100 ms per
+            // attempt close a forced line and nothing else.
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_top_moves needs an integer >= 0");
+            options.proofTopMoves = count;
+        } else if (key == "search.proof_start_nodes") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_start_nodes needs an integer >= 0");
+            options.proofStartNodes = count;
+        } else if (key == "search.proof_max_nodes") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_max_nodes needs an integer >= 0");
+            options.proofMaxNodes = count;
+        } else if (key == "search.proof_max_total_nodes") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_max_total_nodes needs an integer >= 0");
+            options.proofMaxTotalNodes = count;
+        } else if (key == "search.proof_time_ms") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_time_ms needs an integer >= 0");
+            options.proofTimeMs = count;
+        } else if (key == "search.proof_max_plies") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "search.proof_max_plies needs an integer >= 0");
+            options.proofMaxPlies = count;
         } else if (key == "search.score_only") {
             // Explicit spelling of the numerith_onnx route; `search.utility`
             // covers the same ground and is the one to prefer.
