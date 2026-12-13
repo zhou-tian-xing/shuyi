@@ -650,6 +650,38 @@ void testSymmetryReport() {
             }
         }
         CHECK(pairs > 0);
+
+        // The line an image cell publishes is the representative's, mirrored: it has
+        // to start with that cell's move and be legal from there, or a hover preview
+        // would put stones on the wrong squares.
+        for (const CellAnalysis& info : carried.cells) {
+            if (!info.hasData) continue;
+            CHECK(!info.pv.empty());
+            Position walk = child;
+            std::size_t start = 0;
+            bool first = true;
+            while (start < info.pv.size()) {
+                const std::size_t comma = info.pv.find(',', start);
+                const std::string token = info.pv.substr(
+                    start, comma == std::string::npos ? std::string::npos : comma - start);
+                const std::size_t colon = token.find(':');
+                int cell = 0;
+                const bool square = colon != std::string::npos &&
+                                    parseSquare(token.substr(0, colon), cell);
+                CHECK(square);
+                if (!square) break;
+                const Move move(cell, std::atoi(token.c_str() + colon + 1));
+                if (first) {
+                    CHECK(move == info.move);
+                    first = false;
+                }
+                CHECK(walk.isLegal(move));
+                walk.play(move);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            CHECK(!first);
+        }
     }
 }
 
