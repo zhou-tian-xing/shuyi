@@ -100,9 +100,20 @@ class EngineProcess:
                 pass
 
 
-def play_game(a: EngineProcess, b: EngineProcess, a_is_red: bool, ruleset: str, komi: float):
+def play_game(a: EngineProcess, b: EngineProcess, a_is_red: bool, ruleset: str, komi: float,
+              opening: list[tuple[int, int]] | None = None):
     board = Board(ruleset)
     moves: list[tuple[str, str]] = []
+    # A random opening makes the games independent samples.  Both engines are
+    # deterministic, so without it every red game is the same game.
+    for cell, number in (opening or []):
+        side = "red" if board.side == 0 else "black"
+        name = f"{chr(ord('a') + cell % 9)}{cell // 9 + 1} {number}"
+        board.play(cell, number)
+        moves.append((side, name))
+        for player in (a, b):
+            if player.play(side, name) == "?":
+                raise SystemExit(f"opening move {name} rejected")
     for _ in range(60):
         if board.game_over():
             break
@@ -152,6 +163,10 @@ def main() -> int:
                         help="NNUE node budget for B; 0 means use --b-visits, which "
                              "is what an mcts opponent expects")
     parser.add_argument("--games", type=int, default=20)
+    parser.add_argument("--opening-plies", type=int, default=0,
+                        help="random legal opening moves before the engines take over; "
+                             "needed for independent games, since both sides are deterministic")
+    parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--komi", type=float, default=0.5)
     parser.add_argument("--time-ms", type=int, default=0)
@@ -160,6 +175,7 @@ def main() -> int:
 
     results = []
     scores = []
+    opening_rng = np.random.default_rng(args.seed)
     started = time.time()
     for game in range(args.games):
         a_is_red = (game % 2) == 0
@@ -169,7 +185,18 @@ def main() -> int:
         b = EngineProcess(args.b_exe, args.b, args.b_model, b_nodes,
                           b_nodes, args.time_ms, args.ruleset, args.komi, "B", args.b_objective)
         try:
-            total, moves = play_game(a, b, a_is_red, args.ruleset, args.komi)
+            opening: list[tuple[int, int]] = []
+            if args.opening_plies > 0:
+                probe = Board(args.ruleset)
+                while len(opening) < args.opening_plies and not probe.game_over():
+                    legal = probe.legal_moves()
+                    if not legal:
+                        probe.pass_turn()
+                        continue
+                    cell, number = legal[int(opening_rng.integers(len(legal)))]
+                    probe.play(cell, number)
+                    opening.append((cell, number))
+            total, moves = play_game(a, b, a_is_red, args.ruleset, args.komi, opening)
         finally:
             a.close()
             b.close()
