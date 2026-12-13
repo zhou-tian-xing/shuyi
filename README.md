@@ -153,12 +153,17 @@ ONNX 路由的 `.onnx` 模型也可以直接放进 `models/` 或 `model/`：菜�
 
 ## 评测
 
-![棋力随训练数据量增长](docs/figures/elo_vs_data.png)
+![棋力随训练数据量增长](docs/figures/elo_vs_data_current.png)
 
-50 份可评分权重、20,500 局的对局表。横轴是累计自对弈局面数（对数），纵轴是 64 visits 下的 Elo
-（`random = 0`），每种架构一条逻辑斯蒂拟合：同样的数据量下更大的网络更强，而在同一条曲线上，
-数据还在增加时棋力也还在增加。
+112 份可评分权重、61,884 局的对局表（`nopass`、A=+0.5、512 visits，只算两边都赢过的格子）。
+横轴是累计自对弈局面数（对数），纵轴是同一张榜拟合出的 Elo（`random = 0`），每种架构一条
+逻辑斯蒂曲线：b6c96 在自己的 3.8 万 → 509 万局面上从 +651 爬到 +2948（RMSE 41），末段明显
+变平；换主干之后的 b4c128nbt 在 540 万 → 1558 万局面上是 +2916 → +3615（RMSE 28），曲线接着
+往上走；最新的 b12c336nbt2 只跨 0.15 个十倍（1621 万 → 2299 万局面），跨度不够拟合，只画点。
+同一条曲线内，数据还在增加时棋力还在涨；换一次主干，整条曲线被抬高一截。
 
+[`training/plot_elo_scaling.py`](training/plot_elo_scaling.py) 画这张图，
+命令是 `--board runs/leaderboard/matches_512.csv --ruler whole`。
 [`training/leaderboard.py`](training/leaderboard.py) 从 `runs/leaderboard/matches_<visits>.csv` 拟合 Elo，
 锚点 `random = 0`，按 visits 分表、不混预算。榜单写到 `runs/leaderboard/leaderboard.md`。
 口径见 [`docs/ELO_METHODOLOGY.zh-CN.md`](docs/ELO_METHODOLOGY.zh-CN.md)，历次结果见 [`docs/reports/`](docs/reports/)。
