@@ -725,7 +725,15 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
                                       std::to_string(static_cast<int>(last.best.number)));
             }
         } else if (!last.valid) {
-            respond(id, false, "search is not available in this position");
+            if (stopped) {
+                // A `stop` that beat the first simulation cancels the search before it
+                // has a number to report.  That is the same event a longer search is
+                // interrupted by, so it gets the same answer: a front end that scrolled
+                // away must not be told its position is unsearchable.
+                respond(id, true, "stopped visits=0");
+            } else {
+                respond(id, false, "search is not available in this position");
+            }
         } else {
             std::ostringstream out;
             out << (stopped ? "stopped" : "done") << " visits=" << last.visits

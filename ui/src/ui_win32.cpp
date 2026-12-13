@@ -41,6 +41,7 @@
 #include <cstring>
 #include <functional>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -313,6 +314,11 @@ std::wstring g_engineMessage = L"引擎未启用";
 // The last line sent to the engine.  A rejection names it, because "wrong side to
 // move" with no command attached is a sentence about nothing the user can see.
 std::string g_lastEngineCommand;
+// A rejection carries the id of the command that earned it, and by the time the
+// answer is read the window may have sent a dozen newer ones (a wheel scroll sends
+// stop, clear_board, fifty plays and analyze per notch).  Naming the last command
+// then blamed an analyze for what a play said.  Kept small: ids are read once.
+std::map<std::string, std::string> g_commandLabels;
 bool g_engineReady = false;
 // Whether this binary advertises `report`: publishing the tree it still holds for
 // the position on the board without searching.  Without it the window simply does
@@ -859,12 +865,6 @@ double liveRate() {
     return g_rate;
 }
 
-bool sendEngine(const std::string& line) {
-    if (!g_engineClient.running()) return false;
-    g_lastEngineCommand = line;
-    return g_engineClient.send(line);
-}
-
 // The last command without the id it was tagged with, for a message that names it:
 // "analyze red 1000" says what the window did, "7 analyze red 1000" does not.
 std::string commandLabel(const std::string& line) {
@@ -872,6 +872,17 @@ std::string commandLabel(const std::string& line) {
     if (space == std::string::npos || space > 9) return line;
     if (line.find_first_not_of("0123456789") != space) return line;
     return line.substr(space + 1);
+}
+
+bool sendEngine(const std::string& line) {
+    if (!g_engineClient.running()) return false;
+    g_lastEngineCommand = line;
+    const std::size_t space = line.find(' ');
+    if (space != std::string::npos && space <= 9 && line.find_first_not_of("0123456789") == space) {
+        if (g_commandLabels.size() > 256) g_commandLabels.clear();
+        g_commandLabels[line.substr(0, space)] = commandLabel(line);
+    }
+    return g_engineClient.send(line);
 }
 
 // ---------------------------------------------------------------------------
@@ -2482,8 +2493,22 @@ void handleEngineLine(int slot, const std::string& raw) {
         return;
     }
     if (!line.empty() && line[0] == '?') {
+        // A refusal about a command the window has already replaced is not news: a
+        // wheel scroll sends `analyze` and the next notch stops it, and by the time
+        // the answer is read the record has moved on.  Only the search that is
+        // current may put an error on screen -- otherwise stepping through a record
+        // flashed "engine error" for something the next step had already fixed.
+        if (!commandId.empty() && commandId != g_analysisId && commandId != g_pendingReplyId) {
+            return;
+        }
         const bool wasPending = g_enginePending;
-        g_engineMessage = L"引擎错误（" + widen(commandLabel(g_lastEngineCommand)) + L"）：" +
+        // Name the command that was refused, not the last one written: with the id it
+        // carries this is exact, and without one (`play` is untagged) the last line is
+        // the one the engine must have answered.
+        std::string refused = g_lastEngineCommand;
+        const auto known = g_commandLabels.find(commandId);
+        if (!commandId.empty() && known != g_commandLabels.end()) refused = known->second;
+        g_engineMessage = L"引擎错误（" + widen(commandLabel(refused)) + L"）：" +
                           widen(line.substr(1));
         g_enginePending = false;
         g_pendingReplyId.clear();

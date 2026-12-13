@@ -120,6 +120,15 @@ def main(argv):
         check(reply.ok, f"stop: {reply}")
         check(engine.wait_reply(running).text.startswith("stopped"), "stop must end the stream")
 
+        # The same stop can arrive before the first simulation, which leaves the
+        # search with no number at all.  That is a cancellation, not an
+        # unsearchable position: stepping through a record sends exactly this
+        # pair, and a front end that scrolls must not be shown an engine error.
+        quick = engine.send("analyze red 100000")
+        check(engine.command("stop").ok, "stop before the first visit")
+        check(engine.wait_reply(quick).text.startswith("stopped"),
+              "a search stopped before its first visit must answer stopped")
+
         # genmove returns a legal move for the side to move.
         reply = engine.command("genmove red 64")
         check(reply.ok and len(reply.text.split()) == 2, f"genmove: {reply.text}")
