@@ -25,12 +25,27 @@ USER = os.environ.get("SHUYI_SERVER_USER", "root")
 PASSWORD = os.environ.get("SHUYI_SERVER_PASSWORD", "eoth9Uqu")
 
 
-def connect() -> paramiko.SSHClient:
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(HOST, port=PORT, username=USER, password=PASSWORD, timeout=30,
-                   banner_timeout=30, auth_timeout=30)
-    return client
+def connect(attempts: int = 4) -> paramiko.SSHClient:
+    """Open a session, retrying the banner race the server sometimes loses.
+
+    Back-to-back pulls occasionally fail with "Error reading SSH protocol
+    banner"; the same command works a few seconds later, so this is a transient
+    accept-side hiccup rather than a credential problem.
+    """
+    last: Exception | None = None
+    for attempt in range(attempts):
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(HOST, port=PORT, username=USER, password=PASSWORD, timeout=30,
+                           banner_timeout=30, auth_timeout=30)
+            return client
+        except paramiko.SSHException as error:
+            last = error
+            client.close()
+            print(f"  connect attempt {attempt + 1}/{attempts} failed: {error}", flush=True)
+            time.sleep(3 * (attempt + 1))
+    raise SystemExit(f"could not reach {HOST}:{PORT}: {last}")
 
 
 def run(client: paramiko.SSHClient, command: str, timeout: int = 600) -> tuple[int, str]:

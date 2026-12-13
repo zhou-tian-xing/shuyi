@@ -53,9 +53,15 @@ CELLS = 81
 
 
 def load_corpus(paths: list[str]) -> dict:
-    """Concatenate one or more corpora; `a` is taken from the first file."""
+    """Concatenate one or more corpora; `a` is taken from the first file.
+
+    Every generation numbers its games from zero, so the ids are shifted per
+    file: without that the validation split would put game 5 of *every*
+    generation on the same side instead of drawing from each generation.
+    """
     pieces: dict[str, list[np.ndarray]] = {}
     a_value = 0.5
+    offset = 0
     for path in paths:
         blob = np.load(path)
         if "a" in blob.files:
@@ -63,7 +69,12 @@ def load_corpus(paths: list[str]) -> dict:
         for name in blob.files:
             if name == "a":
                 continue
-            pieces.setdefault(name, []).append(blob[name])
+            array = blob[name]
+            if name == "games" and offset:
+                array = array + offset
+            pieces.setdefault(name, []).append(array)
+        if "games" in blob.files:
+            offset += int(blob["games"].max()) + 1
     corpus = {name: np.concatenate(values) if len(values) > 1 else values[0]
               for name, values in pieces.items()}
     corpus["a"] = a_value
@@ -218,7 +229,10 @@ def main() -> int:
         corpus[args.score_field][:n_all].astype(np.float32), -40, 40))
     win_target = torch.from_numpy(corpus["win"][:n_all].astype(np.float32))
     if sparse:
-        p_idx = torch.from_numpy(corpus["policy_idx"][:n_all].astype(np.int64))
+        # int32 keeps the top-48 table at 8 bytes per entry per position;
+        # gather wants int64, and that cast is cheaper per batch than for
+        # four million rows at once.
+        p_idx = torch.from_numpy(corpus["policy_idx"][:n_all].astype(np.int32))
         p_prob = torch.from_numpy(corpus["policy_prob"][:n_all].astype(np.float32))
     else:
         dense_logits = corpus["teacher_logits"][:n_all].astype(np.float32)
@@ -287,13 +301,13 @@ def main() -> int:
             policy = -(tp * logp).sum(dim=1).mean()
             target_top = cell_top_t[batch].to(device)
         elif sparse:
-            ti = p_idx[batch].to(device)
+            ti = p_idx[batch].to(device).long()
             tp = p_prob[batch].to(device)
             policy = -(tp * logp.gather(1, ti)).sum(dim=1).mean()
             target_top = ti[:, 0]
         else:
             tp = torch.from_numpy(dense_prob_np[batch]).to(device)
-            ti = p_idx[batch].to(device)
+            ti = p_idx[batch].to(device).long()
             policy = -(tp * logp).sum(dim=1).mean()
             target_top = ti[:, 0]
         value = F.mse_loss(out["score"], score_target[batch].to(device))
@@ -307,6 +321,7 @@ def main() -> int:
         return total, policy, value, win, top1_hit, top5_hit, score_mae
 
     start = time.time()
+    smoothed = None
     for epoch in range(args.epochs):
         model.train()
         order = train_idx[rng.permutation(len(train_idx))]
@@ -323,14 +338,19 @@ def main() -> int:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimiser.step()
             warmed += 1
-            running += float(total)
+            loss_value = float(total.detach())
+            # A cumulative average is what hid a still-falling loss behind a
+            # flat-looking print, so show the recent batch level too.
+            smoothed = loss_value if smoothed is None else 0.9 * smoothed + 0.1 * loss_value
+            running += loss_value
             steps += 1
             if args.log_every and steps % args.log_every == 0:
                 print(f"  epoch {epoch} step {steps}/{steps_per_epoch}: "
-                      f"loss {running / steps:.4f} (policy {float(policy):.3f} "
-                      f"value {float(value):.3f} win {float(win):.4f}) "
-                      f"| train top1 {float(t1):.3f} top5 {float(t5):.3f} "
-                      f"scoreMAE {float(mae):.2f} lr×{lr_scale:.2f} {time.time() - start:.0f}s",
+                      f"loss {smoothed:.4f} (mean {running / steps:.4f}, "
+                      f"policy {float(policy):.3f} value {float(value):.3f} "
+                      f"win {float(win):.4f}) | train top1 {float(t1):.3f} "
+                      f"top5 {float(t5):.3f} scoreMAE {float(mae):.2f} "
+                      f"lr×{lr_scale:.2f} {time.time() - start:.0f}s",
                       flush=True)
 
         model.eval()

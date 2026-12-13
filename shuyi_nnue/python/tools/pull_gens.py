@@ -57,6 +57,8 @@ def decompress(src: Path, dst: Path) -> None:
             if not chunk:
                 break
             fout.write(chunk)
+    if dst.stat().st_size == 0:
+        raise EOFError(f"{src.name}: decompressed to nothing")
     print(f"  {dst.name}: {dst.stat().st_size / 1e9:.2f} GB in {time.time() - started:.0f}s",
           flush=True)
 
@@ -84,7 +86,18 @@ def main() -> int:
                                 f"{REMOTE}/gen_{gen:03d}/selfplay/shard_000.bin", str(zst)],
                                check=True)
             print(f"{tag}: decompressing", flush=True)
-            decompress(zst, shard)
+            try:
+                decompress(zst, shard)
+            except EOFError:
+                # An interrupted pull leaves a short .zst behind; it is the only
+                # thing that can truncate a stream, so drop it and pull again.
+                print(f"{tag}: truncated download, pulling again", flush=True)
+                zst.unlink(missing_ok=True)
+                shard.unlink(missing_ok=True)
+                subprocess.run([sys.executable, str(HERE / "server.py"), "pullz",
+                                f"{REMOTE}/gen_{gen:03d}/selfplay/shard_000.bin", str(zst)],
+                               check=True)
+                decompress(zst, shard)
             zst.unlink()
         print(f"{tag}: converting", flush=True)
         subprocess.run([sys.executable, str(HERE / "shards_to_corpus.py"), "--out",
