@@ -536,6 +536,7 @@ struct CudaNbtftNet::Impl {
     float* hOwnValue = nullptr;   // [batch * 81]
 
     int batch = 0;
+    int batchCapacity = 0;
     long long n = 0;
     float *dIn = nullptr, *dGlobalsT = nullptr, *dProj = nullptr;
     float *dA = nullptr, *dB = nullptr, *dC = nullptr, *dD = nullptr, *dWide = nullptr;
@@ -681,6 +682,8 @@ void CudaNbtftNet::Impl::release() {
     hLogits = hValue = hScore = nullptr;
     hOwnValue = nullptr;
     batch = 0;
+    batchCapacity = 0;
+    n = 0;
 }
 
 namespace {
@@ -693,8 +696,13 @@ float* toDevice(const std::vector<float>& values) {
 }
 } // namespace
 
-bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
-    if (batch == batch_) return true;
+bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
+    batch = requestedBatch;
+    n = static_cast<long long>(batch) * kCells;
+    // The live batch shrinks and grows as games terminate or fork. Keep the
+    // allocation for the largest batch, but use the live size as the stride.
+    if (batch <= batchCapacity) return true;
+    batchCapacity = 0;
     std::vector<void*> old;
     float* scratch[] = {dIn, dGlobalsT, dProj, dA, dB, dC, dD, dWide, dCol, dTok, dTok2,
                         dQ, dK, dV, dQh, dKh, dVh, dScores, dAtt, dPerCell, dMass,
@@ -713,9 +721,8 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
     delete[] hValue;
     delete[] hScore;
     delete[] hOwnValue;
+    hLogits = hValue = hScore = hOwnValue = nullptr;
 
-    batch = batch_;
-    n = static_cast<long long>(batch) * kCells;
     const long long nc = n * channels;
     const long long nm = n * mid;
     const long long maxCol = std::max<long long>(
@@ -749,11 +756,16 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
               alloc(&dValue, batch) && alloc(&dScore, batch) &&
               alloc(&dOwnCell, static_cast<long long>(kOwnFileRows) * n) &&
               alloc(&dOwnValue, n);
-    if (!ok) return false;
+    if (!ok) {
+        batch = 0;
+        n = 0;
+        return false;
+    }
     hLogits = new float[static_cast<std::size_t>(batch) * 729];
     hValue = new float[batch];
     hScore = new float[batch];
     hOwnValue = new float[static_cast<std::size_t>(batch) * kCells];
+    batchCapacity = batch;
     return true;
 }
 
@@ -1099,7 +1111,7 @@ bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, fl
     std::vector<float> value(static_cast<std::size_t>(batch));
     std::vector<float> score(static_cast<std::size_t>(batch));
     evaluate(x, globals, batch, logits.data(), value.data(), score.data());
-    if (!d.ready) return false;
+    if (d.batch != batch) return false;
     const int C = d.channels;
     const long long cells = d.n;
     cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
@@ -1260,6 +1272,7 @@ void CudaNbtftNet::trunkOutput(const float* x, const float* globals, int batch, 
     std::vector<float> value(static_cast<std::size_t>(batch));
     std::vector<float> score(static_cast<std::size_t>(batch));
     evaluate(x, globals, batch, logits.data(), value.data(), score.data());
+    if (impl_->batch != batch) return;
     cudaMemcpyAsync(out, impl_->dTok,
                     static_cast<std::size_t>(batch) * impl_->channels * kCells * sizeof(float),
                     cudaMemcpyDeviceToHost, impl_->stream);
@@ -1275,6 +1288,7 @@ void CudaNbtftNet::zOutput(const float* x, const float* globals, int batch, floa
     value.resize(static_cast<std::size_t>(batch));
     score.resize(static_cast<std::size_t>(batch));
     evaluate(x, globals, batch, logits.data(), value.data(), score.data());
+    if (impl_->batch != batch) return;
     const int width = impl_->w.valuePools * kValueChannels + impl_->globals;
     cudaMemcpyAsync(out, impl_->dZ, static_cast<std::size_t>(batch) * width * sizeof(float),
                     cudaMemcpyDeviceToHost, impl_->stream);
