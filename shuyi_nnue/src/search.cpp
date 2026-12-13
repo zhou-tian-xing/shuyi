@@ -69,6 +69,10 @@ int Searcher::cellWidth(int depth, bool pvNode) const {
 
 void Searcher::checkLimits() {
     if (stopped_) return;
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        stopped_ = true;
+        return;
+    }
     if (nodeLimit_ != 0 && nodes_ >= nodeLimit_) {
         stopped_ = true;
         return;
@@ -80,29 +84,22 @@ void Searcher::checkLimits() {
     }
 }
 
-int Searcher::ensureStaticEval(Board& board, int ply) {
+// One network pass per internal node: it fills the value head, the policy
+// context and the 81 cell logits at once, and the frame caches all of it.
+int Searcher::ensureEval(Board& board, int ply) {
     PlyFrame& frame = frames_[ply];
-    if (frame.hasStatic) return frame.staticEval;
+    if (frame.hasEval) return frame.staticEval;
     buildGlobals(board, a2_, globals_);
-    NetOut out;
-    net_->value(features_, globals_, out);
-    frame.staticEval = clampScore(static_cast<int>(std::lround(out.score * 2.0f)));
-    frame.hasStatic = true;
+    net_->prepare(features_, globals_, frame.node);
+    frame.staticEval = clampScore(static_cast<int>(std::lround(frame.node.score * 2.0f)));
+    frame.hasEval = true;
     return frame.staticEval;
-}
-
-void Searcher::ensureCellLogits(Board& board, int ply) {
-    PlyFrame& frame = frames_[ply];
-    if (frame.hasCellLogits) return;
-    buildGlobals(board, a2_, globals_);
-    net_->cellLogits(features_, frame.cellLogit);
-    frame.hasCellLogits = true;
 }
 
 int Searcher::evaluateLeaf(Board& board) {
     buildGlobals(board, a2_, globals_);
     NetOut out;
-    net_->value(features_, globals_, out);
+    net_->valueOnly(features_, globals_, out);
     return clampScore(static_cast<int>(std::lround(out.score * 2.0f)));
 }
 
@@ -133,8 +130,8 @@ int Searcher::buildMoves(Board& board, int ply, int cellWidth, std::uint16_t ttM
     const int maxAvail = board.maxAvail(side);
     const bool blocks = rulesetBlocks(board.ruleset());
 
-    ensureCellLogits(board, ply);
-    const float* cellLogit = frame.cellLogit;
+    ensureEval(board, ply);
+    const float* cellLogit = frame.node.cell;
 
     // 1. Shortlist cells by the cell policy, but only cells that have a legal
     //    number (reach below the largest number still in hand).
@@ -171,7 +168,7 @@ int Searcher::buildMoves(Board& board, int ply, int cellWidth, std::uint16_t ttM
     for (int i = 0; i < cellCount; ++i) {
         const int c = cells[i];
         float logits[9];
-        net_->numberLogits(features_, globals_, c, logits);
+        net_->numberLogits(features_, frame.node, c, logits);
         const int lo = blocks ? board.blockReach(side, c) + 1 : 1;
         int order[9];
         float orderScore[9];
@@ -235,8 +232,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
     if (ply >= kMaxPly - 2) depth = 0;
 
     PlyFrame& frame = frames_[ply];
-    frame.hasStatic = false;
-    frame.hasCellLogits = false;
+    frame.hasEval = false;
 
     if (depth <= 0) return evaluateLeaf(board);
 
@@ -261,7 +257,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
 
     if (usePruning && !pvNode) {
         if (!haveStatic) {
-            staticEval = ensureStaticEval(board, ply);
+            staticEval = ensureEval(board, ply);
             haveStatic = true;
         }
         // Reverse futility: even the opponent's best reply will not come back
@@ -389,6 +385,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
     a2_ = static_cast<int>(std::llround(limits.aValue * 2.0));
     nodes_ = 0;
     stopped_ = false;
+    stopRequested_.store(false, std::memory_order_relaxed);
     start_ = Clock::now();
     timeLimitMs_ = limits.maxTimeMs;
     nodeLimit_ = limits.maxNodes;
@@ -396,8 +393,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
 
     features_.reset(board, net_->codebook());
     for (int i = 0; i < kMaxPly; ++i) {
-        frames_[i].hasStatic = false;
-        frames_[i].hasCellLogits = false;
+        frames_[i].hasEval = false;
         frames_[i].killers[0] = kMoveNone;
         frames_[i].killers[1] = kMoveNone;
     }
@@ -416,7 +412,9 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
     {
         float cellLogit[kCells];
         buildGlobals(board, a2_, globals_);
-        net_->cellLogits(features_, cellLogit);
+        NodeEval root;
+        net_->prepare(features_, globals_, root);
+        std::memcpy(cellLogit, root.cell, sizeof(cellLogit));
         int rootCells = limits.rootCells <= 0 ? kCells : std::min(limits.rootCells, kCells);
         // Keep the `rootCells` best cells (only cells that have a legal move).
         int bestCells[kCells];
@@ -440,7 +438,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
             const int cell = moveCell(move);
             if (!keep[cell]) continue;
             float logits[9];
-            net_->numberLogits(features_, globals_, cell, logits);
+            net_->numberLogits(features_, root, cell, logits);
             scored.emplace_back(logits[moveNumber(move) - 1] + cellLogit[cell], move);
         }
         if (scored.empty()) {
@@ -461,9 +459,11 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
         std::uint16_t bestMove = kMoveNone;
         bool completed = true;
         std::fill(rootScores_.begin(), rootScores_.end(), -kScoreInf);
+        rootNodes_.assign(static_cast<std::size_t>(rootCount), 0);
 
         for (int i = 0; i < rootCount; ++i) {
             const std::uint16_t move = rootMoves_[i];
+            const std::int64_t nodesBefore = nodes_;
             board.play(move);
             if (move != kMovePass) features_.refresh(board, moveCell(move));
             int value;
@@ -480,6 +480,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
                 break;
             }
             rootScores_[i] = value;
+            rootNodes_[static_cast<std::size_t>(i)] = nodes_ - nodesBefore;
             if (value > bestScore) {
                 bestScore = value;
                 bestMove = move;
@@ -494,17 +495,25 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
         result.best = bestMove;
         result.score2 = bestScore;
 
-        std::vector<std::pair<int, std::uint16_t>> ordered;
+        struct Ordered {
+            int score;
+            std::int64_t nodes;
+            std::uint16_t move;
+        };
+        std::vector<Ordered> ordered;
         ordered.reserve(static_cast<std::size_t>(rootCount));
-        for (int i = 0; i < rootCount; ++i) ordered.emplace_back(rootScores_[i], rootMoves_[i]);
+        for (int i = 0; i < rootCount; ++i)
+            ordered.push_back(Ordered{rootScores_[i], rootNodes_[static_cast<std::size_t>(i)],
+                                      rootMoves_[i]});
         std::stable_sort(ordered.begin(), ordered.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (int i = 0; i < rootCount; ++i) rootMoves_[i] = ordered[i].second;
+                         [](const Ordered& a, const Ordered& b) { return a.score > b.score; });
         result.moves.clear();
         for (int i = 0; i < rootCount; ++i) {
+            rootMoves_[i] = ordered[i].move;
             RootMoveInfo info;
-            info.move = ordered[i].second;
-            info.score2 = ordered[i].first;
+            info.move = ordered[i].move;
+            info.score2 = ordered[i].score;
+            info.nodes = ordered[i].nodes;
             result.moves.push_back(info);
         }
 

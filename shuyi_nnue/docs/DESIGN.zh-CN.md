@@ -121,8 +121,28 @@ policy     cell:   dot(E[c], w_cell)                        (81 个标量)
   终局分是整数 + A，赢就是正的分数。另有一个胜率输出（MCTS 与显示用）。
 * **策略头分两级**：cell 标量用于"短名单"（选哪些格子进入搜索），number logit 用于格内
   数字排序。这是把 729 分支压到可用规模的关键，见第 5 节。
+  cell 标量的定义（二期修正后）：
+  `cell(c) = dot(E[c], cellW + modW·tanh(modH·ctx)) + cellB + cellPos[c] + regionW·mean(E[region(c)])`，
+  `number(c,n) = dot(E[c], numW[n]) + numB[n] + numPos[c][n] + ctx·numCtx[n] + cell(c)`。
+  这四项位置/全局项不是装饰：**没有它们，策略头连 256 个局面都拟合不了**（见 4.2）。
 * 参数量：码本 177,100 × 32 = 5.67M，价值头 22k + 2k，策略头 ~600。总计 **5.7M**，
   文件 **11.1 MiB**（int16 码本 + float32 头）。
+
+### 4.2 为什么策略头必须有位置/全局项（二期的实测）
+
+码本特征是**平移不变**的：两个十字相同的格子得到同一个 logit。对价值（全场求和的一个数）
+没问题，对策略是致命的——搜索给两个同形格子的概率可以差 15 倍。
+
+过度拟合测试（256 个局面、400 步、同一份代码）：
+
+| 策略头 | loss | top1 |
+|---|---:|---:|
+| 只有局部十字 | 3.65 | 36% |
+| 加位置/区域/全局调制 | 2.36 | 82% |
+| （目标分布自身熵） | 1.63 | — |
+
+在 1.57M 真实局面上，这也只把 top1 从 6% 提到 10%：**半径 1 的十字对计分完备，对策略不够**。
+下一步是把半径扩到 4 的线特征（见 `PLAN_TRAINING.zh-CN.md` §7.5）。
 
 ### 4.1 与 Rapfi 的取舍对照
 
@@ -167,9 +187,10 @@ Python (torch)  ──train_distill.py──▶  student.bin (SHUYINUE)
                         nnue_move / Searcher ┘   src/net.cpp 只认这一个格式
 ```
 
-`SHUYINUE` 头 64 字节：magic、version、channels、codebookSize、groups、hidden1/2、
-globals、flags、featureScale(32)、policyScale(32768)。随后是 int16 码本、int16 策略向量、
-float32 价值头。C++ 读入时校验宽度与码本大小，不匹配直接拒绝（不会"猜"着用）。
+`SHUYINUE` 头 64 字节：magic、**version=2**、channels、codebookSize、groups、hidden1/2、
+globals、flags（bit0 胜率头，bit8-15 调制宽度）、featureScale(32)、policyScale(32768)。
+随后是 int16 码本、int16 的 cell/num/mod 权重、float32 的位置/区域/全局调制表与价值头。
+C++ 读入时校验版本、宽度、码本大小与调制宽度，不匹配直接拒绝（不会"猜"着用）。
 
 **对拍**：`python/tests/test_parity.py`（CTest 里叫 `shuyi_nnue_python`）用 Python 生成随机
 模型 → C++ 加载 → 6 局随机对局里取 18 个局面，比较 81 个模式索引、32 维特征和、24 维全局量、
@@ -187,7 +208,8 @@ AVX2+FMA 运行时分派，单线程搜索，64 MB TT。
 | 搜索吞吐（depth 5，72 个局面，随机权重一次冷机） | 444k nodes/s |
 | 搜索吞吐（depth 5，训练后模型三次） | **266 / 390 / 436k nodes/s**（中位 390k） |
 | 搜索吞吐（depth 8，单局面） | 425k nodes/s |
-| 纯价值头（随机 / 训练后） | 826k / 601–755k eval/s（1.2–1.7 µs/次） |
+| 纯价值头（随机 / 训练后 / v2 头） | 826k / 601–755k / 483–705k eval/s |
+| 搜索吞吐（depth 5，**v2 头**，真实语料训练） | **301 / 313k nodes/s** |
 | 每节点成本 | ≈ 2.3–3.8 µs（含策略排序、TT、增量特征） |
 | 有效分支因子（随机网络 = 最差排序） | 2.7–3.8（depth 4–7） |
 

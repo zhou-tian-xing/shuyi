@@ -42,7 +42,7 @@ int referenceEval(Board& board, Features& features, int a2) {
     float globals[kGlobals];
     buildGlobals(board, a2, globals);
     NetOut out;
-    testNet().value(features, globals, out);
+    testNet().valueOnly(features, globals, out);
     return clampToLimit(static_cast<int>(std::lround(out.score * 2.0f)));
 }
 

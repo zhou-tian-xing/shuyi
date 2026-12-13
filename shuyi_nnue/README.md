@@ -44,13 +44,28 @@ python/
 runs/           本地产物（语料、模型、日志），不入库
 ```
 
-## 现状（一期）
+## 现状（二期，2026-12-13）
 
-* 单线程 **266–436k nodes/s**（depth 5，训练后模型，本机笔记本），目标 150k；
+* 单线程 **301–313k nodes/s**（depth 5，v2 模型，本机笔记本），目标 150k；
 * 21 个 C++ 测试 + 2 个 Python 测试全绿（含关闭剪枝时与 plain minimax 逐值对拍，
   以及 Python↔C++ 的索引/特征/全部 logit 对拍）；
-* 端到端管线可用：教师标注 → 训练 → 导出 `.bin` → C++ 加载 → 搜索；
-* 一期**没有**产出有棋力的模型：冒烟训练只有 15k 局面（见训练计划 T0）。
+* 端到端可用：主线服务器 shard → 压缩拉取 → 稀疏语料 → 训练 → `SHUYINUE` → C++ 搜索；
+* **棋力还不够**：1.57M 局面训练出来的模型对 `mcts_nn` + b4c32 @512 visits **0 胜 5 负**，
+  分差 10–20（用一半的每步时间）。根因是策略特征半径，下一步写在
+  [`docs/PLAN_TRAINING.zh-CN.md`](docs/PLAN_TRAINING.zh-CN.md) §7.5。
+
+## 引擎（协议 v2）
+
+`shuyi_nnue/build/shuyi_nnue_engine.exe` 说同一份 `protocol/ENGINE_PROTOCOL.md`：
+`genmove` / `play` / `analyze` / `report` / `set_model` / `set_visits`（节点数）/ `set_a` 等，
+可以直接被界面或 `training/arena.py` 驱动。对局工具（两侧不同预算 + 每步耗时）：
+
+```bat
+python shuyi_nnue\python	ools\match_engines.py ^
+  --a nnue --a-exe shuyi_nnueuild\shuyi_nnue_engine.exe --a-model m.bin --a-nodes 200000 ^
+  --b mcts_nn --b-exe build\shuyi_engine.exe --b-model models4c32-s42012-d595499.bin --b-visits 512 ^
+  --games 20
+```
 
 ## 与 MCTS-NN 的分工
 

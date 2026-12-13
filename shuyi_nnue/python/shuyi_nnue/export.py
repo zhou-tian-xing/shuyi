@@ -1,13 +1,20 @@
-"""Read and write SHUYINUE model files -- the mirror of `src/net.cpp`.
+"""Read and write SHUYINUE model files (format v2) -- the mirror of src/net.cpp.
 
     header  64 bytes, little endian
-    arrays  codebook int16, cell policy int16, per-number policy int16,
-            value head float32
+    arrays  codebook int16, then the policy head's quantised vectors, its float
+            tables, then the value head
 
-Why a numpy reference forward lives here: the C++ side is the thing that must be
-fast, the Python side is the thing that must be *checkable*.  `numpy_forward`
-reproduces the C++ forward arithmetic (int16 dot products, float32 head) so
-`tests/test_parity.py` can compare the two without needing torch or a GPU.
+Two numbers in here are load-bearing:
+
+  * `FEATURE_SCALE = 32` -- the codebook's int16 unit.  Features are clamped to
+    +-512 real, i.e. +-16384 as int16, so the int32 accumulators cannot overflow.
+  * `POLICY_SCALE = 1024` -- the unit of cell/num/mod weights.  The quantised
+    ranges (codebook 16384, policy 2048, modulation 4096) are chosen so that a
+    32-wide int16 dot product stays below 2^31: the C++ side does that dot in
+    int32 and the parity test would catch an overflow instead of wrapping quietly.
+
+`numpy_forward` reproduces the C++ forward (int16 dots, float32 head) so
+`tests/test_parity.py` can compare the two without torch.
 """
 
 from __future__ import annotations
@@ -18,18 +25,18 @@ from pathlib import Path
 
 import numpy as np
 
-from . import patterns
-from .patterns import CELLS, CODEBOOK_SIZE, CELL_GROUP
+from .patterns import CELLS, CELL_GROUP, CODEBOOK_SIZE
 
 MAGIC = b"SHUYINUE"
-VERSION = 1
+VERSION = 2
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
+CONTEXT = 8
 
-
-def _binom() -> np.ndarray:
-    return patterns.BINOM
+CODEBOOK_CLAMP = 16384
+POLICY_CLAMP = 2048
+MOD_CLAMP = 4096
 
 
 @dataclass
@@ -37,13 +44,19 @@ class Arrays:
     codebook: np.ndarray      # (CODEBOOK_SIZE, C) int16
     cell_w: np.ndarray        # (C,) int16
     cell_b: float
+    cell_pos: np.ndarray      # (81,) float32
     num_w: np.ndarray         # (9, C) int16
     num_b: np.ndarray         # (9,) float32
-    num_g: np.ndarray         # (9, K) float32
+    num_pos: np.ndarray       # (81, 9) float32
+    region_w: np.ndarray      # (C,) float32
+    mod_w: np.ndarray         # (8, C) int16
+    mod_h_w: np.ndarray       # (8, 10C+K) float32
+    mod_h_b: np.ndarray       # (8,) float32
+    num_ctx: np.ndarray       # (9, 10C+K) float32
     v_w1: np.ndarray          # (H1, 10C+K) float32
-    v_b1: np.ndarray          # (H1,)
+    v_b1: np.ndarray
     v_w2: np.ndarray          # (H2, H1)
-    v_b2: np.ndarray          # (H2,)
+    v_b2: np.ndarray
     v_w3: np.ndarray          # (H2,)
     v_b3: float
     v_w4: np.ndarray          # (H2,)
@@ -55,45 +68,62 @@ class Arrays:
 
 
 def quantize_codebook(weights: np.ndarray) -> np.ndarray:
-    # int16 holds +-32767; the feature scale is 32, so real values must stay
-    # within +-900 for the int32 accumulators to stay exact.
-    return np.clip(np.rint(weights.astype(np.float64) * FEATURE_SCALE), -30000, 30000).astype(np.int16)
+    return np.clip(np.rint(weights.astype(np.float64) * FEATURE_SCALE),
+                   -CODEBOOK_CLAMP, CODEBOOK_CLAMP).astype(np.int16)
 
 
-def quantize_policy(weights: np.ndarray) -> np.ndarray:
-    return np.clip(np.rint(weights.astype(np.float64) * POLICY_SCALE), -30000, 30000).astype(np.int16)
+def quantize_policy(weights: np.ndarray, clamp: int = POLICY_CLAMP) -> np.ndarray:
+    return np.clip(np.rint(weights.astype(np.float64) * POLICY_SCALE), -clamp, clamp).astype(np.int16)
 
 
 def write_model(path: str | Path, arrays: Arrays) -> None:
     channels = arrays.codebook.shape[1]
     hidden1 = arrays.v_w1.shape[0]
     hidden2 = arrays.v_w2.shape[0]
-    globals_dim = arrays.num_g.shape[1]
+    globals_dim = arrays.num_ctx.shape[1] - 10 * channels
     value_input = arrays.v_w1.shape[1]
     assert arrays.codebook.shape[0] == CODEBOOK_SIZE, "codebook size mismatch"
     assert value_input == 10 * channels + globals_dim, "value head input width mismatch"
+    assert arrays.mod_w.shape == (CONTEXT, channels), "modulation shape mismatch"
+    flags = 1 | (CONTEXT << 8)
     header = struct.pack(
         "<8sIIIIIIIIffIIQ",
         MAGIC, VERSION, channels, CODEBOOK_SIZE, 9, hidden1, hidden2, globals_dim,
-        1, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE, 0, 0, 0,
+        flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE, 0, 0, 0,
     )
     assert len(header) == HEADER_SIZE
     with open(path, "wb") as handle:
         handle.write(header)
-        handle.write(np.ascontiguousarray(arrays.codebook, dtype=np.int16).tobytes())
-        handle.write(np.ascontiguousarray(arrays.cell_w, dtype=np.int16).tobytes())
-        handle.write(struct.pack("<f", float(arrays.cell_b)))
-        handle.write(np.ascontiguousarray(arrays.num_w, dtype=np.int16).tobytes())
-        handle.write(np.ascontiguousarray(arrays.num_b, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.num_g, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.v_w1, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.v_b1, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.v_w2, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.v_b2, dtype=np.float32).tobytes())
-        handle.write(np.ascontiguousarray(arrays.v_w3, dtype=np.float32).tobytes())
-        handle.write(struct.pack("<f", float(arrays.v_b3)))
-        handle.write(np.ascontiguousarray(arrays.v_w4, dtype=np.float32).tobytes())
-        handle.write(struct.pack("<f", float(arrays.v_b4)))
+
+        def put_i16(a):
+            handle.write(np.ascontiguousarray(a, dtype=np.int16).tobytes())
+
+        def put_f32(a):
+            handle.write(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+
+        def put_scalar(v):
+            handle.write(struct.pack("<f", float(v)))
+
+        put_i16(arrays.codebook)
+        put_i16(arrays.cell_w)
+        put_scalar(arrays.cell_b)
+        put_f32(arrays.cell_pos)
+        put_i16(arrays.num_w)
+        put_f32(arrays.num_b)
+        put_f32(arrays.num_pos)
+        put_f32(arrays.region_w)
+        put_i16(arrays.mod_w)
+        put_f32(arrays.mod_h_w)
+        put_f32(arrays.mod_h_b)
+        put_f32(arrays.num_ctx)
+        put_f32(arrays.v_w1)
+        put_f32(arrays.v_b1)
+        put_f32(arrays.v_w2)
+        put_f32(arrays.v_b2)
+        put_f32(arrays.v_w3)
+        put_scalar(arrays.v_b3)
+        put_f32(arrays.v_w4)
+        put_scalar(arrays.v_b4)
 
 
 def read_model(path: str | Path) -> Arrays:
@@ -103,9 +133,11 @@ def read_model(path: str | Path) -> Arrays:
     (version, channels, codebook_size, groups, hidden1, hidden2, globals_dim, flags,
      feature_scale, policy_scale) = struct.unpack_from("<IIIIIIIIff", raw, 8)
     if version != VERSION:
-        raise ValueError(f"unsupported version {version}")
+        raise ValueError(f"unsupported version {version} (this build reads v{VERSION})")
     if codebook_size != CODEBOOK_SIZE or groups != 9:
         raise ValueError("codebook/group count mismatch")
+    if ((flags >> 8) & 0xFF) != CONTEXT:
+        raise ValueError("unexpected context width")
     offset = HEADER_SIZE
 
     def take_int16(count: int) -> np.ndarray:
@@ -126,13 +158,20 @@ def read_model(path: str | Path) -> Arrays:
         offset += 4
         return float(value)
 
+    value_input = 10 * channels + globals_dim
     codebook = take_int16(codebook_size * channels).reshape(codebook_size, channels)
     cell_w = take_int16(channels)
     cell_b = take_scalar()
+    cell_pos = take_float32(CELLS)
     num_w = take_int16(9 * channels).reshape(9, channels)
     num_b = take_float32(9)
-    num_g = take_float32(9 * globals_dim).reshape(9, globals_dim)
-    v_w1 = take_float32(hidden1 * (10 * channels + globals_dim)).reshape(hidden1, 10 * channels + globals_dim)
+    num_pos = take_float32(CELLS * 9).reshape(CELLS, 9)
+    region_w = take_float32(channels)
+    mod_w = take_int16(CONTEXT * channels).reshape(CONTEXT, channels)
+    mod_h_w = take_float32(CONTEXT * value_input).reshape(CONTEXT, value_input)
+    mod_h_b = take_float32(CONTEXT)
+    num_ctx = take_float32(9 * value_input).reshape(9, value_input)
+    v_w1 = take_float32(hidden1 * value_input).reshape(hidden1, value_input)
     v_b1 = take_float32(hidden1)
     v_w2 = take_float32(hidden2 * hidden1).reshape(hidden2, hidden1)
     v_b2 = take_float32(hidden2)
@@ -140,35 +179,52 @@ def read_model(path: str | Path) -> Arrays:
     v_b3 = take_scalar()
     v_w4 = take_float32(hidden2)
     v_b4 = take_scalar()
-    return Arrays(codebook, cell_w, cell_b, num_w, num_b, num_g, v_w1, v_b1, v_w2, v_b2,
-                  v_w3, v_b3, v_w4, v_b4)
+    return Arrays(codebook, cell_w, cell_b, cell_pos, num_w, num_b, num_pos, region_w,
+                  mod_w, mod_h_w, mod_h_b, num_ctx, v_w1, v_b1, v_w2, v_b2, v_w3, v_b3,
+                  v_w4, v_b4)
 
 
-def pooled_from_indices(indices: np.ndarray, codebook: np.ndarray) -> np.ndarray:
-    """(N, 81) indices -> (N, 10C) pooled features, float32."""
-    e = codebook[indices].astype(np.float32)  # N,81,C
-    n, cells, c = e.shape
+def pooled_from_indices(indices: np.ndarray, codebook: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(N, 81) -> (mean over the board, region means), both divided by the feature scale."""
+    e = codebook[indices].astype(np.float32)
+    n, _cells, c = e.shape
     mean = e.mean(axis=1) / FEATURE_SCALE
-    groups = e.reshape(n, 3, 3, 3, 3, c).mean(axis=(2, 4)).reshape(n, 9, c) / FEATURE_SCALE
-    return np.concatenate([mean, groups.reshape(n, 9 * c)], axis=1).astype(np.float32)
+    regions = e.reshape(n, 3, 3, 3, 3, c).mean(axis=(2, 4)).reshape(n, 9, c) / FEATURE_SCALE
+    return mean, regions
+
+
+def build_ctx(indices: np.ndarray, globals_: np.ndarray, codebook: np.ndarray) -> np.ndarray:
+    mean, regions = pooled_from_indices(indices, codebook)
+    n = indices.shape[0]
+    return np.concatenate(
+        [mean, regions.reshape(n, 9 * codebook.shape[1]), globals_.astype(np.float32)], axis=1)
 
 
 def numpy_forward(arrays: Arrays, indices: np.ndarray, globals_: np.ndarray) -> dict:
-    """The C++ forward, in numpy.  Returns score (points), win, cell and number logits."""
-    x = np.concatenate([pooled_from_indices(indices, arrays.codebook), globals_.astype(np.float32)], axis=1)
-    h1 = np.maximum(x @ arrays.v_w1.T.astype(np.float32) + arrays.v_b1, 0.0)
+    """The C++ forward, in numpy.  Returns score, win, cell and number logits."""
+    ctx = build_ctx(indices, globals_, arrays.codebook)
+    _, regions = pooled_from_indices(indices, arrays.codebook)
+
+    h1 = np.maximum(ctx @ arrays.v_w1.T.astype(np.float32) + arrays.v_b1, 0.0)
     h2 = np.maximum(h1 @ arrays.v_w2.T.astype(np.float32) + arrays.v_b2, 0.0)
     score = h2 @ arrays.v_w3.astype(np.float32) + arrays.v_b3
-    win_logit = h2 @ arrays.v_w4.astype(np.float32) + arrays.v_b4
-    win = 1.0 / (1.0 + np.exp(-win_logit))
+    win = 1.0 / (1.0 + np.exp(-(h2 @ arrays.v_w4.astype(np.float32) + arrays.v_b4)))
 
-    rows = arrays.codebook[indices].astype(np.int32)      # N,81,C
-    cell_int = rows @ arrays.cell_w.astype(np.int32)      # exact int32
-    cell = cell_int.astype(np.float32) / (FEATURE_SCALE * POLICY_SCALE) + arrays.cell_b
-    num_int = np.einsum("nk,bck->bcn", arrays.num_w.astype(np.int32), rows)
-    num = num_int.astype(np.float32) / (FEATURE_SCALE * POLICY_SCALE)
-    num = num + arrays.num_b.reshape(1, 1, 9)
-    num = num + globals_.astype(np.float32) @ arrays.num_g.T
+    unit = 1.0 / (FEATURE_SCALE * POLICY_SCALE)
+    hctx = np.tanh(ctx @ arrays.mod_h_w.T.astype(np.float32) + arrays.mod_h_b)
+    w_node = arrays.cell_w.astype(np.int64)[None, :] + np.rint(
+        hctx @ arrays.mod_w.astype(np.float32))
+    w_node = np.clip(w_node, -32768, 32767).astype(np.int64)
+
+    rows = arrays.codebook[indices].astype(np.int64)  # N, 81, C
+    local = np.einsum("nck,nk->nc", rows, w_node).astype(np.float32) * unit
+    region_score = regions @ arrays.region_w.astype(np.float32)  # N, 9
+    cell = local + arrays.cell_b + arrays.cell_pos[None, :] + region_score[:, CELL_GROUP]
+
+    num_int = np.einsum("nck,ok->nco", rows, arrays.num_w.astype(np.int64)).astype(np.float32)
+    num = num_int * unit + arrays.num_b.reshape(1, 1, 9) + arrays.num_pos.reshape(1, CELLS, 9)
+    num = num + (ctx @ arrays.num_ctx.T.astype(np.float32))[:, None, :]
+    num = num + cell[:, :, None]
     return {"score": score, "win": win, "cell": cell, "num": num}
 
 
@@ -177,22 +233,28 @@ def arrays_from_torch(model) -> Arrays:
     import torch  # local import: only training needs torch
 
     with torch.no_grad():
-        codebook = quantize_codebook(model.codebook.weight.detach().cpu().numpy())
-        cell_w = quantize_policy(model.cell_w.detach().cpu().numpy())
-        num_w = quantize_policy(model.num_w.detach().cpu().numpy())
+        def f32(t):
+            return t.detach().cpu().numpy().astype(np.float32)
+
         return Arrays(
-            codebook=codebook,
-            cell_w=cell_w,
+            codebook=quantize_codebook(model.codebook.weight.detach().cpu().numpy()),
+            cell_w=quantize_policy(model.cell_w.detach().cpu().numpy()),
             cell_b=float(model.cell_b.detach().cpu()),
-            num_w=num_w,
-            num_b=model.num_b.detach().cpu().numpy().astype(np.float32),
-            num_g=model.num_g.detach().cpu().numpy().astype(np.float32),
-            v_w1=model.v1.weight.detach().cpu().numpy().astype(np.float32),
-            v_b1=model.v1.bias.detach().cpu().numpy().astype(np.float32),
-            v_w2=model.v2.weight.detach().cpu().numpy().astype(np.float32),
-            v_b2=model.v2.bias.detach().cpu().numpy().astype(np.float32),
-            v_w3=model.v3.weight.detach().cpu().numpy().reshape(-1).astype(np.float32),
+            cell_pos=f32(model.cell_pos).reshape(-1),
+            num_w=quantize_policy(model.num_w.detach().cpu().numpy()),
+            num_b=f32(model.num_b).reshape(-1),
+            num_pos=f32(model.num_pos).reshape(CELLS, 9),
+            region_w=f32(model.reg_w).reshape(-1),
+            mod_w=quantize_policy(model.mod_w.detach().cpu().numpy(), MOD_CLAMP),
+            mod_h_w=f32(model.mod_h.weight),
+            mod_h_b=f32(model.mod_h.bias),
+            num_ctx=f32(model.num_ctx),
+            v_w1=f32(model.v1.weight),
+            v_b1=f32(model.v1.bias),
+            v_w2=f32(model.v2.weight),
+            v_b2=f32(model.v2.bias),
+            v_w3=f32(model.v3.weight).reshape(-1),
             v_b3=float(model.v3.bias.detach().cpu()),
-            v_w4=model.v4.weight.detach().cpu().numpy().reshape(-1).astype(np.float32),
+            v_w4=f32(model.v4.weight).reshape(-1),
             v_b4=float(model.v4.bias.detach().cpu()),
         )

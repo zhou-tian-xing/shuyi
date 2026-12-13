@@ -22,6 +22,7 @@
 #include "shuyi_nnue/net.h"
 #include "shuyi_nnue/tt.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,10 @@ struct SearchLimits {
 struct RootMoveInfo {
     std::uint16_t move = kMoveNone;
     int score2 = 0;
+    // Nodes the search spent inside this move's subtree.  Alpha-beta has no
+    // "visits" per move, but this is the honest analogue and it is what a front
+    // end needs to rank candidates.
+    std::int64_t nodes = 0;
 };
 
 struct SearchResult {
@@ -82,6 +87,11 @@ public:
     void setHashMb(std::size_t megabytes);
     void clear();
 
+    // Asynchronous stop for a protocol front end: `search` returns as soon as
+    // the flag is seen (its partial iteration is discarded).  Cleared at the
+    // start of every search.
+    void requestStop() { stopRequested_.store(true, std::memory_order_relaxed); }
+
     // Plays and undoes its own moves; the caller's board is unchanged.
     SearchResult search(Board& board, const SearchLimits& limits);
 
@@ -100,13 +110,12 @@ private:
         float numScore[kCellSlots][9];
         std::uint8_t numCount[kCellSlots];
         int cells[kCellSlots];
-        float cellLogit[kCells];
+        NodeEval node;
         int cellCount = 0;
         std::uint16_t killers[2];
         int count = 0;
         int staticEval = 0;
-        bool hasStatic = false;
-        bool hasCellLogits = false;
+        bool hasEval = false;
     };
 
     int negamax(Board& board, int depth, int alpha, int beta, int ply, bool pvNode);
@@ -114,8 +123,7 @@ private:
     void checkLimits();
     int cellWidth(int depth, bool pvNode) const;
     int buildMoves(Board& board, int ply, int cellWidth, std::uint16_t ttMove);
-    void ensureCellLogits(Board& board, int ply);
-    int ensureStaticEval(Board& board, int ply);
+    int ensureEval(Board& board, int ply);
     void updateKillers(PlyFrame& frame, std::uint16_t move);
     void recordHistory(int side, std::uint16_t move, int depth);
 
@@ -128,6 +136,7 @@ private:
 
     std::int64_t nodes_ = 0;
     bool stopped_ = false;
+    std::atomic<bool> stopRequested_{false};
     Clock::time_point start_{};
     int timeLimitMs_ = 0;
     std::int64_t nodeLimit_ = 0;
@@ -139,6 +148,7 @@ private:
 
     std::vector<std::uint16_t> rootMoves_;
     std::vector<int> rootScores_;
+    std::vector<std::int64_t> rootNodes_;
 };
 
 }  // namespace shuyi::nnue

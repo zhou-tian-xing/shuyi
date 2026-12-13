@@ -12,7 +12,7 @@ namespace shuyi::nnue {
 namespace {
 
 constexpr char kMagic[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'U', 'E'};
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kVersion = 2;
 constexpr std::size_t kHeaderSize = 64;
 constexpr std::uint32_t kFlagWinHead = 1u;
 
@@ -32,6 +32,10 @@ struct Header {
     float policyScale = 0.0f;
 };
 
+inline std::uint32_t packFlags() {
+    return kFlagWinHead | (static_cast<std::uint32_t>(kContext) << 8);
+}
+
 }  // namespace
 
 void buildGlobals(const Board& board, int a2, float* out) {
@@ -47,6 +51,94 @@ void buildGlobals(const Board& board, int a2, float* out) {
     const float a = static_cast<float>(a2) * 0.5f;
     out[22] = a * 0.1f;
     out[23] = std::fabs(a) * 0.1f;
+}
+
+void Net::buildContext(const Features& features, const float* globals, float* ctx) const {
+    const float invCell = featureUnit() * (1.0f / 81.0f);
+    const float invGroup = featureUnit() * (1.0f / 9.0f);
+    const std::int32_t* sum = features.sum();
+    for (int k = 0; k < kChannels; ++k) ctx[k] = static_cast<float>(sum[k]) * invCell;
+    for (int g = 0; g < kGroups; ++g) {
+        const std::int32_t* grp = features.group(g);
+        float* dst = ctx + kChannels + g * kChannels;
+        for (int k = 0; k < kChannels; ++k) dst[k] = static_cast<float>(grp[k]) * invGroup;
+    }
+    std::memcpy(ctx + 10 * kChannels, globals, sizeof(float) * kGlobals);
+}
+
+void Net::valueFromContext(const float* ctx, NetOut& out) const {
+    alignas(32) float h1[kHidden1];
+    simd::gemvF32(h1, vW1_.data(), ctx, vB1_.data(), kHidden1, kValueInput);
+    for (int i = 0; i < kHidden1; ++i) h1[i] = h1[i] > 0.0f ? h1[i] : 0.0f;
+    alignas(32) float h2[kHidden2];
+    simd::gemvF32(h2, vW2_.data(), h1, vB2_.data(), kHidden2, kHidden1);
+    for (int i = 0; i < kHidden2; ++i) h2[i] = h2[i] > 0.0f ? h2[i] : 0.0f;
+    out.score = vB3_ + simd::dotF32(h2, vW3_.data(), kHidden2);
+    const float winLogit = vB4_ + simd::dotF32(h2, vW4_.data(), kHidden2);
+    out.win = 1.0f / (1.0f + std::exp(-winLogit));
+}
+
+void Net::prepare(const Features& features, const float* globals, NodeEval& node) const {
+    buildContext(features, globals, node.ctx);
+    NetOut out;
+    valueFromContext(node.ctx, out);
+    node.score = out.score;
+    node.win = out.win;
+
+    // Global modulation of the cell weights: w_node = cellW + modW*tanh(modH*ctx).
+    alignas(32) float hctxRaw[kContext];
+    simd::gemvF32(hctxRaw, modHW_.data(), node.ctx, modHB_.data(), kContext, kValueInput);
+    for (int j = 0; j < kContext; ++j) node.h8[j] = std::tanh(hctxRaw[j]);
+    for (int k = 0; k < kChannels; ++k) {
+        // modW is stored context-major (context, channels), like the file.
+        float delta = 0.0f;
+        for (int j = 0; j < kContext; ++j)
+            delta += static_cast<float>(modW_[static_cast<std::size_t>(j) * kChannels + k]) *
+                     node.h8[j];
+        const long long quantised = cellW_[k] + std::llround(delta);
+        node.wNode[k] = static_cast<std::int16_t>(
+            quantised > 32767 ? 32767 : (quantised < -32768 ? -32768 : quantised));
+    }
+
+    // Region scores: one dot product per 3x3 block.
+    const float invGroup = featureUnit() * (1.0f / 9.0f);
+    for (int g = 0; g < kGroups; ++g) {
+        const std::int32_t* grp = features.group(g);
+        alignas(32) float scaled[kChannels];
+        for (int k = 0; k < kChannels; ++k) scaled[k] = static_cast<float>(grp[k]) * invGroup;
+        node.regionScore[g] = simd::dotF32(scaled, regionW_.data(), kChannels);
+    }
+
+    // The per-number global prior: nine dot products per node.
+    for (int n = 0; n < 9; ++n)
+        node.numCtx[n] = simd::dotF32(
+            node.ctx, numCtx_.data() + static_cast<std::size_t>(n) * kValueInput, kValueInput);
+
+    const float unit = policyUnit();
+    for (int c = 0; c < kCells; ++c) {
+        const float local =
+            static_cast<float>(simd::dotI16(features.cell(c), node.wNode, kChannels)) * unit;
+        node.cell[c] = local + cellB_ + cellPos_[c] + node.regionScore[pattern::groupOf(c)];
+    }
+}
+
+void Net::valueOnly(const Features& features, const float* globals, NetOut& out) const {
+    alignas(32) float ctx[kValueInput];
+    buildContext(features, globals, ctx);
+    valueFromContext(ctx, out);
+}
+
+void Net::numberLogits(const Features& features, const NodeEval& node, int cell,
+                       float* out) const {
+    const float unit = policyUnit();
+    const std::int32_t* row =
+        numTable_.data() + static_cast<std::size_t>(features.pattern(cell)) * 9;
+    const float cellScore = node.cell[cell];
+    const int base = cell * 9;
+    for (int n = 0; n < 9; ++n) {
+        out[n] = static_cast<float>(row[n]) * unit + numB_[n] + numPos_[base + n] +
+                 node.numCtx[n] + cellScore;
+    }
 }
 
 bool Net::load(const std::string& path, std::string* error) {
@@ -81,9 +173,9 @@ bool Net::load(const std::string& path, std::string* error) {
         std::fclose(file);
         return false;
     };
-    if (h.version != kVersion) return fail("unsupported model version");
+    if (h.version != kVersion) return fail("unsupported model version (this build reads v2)");
     if (h.channels != static_cast<std::uint32_t>(kChannels))
-        return fail("model width does not match this build (rebuild with the same kChannels)");
+        return fail("model width does not match this build");
     if (h.codebookSize != static_cast<std::uint32_t>(pattern::kCodebookSize))
         return fail("model codebook size does not match the pattern encoding");
     if (h.groups != static_cast<std::uint32_t>(kGroups)) return fail("unexpected group count");
@@ -91,12 +183,20 @@ bool Net::load(const std::string& path, std::string* error) {
         h.hidden2 != static_cast<std::uint32_t>(kHidden2))
         return fail("unexpected value-head width");
     if (h.globals != static_cast<std::uint32_t>(kGlobals)) return fail("unexpected global width");
+    if (((h.flags >> 8) & 0xFF) != static_cast<std::uint32_t>(kContext))
+        return fail("unexpected context width");
     if (std::fabs(h.featureScale - kFeatureScale) > 1e-3f) return fail("unexpected feature scale");
 
     codebook_.resize(static_cast<std::size_t>(h.codebookSize) * kChannels);
     cellW_.resize(kChannels);
+    cellPos_.resize(kCells);
     numW_.resize(9 * kChannels);
-    numG_.resize(9 * kGlobals);
+    numPos_.resize(kCells * 9);
+    regionW_.resize(kChannels);
+    modW_.resize(static_cast<std::size_t>(kContext) * kChannels);
+    modHW_.resize(static_cast<std::size_t>(kContext) * kValueInput);
+    modHB_.resize(kContext);
+    numCtx_.resize(static_cast<std::size_t>(9) * kValueInput);
     vW1_.resize(static_cast<std::size_t>(kHidden1) * kValueInput);
     vB1_.resize(kHidden1);
     vW2_.resize(static_cast<std::size_t>(kHidden2) * kHidden1);
@@ -107,19 +207,25 @@ bool Net::load(const std::string& path, std::string* error) {
     auto read = [&](void* dst, std::size_t bytes) {
         return std::fread(dst, 1, bytes, file) == bytes;
     };
-    if (!read(codebook_.data(), codebook_.size() * sizeof(std::int16_t)) ||
-        !read(cellW_.data(), cellW_.size() * sizeof(std::int16_t)) ||
-        !read(&cellB_, sizeof(float)) ||
-        !read(numW_.data(), numW_.size() * sizeof(std::int16_t)) ||
-        !read(numB_, sizeof(numB_)) || !read(numG_.data(), numG_.size() * sizeof(float)) ||
-        !read(vW1_.data(), vW1_.size() * sizeof(float)) ||
-        !read(vB1_.data(), vB1_.size() * sizeof(float)) ||
-        !read(vW2_.data(), vW2_.size() * sizeof(float)) ||
-        !read(vB2_.data(), vB2_.size() * sizeof(float)) ||
-        !read(vW3_.data(), vW3_.size() * sizeof(float)) || !read(&vB3_, sizeof(float)) ||
-        !read(vW4_.data(), vW4_.size() * sizeof(float)) || !read(&vB4_, sizeof(float))) {
-        return fail("truncated model file");
-    }
+    bool good = read(codebook_.data(), codebook_.size() * sizeof(std::int16_t)) &&
+                read(cellW_.data(), cellW_.size() * sizeof(std::int16_t)) &&
+                read(&cellB_, sizeof(float)) &&
+                read(cellPos_.data(), cellPos_.size() * sizeof(float)) &&
+                read(numW_.data(), numW_.size() * sizeof(std::int16_t)) &&
+                read(numB_, sizeof(numB_)) &&
+                read(numPos_.data(), numPos_.size() * sizeof(float)) &&
+                read(regionW_.data(), regionW_.size() * sizeof(float)) &&
+                read(modW_.data(), modW_.size() * sizeof(std::int16_t)) &&
+                read(modHW_.data(), modHW_.size() * sizeof(float)) &&
+                read(modHB_.data(), modHB_.size() * sizeof(float)) &&
+                read(numCtx_.data(), numCtx_.size() * sizeof(float)) &&
+                read(vW1_.data(), vW1_.size() * sizeof(float)) &&
+                read(vB1_.data(), vB1_.size() * sizeof(float)) &&
+                read(vW2_.data(), vW2_.size() * sizeof(float)) &&
+                read(vB2_.data(), vB2_.size() * sizeof(float)) &&
+                read(vW3_.data(), vW3_.size() * sizeof(float)) && read(&vB3_, sizeof(float)) &&
+                read(vW4_.data(), vW4_.size() * sizeof(float)) && read(&vB4_, sizeof(float));
+    if (!good) return fail("truncated model file");
     std::fclose(file);
     loaded_ = true;
     rebuildDerived();
@@ -127,9 +233,13 @@ bool Net::load(const std::string& path, std::string* error) {
 }
 
 void Net::rebuildDerived() {
-    cellScore_.resize(codebookEntries());
-    for (std::size_t i = 0; i < cellScore_.size(); ++i) {
-        cellScore_[i] = simd::dotI16(codebook_.data() + i * kChannels, cellW_.data(), kChannels);
+    numTable_.resize(codebookEntries() * 9);
+    for (std::size_t i = 0; i < codebookEntries(); ++i) {
+        const std::int16_t* row = codebook_.data() + i * kChannels;
+        std::int32_t* dst = numTable_.data() + i * 9;
+        for (int n = 0; n < 9; ++n)
+            dst[n] = simd::dotI16(row, numW_.data() + static_cast<std::size_t>(n) * kChannels,
+                                  kChannels);
     }
 }
 
@@ -152,7 +262,7 @@ bool Net::save(const std::string& path, std::string* error) const {
     const std::uint32_t hidden1 = kHidden1;
     const std::uint32_t hidden2 = kHidden2;
     const std::uint32_t globals = kGlobals;
-    const std::uint32_t flags = kFlagWinHead;
+    const std::uint32_t flags = packFlags();
     const float featureScale = kFeatureScale;
     const float policyScale = kFeatureScale * 1024.0f;
     std::memcpy(header + 8, &version, 4);
@@ -173,8 +283,14 @@ bool Net::save(const std::string& path, std::string* error) const {
     ok = ok && write(codebook_.data(), codebook_.size() * sizeof(std::int16_t)) &&
          write(cellW_.data(), cellW_.size() * sizeof(std::int16_t)) &&
          write(&cellB_, sizeof(float)) &&
+         write(cellPos_.data(), cellPos_.size() * sizeof(float)) &&
          write(numW_.data(), numW_.size() * sizeof(std::int16_t)) &&
-         write(numB_, sizeof(numB_)) && write(numG_.data(), numG_.size() * sizeof(float)) &&
+         write(numB_, sizeof(numB_)) && write(numPos_.data(), numPos_.size() * sizeof(float)) &&
+         write(regionW_.data(), regionW_.size() * sizeof(float)) &&
+         write(modW_.data(), modW_.size() * sizeof(std::int16_t)) &&
+         write(modHW_.data(), modHW_.size() * sizeof(float)) &&
+         write(modHB_.data(), modHB_.size() * sizeof(float)) &&
+         write(numCtx_.data(), numCtx_.size() * sizeof(float)) &&
          write(vW1_.data(), vW1_.size() * sizeof(float)) &&
          write(vB1_.data(), vB1_.size() * sizeof(float)) &&
          write(vW2_.data(), vW2_.size() * sizeof(float)) &&
@@ -191,25 +307,33 @@ bool Net::save(const std::string& path, std::string* error) const {
 
 void Net::initRandom(std::uint64_t seed) {
     std::mt19937_64 rng(seed);
-    // Codebook rows live in [-512, 512] so that the int32 accumulators cannot
-    // overflow and play/undo stays exact.
-    auto codeValue = [&]() { return static_cast<std::int16_t>(static_cast<int>(rng() % 1025) - 512); };
-    codebook_.resize(static_cast<std::size_t>(pattern::kCodebookSize) * kChannels);
-    for (auto& v : codebook_) v = codeValue();
-    cellW_.resize(kChannels);
-    for (auto& v : cellW_) v = static_cast<std::int16_t>(static_cast<int>(rng() % 1025) - 512);
-    numW_.resize(9 * kChannels);
-    for (auto& v : numW_) v = static_cast<std::int16_t>(static_cast<int>(rng() % 1025) - 512);
-    numG_.resize(9 * kGlobals);
     const auto uniform = [&](float scale) {
         return (static_cast<float>(rng() % 10001) / 10000.0f - 0.5f) * 2.0f * scale;
     };
-    for (auto& v : numG_) v = uniform(0.05f);
+    const auto quant = [&]() { return static_cast<std::int16_t>(static_cast<int>(rng() % 1025) - 512); };
+    codebook_.resize(static_cast<std::size_t>(pattern::kCodebookSize) * kChannels);
+    for (auto& v : codebook_) v = quant();
+    cellW_.resize(kChannels);
+    for (auto& v : cellW_) v = quant();
+    numW_.resize(9 * kChannels);
+    for (auto& v : numW_) v = quant();
+    cellPos_.resize(kCells);
+    for (auto& v : cellPos_) v = uniform(0.05f);
+    numPos_.resize(kCells * 9);
+    for (auto& v : numPos_) v = uniform(0.05f);
+    regionW_.resize(kChannels);
+    for (auto& v : regionW_) v = uniform(0.05f);
+    modW_.resize(static_cast<std::size_t>(kContext) * kChannels);
+    for (auto& v : modW_) v = static_cast<std::int16_t>(static_cast<int>(rng() % 33) - 16);
+    modHW_.assign(static_cast<std::size_t>(kContext) * kValueInput, 0.0f);
+    const float modScale = 1.0f / std::sqrt(static_cast<float>(kValueInput));
+    for (auto& v : modHW_) v = uniform(modScale);
+    modHB_.assign(kContext, 0.0f);
+    numCtx_.assign(static_cast<std::size_t>(9) * kValueInput, 0.0f);
+    for (auto& v : numCtx_) v = uniform(modScale);
     cellB_ = uniform(0.05f);
     for (int i = 0; i < 9; ++i) numB_[i] = uniform(0.05f);
 
-    // A tiny, non-degenerate value head: random weights scaled by 1/sqrt(fan-in),
-    // which is what keeps the output in a sane range so search tests are stable.
     vW1_.assign(static_cast<std::size_t>(kHidden1) * kValueInput, 0.0f);
     const float scale1 = 1.0f / std::sqrt(static_cast<float>(kValueInput));
     for (auto& v : vW1_) v = uniform(scale1 * 3.0f);
@@ -231,8 +355,14 @@ void Net::initRandom(std::uint64_t seed) {
 void Net::initZero() {
     codebook_.assign(static_cast<std::size_t>(pattern::kCodebookSize) * kChannels, 0);
     cellW_.assign(kChannels, 0);
+    cellPos_.assign(kCells, 0.0f);
     numW_.assign(9 * kChannels, 0);
-    numG_.assign(9 * kGlobals, 0.0f);
+    numPos_.assign(kCells * 9, 0.0f);
+    regionW_.assign(kChannels, 0.0f);
+    modW_.assign(static_cast<std::size_t>(kContext) * kChannels, 0);
+    modHW_.assign(static_cast<std::size_t>(kContext) * kValueInput, 0.0f);
+    modHB_.assign(kContext, 0.0f);
+    numCtx_.assign(static_cast<std::size_t>(9) * kValueInput, 0.0f);
     cellB_ = 0.0f;
     for (int i = 0; i < 9; ++i) numB_[i] = 0.0f;
     vW1_.assign(static_cast<std::size_t>(kHidden1) * kValueInput, 0.0f);
@@ -245,52 +375,6 @@ void Net::initZero() {
     vB4_ = 0.0f;
     loaded_ = true;
     rebuildDerived();
-}
-
-void Net::value(const Features& features, const float* globals, NetOut& out) const {
-    alignas(32) float x[kValueInput];
-    const float unit = featureUnit();
-    const float invCell = unit * (1.0f / 81.0f);
-    const float invGroup = unit * (1.0f / 9.0f);
-    const std::int32_t* sum = features.sum();
-    for (int k = 0; k < kChannels; ++k) x[k] = static_cast<float>(sum[k]) * invCell;
-    for (int g = 0; g < kGroups; ++g) {
-        const std::int32_t* grp = features.group(g);
-        float* dst = x + kChannels + g * kChannels;
-        for (int k = 0; k < kChannels; ++k) dst[k] = static_cast<float>(grp[k]) * invGroup;
-    }
-    std::memcpy(x + 10 * kChannels, globals, sizeof(float) * kGlobals);
-
-    alignas(32) float h1[kHidden1];
-    simd::gemvF32(h1, vW1_.data(), x, vB1_.data(), kHidden1, kValueInput);
-    for (int i = 0; i < kHidden1; ++i) h1[i] = h1[i] > 0.0f ? h1[i] : 0.0f;
-
-    alignas(32) float h2[kHidden2];
-    simd::gemvF32(h2, vW2_.data(), h1, vB2_.data(), kHidden2, kHidden1);
-    for (int i = 0; i < kHidden2; ++i) h2[i] = h2[i] > 0.0f ? h2[i] : 0.0f;
-
-    out.score = vB3_ + simd::dotF32(h2, vW3_.data(), kHidden2);
-    const float winLogit = vB4_ + simd::dotF32(h2, vW4_.data(), kHidden2);
-    out.win = 1.0f / (1.0f + std::exp(-winLogit));
-}
-
-void Net::cellLogits(const Features& features, float* out) const {
-    const float unit = policyUnit();
-    for (int c = 0; c < kCells; ++c) {
-        out[c] = cellB_ + static_cast<float>(cellScore_[static_cast<std::size_t>(features.pattern(c))]) * unit;
-    }
-}
-
-void Net::numberLogits(const Features& features, const float* globals, int cell, float* out) const {
-    const float unit = policyUnit();
-    const std::int16_t* feat = features.cell(cell);
-    for (int n = 0; n < 9; ++n) {
-        float v = numB_[n];
-        v += static_cast<float>(simd::dotI16(feat, numW_.data() + static_cast<std::size_t>(n) * kChannels,
-                                             kChannels)) * unit;
-        v += simd::dotF32(globals, numG_.data() + static_cast<std::size_t>(n) * kGlobals, kGlobals);
-        out[n] = v;
-    }
 }
 
 }  // namespace shuyi::nnue

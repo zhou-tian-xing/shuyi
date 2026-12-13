@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
     NetOut out;
     const auto evalStart = Clock::now();
     for (int i = 0; i < runs; ++i) {
-        net.value(features, globals, out);
+        net.valueOnly(features, globals, out);
     }
     const auto evalUs =
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - evalStart).count();

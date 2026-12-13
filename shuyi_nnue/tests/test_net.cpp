@@ -37,12 +37,14 @@ TEST_CASE(netSaveLoadRoundTrip) {
     for (int ply = 0; ply < 12; ++ply) {
         float globals[kGlobals];
         buildGlobals(board, 1, globals);
-        NetOut a;
-        NetOut b;
-        net.value(features, globals, a);
-        loaded.value(features, globals, b);
+        NodeEval a;
+        NodeEval b;
+        net.prepare(features, globals, a);
+        loaded.prepare(features, globals, b);
         CHECK(a.score == b.score);
         CHECK(a.win == b.win);
+        for (int c = 0; c < kCells; ++c) CHECK(a.cell[c] == b.cell[c]);
+        for (int k = 0; k < kChannels; ++k) CHECK(a.wNode[k] == b.wNode[k]);
         std::uint16_t moves[kMaxMoves + 2];
         const int n = board.searchMoves(moves);
         if (n == 0) break;
@@ -78,18 +80,20 @@ TEST_CASE(netForwardIsFinite) {
     for (int ply = 0; ply < 50; ++ply) {
         float globals[kGlobals];
         buildGlobals(board, 1, globals);
-        NetOut out;
-        net.value(features, globals, out);
-        CHECK(std::isfinite(out.score));
-        CHECK(out.score > -1000.0f && out.score < 1000.0f);
-        CHECK(out.win >= 0.0f && out.win <= 1.0f);
-
-        float cell[kCells];
-        net.cellLogits(features, cell);
-        for (int c = 0; c < kCells; ++c) CHECK(std::isfinite(cell[c]));
-        float numbers[9];
-        net.numberLogits(features, globals, 0, numbers);
-        for (int n = 0; n < 9; ++n) CHECK(std::isfinite(numbers[n]));
+        NodeEval node;
+        net.prepare(features, globals, node);
+        CHECK(std::isfinite(node.score));
+        CHECK(node.score > -1000.0f && node.score < 1000.0f);
+        CHECK(node.win >= 0.0f && node.win <= 1.0f);
+        for (int c = 0; c < kCells; ++c) CHECK(std::isfinite(node.cell[c]));
+        for (int c = 0; c < kCells; c += 7) {
+            float numbers[9];
+            net.numberLogits(features, node, c, numbers);
+            for (int n = 0; n < 9; ++n) CHECK(std::isfinite(numbers[n]));
+        }
+        NetOut leaf;
+        net.valueOnly(features, globals, leaf);
+        CHECK(std::fabs(leaf.score - node.score) < 1e-5f);
 
         std::uint16_t moves[kMaxMoves + 2];
         const int n = board.searchMoves(moves);

@@ -1,40 +1,44 @@
-// The distilled pattern-codebook network ("ShuyiNNUE").
+// The distilled pattern-codebook network ("ShuyiNNUE"), file format v2.
 //
-// It is deliberately *not* a convolutional network.  A CNN spends almost all of
-// its time re-deriving features for local patterns that did not change; in this
-// game a move changes at most five crosses, so the same information can be
-// looked up from a table.  Following Rapfi (arXiv:2503.13178), the expensive
-// pattern extractor is trained as a network and then baked into a codebook --
-// here the codebook rows are trained directly as an embedding table, because the
-// canonical cross index is small enough (177,100 rows) that gradient sparsity is
-// not a problem at our data volumes.
+// It is deliberately *not* a convolutional network.  A move changes at most five
+// crosses, so the features of the other 76 cells are still valid: the expensive
+// pattern extractor is trained as a table and looked up, following Rapfi
+// (arXiv:2503.13178).
 //
 // Layout:
 //
-//   features   E[c] = codebook[crossIndex(c)]            int16 x 32 per cell
+//   features   E[c] = codebook[crossIndex(c)]                  int16 x 32 / cell
 //   pooling    mean over 81 cells, mean over each 3x3 region   (10 x 32 values)
-//   value      concat(10x32 pooled, 24 globals) -> 64 ReLU -> 32 ReLU -> score
-//                                                                       -> win
-//   policy     per-cell scalar  (int16 dot)             -- the shortlist
-//              per-(cell, number) logit                  -- the ordering
+//   ctx        [pooled, 24 globals]
+//   value      ctx -> 64 ReLU -> 32 ReLU -> {score, win}
+//   policy     cell:   dot(E[c], cellW + modW*tanh(modH*ctx))
+//                      + cellBias + cellPos[c] + regionScore[group(c)]
+//              number: dot(E[c], numW[n]) + numBias[n] + numPos[c][n]
+//                      + ctx.numCtx[n] + cell(c)
+//
+// The three position-aware terms exist because the codebook alone is translation
+// invariant: two empty cells with the same cross would otherwise get the same
+// policy logit, while a search values them differently (the centre is worth more
+// than a corner, and a shape is worth more in the region where the fight is).
+// Without them the policy head cannot even fit a few hundred positions -- the
+// overfit test in docs/PLAN_TRAINING.zh-CN.md records that measurement.
 //
 // The value head predicts the *final total score* (P + A) from the side to move,
-// in points.  That is the quantity alpha-beta maximises in this game: there is no
-// mate, the terminal score is an integer plus A, and a win is simply a positive
-// score.  A win-probability head is carried as well (it is what MCTS wants, and
-// what the teacher reports) but the searcher uses the score.
+// in points: that is the quantity alpha-beta maximises in this game (there is no
+// mate, and a win is a positive score).  A win head rides along for display and
+// for MCTS.
 //
 // File format ("SHUYINUE", little-endian, 64-byte header):
 //
 //   0  magic[8]
-//   8  u32 version
+//   8  u32 version            (2)
 //  12  u32 channels
 //  16  u32 codebookSize
 //  20  u32 groups
 //  24  u32 hidden1
 //  28  u32 hidden2
 //  32  u32 globals
-//  36  u32 flags              bit0: win head present
+//  36  u32 flags              bit0: win head; bits 8..15: context width
 //  40  f32 featureScale
 //  44  f32 policyScale
 //  48  u32 reserved
@@ -42,21 +46,23 @@
 //  56  u64 reserved
 //  64  i16 codebook[codebookSize * channels]
 //      i16 cellW[channels]
-//      f32 cellB
+//      f32 cellBias
+//      f32 cellPos[cells]
 //      i16 numW[9 * channels]
-//      f32 numB[9]
-//      f32 numG[9 * globals]
-//      f32 vW1[hidden1 * valueInput]
-//      f32 vB1[hidden1]
-//      f32 vW2[hidden2 * hidden1]
-//      f32 vB2[hidden2]
-//      f32 vW3[hidden2]
-//      f32 vB3
-//      f32 vW4[hidden2]
-//      f32 vB4
+//      f32 numBias[9]
+//      f32 numPos[cells * 9]
+//      f32 regionW[channels]
+//      i16 modW[context * channels]
+//      f32 modHWeight[context * valueInput]
+//      f32 modHBias[context]
+//      f32 numCtx[9 * valueInput]
+//      f32 vW1[hidden1 * valueInput], vB1[hidden1]
+//      f32 vW2[hidden2 * hidden1],    vB2[hidden2]
+//      f32 vW3[hidden2],              vB3
+//      f32 vW4[hidden2],              vB4
 //
 // `python/shuyi_nnue/export.py` writes exactly this and
-// `python/tools/parity.py` compares the two forwards on random positions.
+// `python/tests/test_parity.py` compares the two forwards on random positions.
 #pragma once
 
 #include "shuyi_nnue/features.h"
@@ -70,14 +76,28 @@ namespace shuyi::nnue {
 constexpr int kValueInput = 10 * kChannels + kGlobals;  // 344
 constexpr int kHidden1 = 64;
 constexpr int kHidden2 = 32;
+constexpr int kContext = 8;  // width of the global modulation vector
 
 struct NetOut {
     float score = 0.0f;  // expected final total (P + A) from the side to move, points
     float win = 0.5f;    // win probability, side to move
 };
 
+// One node's cached evaluation: the pooled context, the modulated cell weights,
+// the value head's output and the 81 cell policy logits.
+struct NodeEval {
+    float ctx[kValueInput]{};
+    float h8[kContext]{};
+    std::int16_t wNode[kChannels]{};
+    float regionScore[kGroups]{};
+    float numCtx[9]{};
+    float cell[kCells]{};
+    float score = 0.0f;
+    float win = 0.5f;
+};
+
 // The 24 global features.  Kept as a free function because the search, the
-// bench and the Python exporter must all agree on the order:
+// tools and the Python exporter must all agree on the order:
 //   0..8   red remaining counts 1..9 / 3
 //   9..17  black remaining counts 1..9 / 3
 //   18     side to move  (+1 red, -1 black)
@@ -100,26 +120,36 @@ public:
     const std::int16_t* codebook() const { return codebook_.data(); }
     std::size_t codebookEntries() const { return codebook_.size() / kChannels; }
 
-    void value(const Features& features, const float* globals, NetOut& out) const;
-    // Per-cell policy logits.  The cell head is a single int16 dot product, so it
-    // is precomputed once per codebook row at load time: ordering touches all 81
-    // cells at every node, and reading 81 int32 beats 81 dot products plus 5 KB of
-    // codebook rows per node.
-    void cellLogits(const Features& features, float* out) const;
-    // `out` must hold 9 values; cell must be an in-range cell index.
-    void numberLogits(const Features& features, const float* globals, int cell, float* out) const;
+    // Everything a search node needs in one pass: value head + policy context +
+    // the 81 cell logits.  Leaves use `valueOnly`, which skips the policy work.
+    void prepare(const Features& features, const float* globals, NodeEval& node) const;
+    void valueOnly(const Features& features, const float* globals, NetOut& out) const;
+    // Per-number logits for one cell, given the node it belongs to.
+    void numberLogits(const Features& features, const NodeEval& node, int cell,
+                      float* out) const;
 
 private:
     void rebuildDerived();
+    void buildContext(const Features& features, const float* globals, float* ctx) const;
+    void valueFromContext(const float* ctx, NetOut& out) const;
 
     bool loaded_ = false;
     std::vector<std::int16_t> codebook_;
+
     std::vector<std::int16_t> cellW_;
     float cellB_ = 0.0f;
-    std::vector<std::int32_t> cellScore_;  // per codebook row: dot(codebook row, cellW_)
+    std::vector<float> cellPos_;
     std::vector<std::int16_t> numW_;
     float numB_[9]{};
-    std::vector<float> numG_;  // 9 * kGlobals
+    std::vector<float> numPos_;
+    std::vector<float> regionW_;
+    std::vector<std::int16_t> modW_;
+    std::vector<float> modHW_, modHB_;
+    std::vector<float> numCtx_;
+    // Per codebook row: dot(codebook row, numW[n]) for the nine numbers.  It is
+    // 6.4 MB of int32 and saves a 9-dot product for every shortlisted cell.
+    std::vector<std::int32_t> numTable_;
+
     std::vector<float> vW1_, vB1_, vW2_, vB2_, vW3_, vW4_;
     float vB3_ = 0.0f;
     float vB4_ = 0.0f;

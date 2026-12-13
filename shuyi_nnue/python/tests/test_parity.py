@@ -36,18 +36,24 @@ CHANNELS = 32
 HIDDEN1 = 64
 HIDDEN2 = 32
 GLOBALS = 24
+VALUE_INPUT = 10 * CHANNELS + GLOBALS
 
 
 def random_arrays(rng: np.random.Generator) -> export.Arrays:
-    codebook = rng.integers(-512, 513, size=(patterns.CODEBOOK_SIZE, CHANNELS), dtype=np.int32)
     return export.Arrays(
-        codebook=codebook.astype(np.int16),
+        codebook=rng.integers(-512, 513, size=(patterns.CODEBOOK_SIZE, CHANNELS)).astype(np.int16),
         cell_w=rng.integers(-512, 513, size=CHANNELS).astype(np.int16),
         cell_b=float(rng.uniform(-0.1, 0.1)),
+        cell_pos=rng.uniform(-0.1, 0.1, size=patterns.CELLS).astype(np.float32),
         num_w=rng.integers(-512, 513, size=(9, CHANNELS)).astype(np.int16),
         num_b=rng.uniform(-0.1, 0.1, size=9).astype(np.float32),
-        num_g=rng.uniform(-0.05, 0.05, size=(9, GLOBALS)).astype(np.float32),
-        v_w1=rng.uniform(-0.2, 0.2, size=(HIDDEN1, 10 * CHANNELS + GLOBALS)).astype(np.float32),
+        num_pos=rng.uniform(-0.1, 0.1, size=(patterns.CELLS, 9)).astype(np.float32),
+        region_w=rng.uniform(-0.1, 0.1, size=CHANNELS).astype(np.float32),
+        mod_w=rng.integers(-32, 33, size=(export.CONTEXT, CHANNELS)).astype(np.int16),
+        mod_h_w=rng.uniform(-0.2, 0.2, size=(export.CONTEXT, VALUE_INPUT)).astype(np.float32),
+        mod_h_b=rng.uniform(-0.1, 0.1, size=export.CONTEXT).astype(np.float32),
+        num_ctx=rng.uniform(-0.05, 0.05, size=(9, VALUE_INPUT)).astype(np.float32),
+        v_w1=rng.uniform(-0.2, 0.2, size=(HIDDEN1, VALUE_INPUT)).astype(np.float32),
         v_b1=rng.uniform(-0.1, 0.1, size=HIDDEN1).astype(np.float32),
         v_w2=rng.uniform(-0.4, 0.4, size=(HIDDEN2, HIDDEN1)).astype(np.float32),
         v_b2=rng.uniform(-0.1, 0.1, size=HIDDEN2).astype(np.float32),

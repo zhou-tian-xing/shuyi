@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Head-to-head matches between two protocol engines, with independent budgets.
+
+`training/arena.py` gives every player the same `--visits`, which is the right
+rule for an Elo table but the wrong tool for the question this tree asks first:
+what does an NNUE node buy compared with an MCTS-NN simulation?  Here each side
+gets its own node/simulation budget and its own clock, and the tool reports the
+result *and* the mean milliseconds per move, so a time-equalised comparison is
+one flag away.
+
+    python shuyi_nnue/python/tools/match_engines.py \
+        --a nnue --a-exe shuyi_nnue/build/shuyi_nnue_engine.exe --a-model w.bin --a-nodes 200000 \
+        --b mcts_nn --b-exe build/shuyi_engine.exe --b-model models/b4c32-s42012-d595499.bin --b-visits 512 \
+        --games 20
+
+Both sides always see every move; the final score is recomputed from the move
+list by this tree's own rules implementation, not taken from either engine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "shuyi_nnue" / "python"))
+
+from shuyi_nnue.board import Board  # noqa: E402
+
+
+class EngineProcess:
+    def __init__(self, exe: str, kind: str, model: str | None, nodes: int, visits: int,
+                 time_ms: int, ruleset: str, komi: float, name: str):
+        self.name = name
+        self.proc = subprocess.Popen(
+            [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+        self.move_ms: list[float] = []
+        for command in (f"ruleset {ruleset}", f"set_engine {kind}"):
+            self.command(command)
+        if model:
+            self.command(f"set_model {model}")
+        if kind == "mcts_nn" or kind == "mcts":
+            self.command(f"set_visits {visits}")
+        else:
+            self.command(f"set_visits {nodes}")
+        self.command(f"set_time {time_ms}")
+        self.command(f"set_a {komi}")
+
+    def send(self, line: str) -> None:
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def read_result(self, need_payload: bool = False) -> str | None:
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                return None
+            line = line.strip()
+            if not line or line.startswith("info"):
+                continue
+            if line.startswith("?"):
+                return "?"
+            if line.startswith("="):
+                payload = line[1:].strip()
+                if payload or not need_payload:
+                    return payload
+
+    def command(self, line: str) -> str | None:
+        self.send(line)
+        return self.read_result()
+
+    def genmove(self, side: str) -> str | None:
+        started = time.time()
+        self.send("genmove " + side)
+        payload = self.read_result(need_payload=True)
+        self.move_ms.append((time.time() - started) * 1000.0)
+        return payload
+
+    def play(self, side: str, move: str) -> str | None:
+        self.send(f"play {side} {move}")
+        return self.read_result()
+
+    def close(self) -> None:
+        try:
+            self.send("quit")
+            self.proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            try:
+                self.proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def play_game(a: EngineProcess, b: EngineProcess, a_is_red: bool, ruleset: str, komi: float):
+    board = Board(ruleset)
+    moves: list[tuple[str, str]] = []
+    for _ in range(60):
+        if board.game_over():
+            break
+        side = "red" if board.side == 0 else "black"
+        mover = a if (side == "red") == a_is_red else b
+        payload = mover.genmove(side)
+        if payload is None or payload == "?":
+            break
+        if payload == "pass":
+            if not board.has_placement():
+                board.pass_turn()
+            moves.append((side, payload))
+            for player in (a, b):
+                player.play(side, payload)
+            continue
+        parts = payload.split()
+        if len(parts) != 2:
+            break
+        cell = (ord(parts[0][0]) - ord("a")) + (int(parts[0][1:]) - 1) * 9
+        number = int(parts[1])
+        if board.stones.reshape(-1)[cell] != 0:
+            raise SystemExit(f"{mover.name} played an occupied cell: {payload}")
+        if not board.play(cell, number):
+            raise SystemExit(f"{mover.name} played an illegal move: {payload}")
+        moves.append((side, payload))
+        for player in (a, b):
+            reply = player.play(side, payload)
+            if reply == "?":
+                raise SystemExit(f"{player.name} rejected the move {payload}")
+    total = board.raw_score() + komi
+    return total, moves
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--a", default="nnue")
+    parser.add_argument("--a-exe", required=True)
+    parser.add_argument("--a-model", default=None)
+    parser.add_argument("--a-nodes", type=int, default=200000)
+    parser.add_argument("--b", default="mcts_nn")
+    parser.add_argument("--b-exe", required=True)
+    parser.add_argument("--b-model", default=None)
+    parser.add_argument("--b-visits", type=int, default=512)
+    parser.add_argument("--games", type=int, default=20)
+    parser.add_argument("--ruleset", default="nopass")
+    parser.add_argument("--komi", type=float, default=0.5)
+    parser.add_argument("--time-ms", type=int, default=0)
+    parser.add_argument("--out", default="")
+    args = parser.parse_args()
+
+    results = []
+    scores = []
+    started = time.time()
+    for game in range(args.games):
+        a_is_red = (game % 2) == 0
+        a = EngineProcess(args.a_exe, args.a, args.a_model, args.a_nodes, args.a_nodes,
+                          args.time_ms, args.ruleset, args.komi, "A")
+        b = EngineProcess(args.b_exe, args.b, args.b_model, args.b_visits,
+                          args.b_visits, args.time_ms, args.ruleset, args.komi, "B")
+        try:
+            total, moves = play_game(a, b, a_is_red, args.ruleset, args.komi)
+        finally:
+            a.close()
+            b.close()
+        red_win = 1 if total > 0 else (-1 if total < 0 else 0)
+        if red_win == 0:
+            outcome = 0.0
+        else:
+            outcome = 1.0 if (red_win > 0) == a_is_red else 0.0
+        scores.append(outcome)
+        a_ms = float(np.mean(a.move_ms)) if a.move_ms else 0.0
+        b_ms = float(np.mean(b.move_ms)) if b.move_ms else 0.0
+        print(f"game {game + 1}/{args.games}: A({'red' if a_is_red else 'black'}) "
+              f"{'wins' if outcome == 1.0 else ('draws' if outcome == 0.5 else 'loses')} "
+              f"total={total:+.1f} plies={len(moves)} A={a_ms:.0f}ms/move B={b_ms:.0f}ms/move",
+              flush=True)
+        results.append({"game": game, "a_is_red": a_is_red, "outcome": outcome,
+                        "total": total, "plies": len(moves), "a_ms": a_ms, "b_ms": b_ms,
+                        "moves": moves})
+        if args.out:
+            import json
+            Path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=1))
+
+    score = float(np.mean(scores)) if scores else 0.0
+    print(f"\nA scores {score:.3f} over {len(scores)} games "
+          f"({sum(1 for s in scores if s == 1.0)}-{sum(1 for s in scores if s == 0.5)}-"
+          f"{sum(1 for s in scores if s == 0.0)})")
+    print(f"A mean {np.mean([r['a_ms'] for r in results]):.0f} ms/move, "
+          f"B mean {np.mean([r['b_ms'] for r in results]):.0f} ms/move, "
+          f"wall {time.time() - started:.0f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

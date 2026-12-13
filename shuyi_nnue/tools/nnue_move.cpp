@@ -77,6 +77,9 @@ int main(int argc, char** argv) {
     const long long nodes = std::atoll(argValue(argc, argv, "--nodes", "0").c_str());
     const int timeMs = std::atoi(argValue(argc, argv, "--time", "0").c_str());
     const int ttMb = std::atoi(argValue(argc, argv, "--tt", "64").c_str());
+    const int rootCells = std::atoi(argValue(argc, argv, "--root-cells", "40").c_str());
+    const int cellsMax = std::atoi(argValue(argc, argv, "--cells-max", "40").c_str());
+    const int movesMax = std::atoi(argValue(argc, argv, "--moves-max", "96").c_str());
     const double aValue = std::atof(argValue(argc, argv, "--a", "0.5").c_str());
 
     shuyi::Ruleset ruleset = shuyi::Ruleset::NoPass;
@@ -117,10 +120,12 @@ int main(int argc, char** argv) {
         features.reset(board, net.codebook());
         float globals[kGlobals];
         buildGlobals(board, 1, globals);
+        NodeEval node;
+        net.prepare(features, globals, node);
+        const float* cell = node.cell;
         NetOut out;
-        net.value(features, globals, out);
-        float cell[kCells];
-        net.cellLogits(features, cell);
+        out.score = node.score;
+        out.win = node.win;
         std::printf("score %.9g\n", out.score);
         std::printf("win %.9g\n", out.win);
         std::printf("globals");
@@ -137,7 +142,7 @@ int main(int argc, char** argv) {
         std::printf("\nnum");
         for (int c = 0; c < kCells; ++c) {
             float numbers[9];
-            net.numberLogits(features, globals, c, numbers);
+            net.numberLogits(features, node, c, numbers);
             for (int n = 0; n < 9; ++n) std::printf(" %.9g", numbers[n]);
         }
         std::printf("\n");
@@ -159,6 +164,9 @@ int main(int argc, char** argv) {
     limits.maxNodes = nodes;
     limits.maxTimeMs = timeMs;
     limits.aValue = aValue;
+    limits.rootCells = rootCells;
+    limits.cellsMax = cellsMax;
+    limits.movesMax = movesMax;
     const SearchResult result = searcher.search(board, limits);
     if (result.best == kMoveNone) {
         std::printf("best none (terminal, score %.1f)\n", result.score2 * 0.5);

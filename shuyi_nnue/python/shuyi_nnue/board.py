@@ -134,6 +134,51 @@ class Board:
         return float(self.raw_score()) + a_value
 
 
+def raw_scores(boards: np.ndarray) -> np.ndarray:
+    """(N, 81) int8 stones -> (N,) int16 raw score P, vectorised over the batch."""
+    b = np.asarray(boards).reshape(-1, BOARD_SIZE, BOARD_SIZE).astype(np.int16)
+    red = np.where(b > 0, b, 0).astype(np.int16)
+    black = np.where(b < 0, -b, 0).astype(np.int16)
+
+    def cross_max(field: np.ndarray) -> np.ndarray:
+        out = field.copy()
+        out[:, 1:, :] = np.maximum(out[:, 1:, :], field[:, :-1, :])
+        out[:, :-1, :] = np.maximum(out[:, :-1, :], field[:, 1:, :])
+        out[:, :, 1:] = np.maximum(out[:, :, 1:], field[:, :, :-1])
+        out[:, :, :-1] = np.maximum(out[:, :, :-1], field[:, :, 1:])
+        return out
+
+    return (np.sign(cross_max(red) - cross_max(black)).sum(axis=(1, 2))).astype(np.int16)
+
+
+def legal_masks(boards: np.ndarray, sides: np.ndarray, ruleset: str = "nopass") -> np.ndarray:
+    """(N, 81, 9) bool: which (cell, number) each position's side to move may play."""
+    b = np.asarray(boards).reshape(-1, BOARD_SIZE, BOARD_SIZE).astype(np.int16)
+    n = b.shape[0]
+    empty = b.reshape(n, CELLS) == 0
+    # Remaining hand: three of each number, minus what that side already placed.
+    side_sign = np.where(np.asarray(sides) == 0, 1, -1).astype(np.int16)[:, None, None]
+    own = np.clip(b * side_sign, 0, 9).reshape(n, CELLS)
+    counts = np.zeros((n, 10), dtype=np.int16)
+    for number in range(1, 10):
+        counts[:, number] = (own == number).sum(axis=1)
+    remaining = (3 - counts)[:, 1:10]  # (n, 9)
+    mask = empty[:, :, None] & (remaining[:, None, :] > 0)
+    if ruleset != "classic":
+        enemy = np.where(b * side_sign < 0, -b * side_sign, 0).astype(np.int16)
+        reach = np.zeros((n, CELLS), dtype=np.int16)
+        field = enemy.reshape(n, BOARD_SIZE, BOARD_SIZE)
+        out = np.zeros_like(field)
+        out[:, 1:, :] = np.maximum(out[:, 1:, :], field[:, :-1, :])
+        out[:, :-1, :] = np.maximum(out[:, :-1, :], field[:, 1:, :])
+        out[:, :, 1:] = np.maximum(out[:, :, 1:], field[:, :, :-1])
+        out[:, :, :-1] = np.maximum(out[:, :, :-1], field[:, :, 1:])
+        reach = out.reshape(n, CELLS)
+        numbers = np.arange(1, 10)[None, None, :]
+        mask = mask & (numbers > reach[:, :, None])
+    return mask
+
+
 def random_game(rng: np.random.Generator, ruleset: str = "nopass", plies: int = 54) -> list[Board]:
     """A random legal game; returns the list of positions *before* each move."""
     board = Board(ruleset)

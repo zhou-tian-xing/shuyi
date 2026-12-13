@@ -64,6 +64,11 @@ target_link_libraries(nnue_bench PRIVATE shuyi_nnue)
 add_executable(nnue_move tools/nnue_move.cpp)
 target_link_libraries(nnue_move PRIVATE shuyi_nnue)
 
+# The protocol front end: same line protocol as shuyi_engine.exe, so the arena,
+# the leaderboard and the UI can rate this searcher in the same pool.
+add_executable(shuyi_nnue_engine tools/nnue_engine.cpp)
+target_link_libraries(shuyi_nnue_engine PRIVATE shuyi_nnue)
+
 if(SHUYI_NNUE_TESTS)
     enable_testing()
     add_executable(shuyi_nnue_tests

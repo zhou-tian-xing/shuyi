@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
-"""Train the NNUE student on a distillation corpus and export a model file.
+"""Train the NNUE student and export a SHUYINUE model.
 
-    python shuyi_nnue/python/tools/train_distill.py \
-        --data shuyi_nnue/runs/corpus.npz --out shuyi_nnue/runs/student.bin --epochs 12
+Two corpus formats are accepted, both produced by this tree:
 
-Losses, following the Rapfi recipe (arXiv:2503.13178, sec. 3.5 / A.2):
+  * sparse (preferred): `shards_to_corpus.py` output -- top-K policy targets from
+    the project's own selfplay shards, plus the game's final score and the
+    search's win value.  No teacher forward pass is involved: the policy target
+    *is* the searched root distribution at 256 visits.
+  * dense: `distill_data.py` output -- full 729-way teacher logits.  Kept for the
+    teacher-relabelling experiments described in the training plan.
 
-  * policy: cross entropy against the teacher's masked distribution over the 729
-    (cell, number) actions -- the student's whole reason to exist is to reproduce
-    that ordering quickly;
-  * value: 0.75 * teacher score + 0.25 * the game's real final total.  The score
-    head predicts the final total (P + A) in points, which is what alpha-beta
-    maximises in this game;
-  * win: binary cross entropy against the teacher's win probability, kept as a
-    second output for MCTS and for reading the number as a win rate.
+    python shuyi_nnue/python/tools/train_distill.py --data corpus.npz \
+        --out student.bin --epochs 16
 
-The codebook is an embedding table with one row per canonical cross pattern.  Its
-gradient is sparse (81 rows per position), which is why it trains from a few
-million positions at all; weight decay on it is the main regulariser.
+Losses:
+
+  * policy: cross entropy against the target distribution, masked to legal
+    actions.  With sparse targets only the kept actions contribute, which is
+    exactly the truncated distribution.
+  * score: MSE against the terminal total (P + A) in points -- the quantity the
+    alpha-beta search maximises.
+  * win: BCE against the searched win value (or the teacher's), kept for display
+    and for MCTS.
+
+The checkpoint is written after every epoch, so a long run can be interrupted
+(`--resume`) without losing the work.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -30,63 +38,151 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shuyi_nnue" / "python"))
 
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from shuyi_nnue import export, patterns  # noqa: E402
+from shuyi_nnue.board import legal_masks  # noqa: E402
 from shuyi_nnue.model import ShuyiNnue  # noqa: E402
+
+GLOBALS = 24
+POLICY = 729
+
+
+def load_corpus(paths: list[str]) -> dict:
+    """Concatenate one or more corpora; `a` is taken from the first file."""
+    pieces: dict[str, list[np.ndarray]] = {}
+    a_value = 0.5
+    for path in paths:
+        blob = np.load(path)
+        if "a" in blob.files:
+            a_value = float(blob["a"])
+        for name in blob.files:
+            if name == "a":
+                continue
+            pieces.setdefault(name, []).append(blob[name])
+    corpus = {name: np.concatenate(values) if len(values) > 1 else values[0]
+              for name, values in pieces.items()}
+    corpus["a"] = a_value
+    return corpus
+
+
+def globals_batch(boards: np.ndarray, sides: np.ndarray, plies: np.ndarray, raw: np.ndarray,
+                  a_half: np.ndarray) -> np.ndarray:
+    """(B, 24) global features in the order of `buildGlobals` in net.h."""
+    n = boards.shape[0]
+    b = boards.reshape(n, 9, 9).astype(np.int16)
+    g = np.zeros((n, GLOBALS), dtype=np.float32)
+    for side, sign in ((0, 1), (1, -1)):
+        own = b * sign
+        for number in range(1, 10):
+            placed = (own == number).sum(axis=(1, 2))
+            g[:, side * 9 + number - 1] = (3 - placed) / 3.0
+    g[:, 18] = np.where(sides == 0, 1.0, -1.0)
+    g[:, 19] = plies / 54.0
+    g[:, 20] = (boards == 0).sum(axis=1) / 81.0
+    g[:, 21] = raw / 30.0
+    a_value = a_half * 0.5
+    g[:, 22] = np.clip(a_value / 10.0, -2.0, 2.0)
+    g[:, 23] = np.clip(np.abs(a_value) / 10.0, 0.0, 2.0)
+    return g
+
+
+def load_weights_into(model, path: str) -> None:
+    arrays = export.read_model(path)
+    with torch.no_grad():
+        model.codebook.weight.copy_(
+            torch.from_numpy(arrays.codebook.astype(np.float32) / export.FEATURE_SCALE))
+        model.cell_w.copy_(torch.from_numpy(arrays.cell_w.astype(np.float32) / export.POLICY_SCALE))
+        model.cell_b.copy_(torch.tensor([arrays.cell_b]))
+        model.num_w.copy_(torch.from_numpy(arrays.num_w.astype(np.float32) / export.POLICY_SCALE))
+        model.num_b.copy_(torch.from_numpy(arrays.num_b))
+        model.num_g.copy_(torch.from_numpy(arrays.num_g))
+        model.v1.weight.copy_(torch.from_numpy(arrays.v_w1))
+        model.v1.bias.copy_(torch.from_numpy(arrays.v_b1))
+        model.v2.weight.copy_(torch.from_numpy(arrays.v_w2))
+        model.v2.bias.copy_(torch.from_numpy(arrays.v_b2))
+        model.v3.weight.copy_(torch.from_numpy(arrays.v_w3).reshape(1, -1))
+        model.v3.bias.copy_(torch.tensor([arrays.v_b3]))
+        model.v4.weight.copy_(torch.from_numpy(arrays.v_w4).reshape(1, -1))
+        model.v4.bias.copy_(torch.tensor([arrays.v_b4]))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True)
+    parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=16)
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--codebook-lr", type=float, default=4e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--codebook-decay", type=float, default=2e-6)
+    parser.add_argument("--value-weight", type=float, default=0.05)
+    parser.add_argument("--win-weight", type=float, default=0.02)
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--val-fraction", type=float, default=0.08)
-    parser.add_argument("--teacher-weight", type=float, default=0.75)
+    parser.add_argument("--val-fraction", type=float, default=0.03)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--resume", default="")
+    parser.add_argument("--min-codebook-count", type=int, default=1,
+                        help="zero codebook rows that fewer than this many positions touch")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device(args.device)
 
-    blob = np.load(args.data)
-    boards = blob["boards"]
+    corpus = load_corpus(args.data)
+    boards = np.asarray(corpus["boards"])
     if args.limit and args.limit < len(boards):
         boards = boards[: args.limit]
-    n = len(boards)
-    indices = patterns.cross_indices(boards)  # (N, 81) int32
-    globals_ = torch.from_numpy(blob["globals"][:n].astype(np.float32))
-    teacher_logits = torch.from_numpy(blob["teacher_logits"][:n].astype(np.float32))
-    teacher_win = torch.from_numpy(blob["teacher_win"][:n].astype(np.float32))
-    teacher_score = torch.from_numpy(blob["teacher_score"][:n].astype(np.float32))
-    final_res = torch.from_numpy(blob["final_res"][:n].astype(np.float32))
-    games = blob["games"][:n]
-    pos = torch.from_numpy(indices.astype(np.int64))
-    # Batch indices are used to index `pos` on the device, so it moves with them.
+    n_all = len(boards)
+    sides = corpus["sides"][:n_all]
+    plies = corpus["plies"][:n_all]
+    raw = corpus["raw"][:n_all].astype(np.float32)
+    games = corpus["games"][:n_all]
+    a_half = (corpus["a_half"][:n_all].astype(np.float32) if "a_half" in corpus
+              else np.full(n_all, round(float(corpus["a"]) * 2), dtype=np.float32))
+    sparse = "policy_idx" in corpus
+    print(f"{n_all} positions from {len(args.data)} file(s), "
+          f"A={sorted(set(np.round(a_half * 0.5, 2).tolist()))[:6]}, "
+          f"targets={'sparse top-%d' % corpus['policy_idx'].shape[1] if sparse else 'dense'}",
+          flush=True)
 
-    # Split by game, not by position: consecutive plies of one game are almost
-    # identical positions and would leak the validation set into the training set.
     unique_games = np.unique(games)
     rng = np.random.default_rng(args.seed)
     rng.shuffle(unique_games)
     val_games = set(unique_games[: max(1, int(len(unique_games) * args.val_fraction))].tolist())
     is_val = np.isin(games, list(val_games))
-    train_idx = torch.from_numpy(np.nonzero(~is_val)[0])
-    val_idx = torch.from_numpy(np.nonzero(is_val)[0])
-    print(f"{n} positions, {len(unique_games)} games, {len(train_idx)} train / {len(val_idx)} val")
+    train_idx = np.nonzero(~is_val)[0]
+    val_idx = np.nonzero(is_val)[0]
+    print(f"{len(unique_games)} games: {len(train_idx)} train / {len(val_idx)} val positions",
+          flush=True)
 
-    model = ShuyiNnue().to(device)
+    indices = patterns.cross_indices(boards).astype(np.int32)
+    print(f"features: {indices.nbytes / 1e6:.0f} MB of codebook indices", flush=True)
+
+    score_target = torch.from_numpy(np.clip(corpus["score"][:n_all].astype(np.float32), -40, 40))
+    win_target = torch.from_numpy(corpus["win"][:n_all].astype(np.float32))
+    if sparse:
+        p_idx = torch.from_numpy(corpus["policy_idx"][:n_all].astype(np.int64))
+        p_prob = torch.from_numpy(corpus["policy_prob"][:n_all].astype(np.float32))
+    else:
+        dense_logits = corpus["teacher_logits"][:n_all].astype(np.float32)
+        dense_prob_np = torch.softmax(torch.from_numpy(dense_logits), dim=1).numpy()
+        p_idx = torch.from_numpy(np.argmax(dense_logits, axis=1).astype(np.int64))[:, None]
+        p_prob = None
+
+    model = ShuyiNnue()
+    if args.resume:
+        load_weights_into(model, args.resume)
+        print(f"resumed from {args.resume}", flush=True)
+    model = model.to(device)
+
     optimiser = torch.optim.AdamW(
         [
             {"params": [model.codebook.weight], "lr": args.codebook_lr,
@@ -95,68 +191,91 @@ def main() -> int:
              "lr": args.lr, "weight_decay": args.weight_decay},
         ]
     )
+    steps_per_epoch = max(1, math.ceil(len(train_idx) / args.batch))
+    total_steps = steps_per_epoch * args.epochs
+    warmed = 0
 
-    value_target = torch.clamp(
-        args.teacher_weight * teacher_score + (1.0 - args.teacher_weight) * final_res, -40.0, 40.0
-    )
-    teacher_prob = torch.softmax(teacher_logits, dim=1)
-    pos_gpu = pos.to(device)
-    globals_gpu = globals_.to(device)
-    teacher_prob_gpu = teacher_prob.to(device)
-    teacher_win_gpu = teacher_win.to(device)
-    value_target_gpu = value_target.to(device)
+    def batch_inputs(batch: np.ndarray):
+        b = boards[batch]
+        idx_t = torch.from_numpy(indices[batch].astype(np.int64)).to(device)
+        g = torch.from_numpy(globals_batch(b, sides[batch], plies[batch], raw[batch],
+                                          a_half[batch])).to(device)
+        legal = torch.from_numpy(legal_masks(b, sides[batch]).reshape(len(batch), POLICY)).to(device)
+        return idx_t, g, legal
 
-    def batch_loss(batch_idx: torch.Tensor):
-        idx = batch_idx.to(device)
-        out = model(pos_gpu[idx], globals_gpu[idx])
-        logits = out["num"].reshape(-1, 729)
-        logp = torch.log_softmax(logits, dim=1)
-        policy = -(teacher_prob_gpu[idx] * logp).sum(dim=1).mean()
-        value = F.mse_loss(out["score"], value_target_gpu[idx])
-        win = F.binary_cross_entropy_with_logits(out["win"], teacher_win_gpu[idx])
-        return policy + 0.02 * value + 0.02 * win, policy, value, win, out
+    def loss_and_stats(batch: np.ndarray):
+        idx_t, g, legal = batch_inputs(batch)
+        out = model(idx_t, g)
+        masked = out["num"].reshape(-1, POLICY).masked_fill(~legal, -1e9)
+        logp = torch.log_softmax(masked, dim=1)
+        if sparse:
+            ti = p_idx[batch].to(device)
+            tp = p_prob[batch].to(device)
+            policy = -(tp * logp.gather(1, ti)).sum(dim=1).mean()
+            target_top = ti[:, 0]
+        else:
+            tp = torch.from_numpy(dense_prob_np[batch]).to(device)
+            ti = p_idx[batch].to(device)
+            policy = -(tp * logp).sum(dim=1).mean()
+            target_top = ti[:, 0]
+        value = F.mse_loss(out["score"], score_target[batch].to(device))
+        win = F.binary_cross_entropy_with_logits(out["win"], win_target[batch].to(device))
+        total = policy + args.value_weight * value + args.win_weight * win
+        with torch.no_grad():
+            top5 = torch.topk(masked, 5, dim=1).indices
+            top1_hit = (torch.argmax(masked, dim=1) == target_top).float().mean()
+            top5_hit = (top5 == target_top[:, None]).any(dim=1).float().mean()
+            score_mae = (out["score"] - score_target[batch].to(device)).abs().mean()
+        return total, policy, value, win, top1_hit, top5_hit, score_mae
 
     start = time.time()
     for epoch in range(args.epochs):
         model.train()
-        order = train_idx[torch.randperm(len(train_idx))]
-        total = 0.0
+        order = train_idx[rng.permutation(len(train_idx))]
+        running = 0.0
         steps = 0
         for begin in range(0, len(order), args.batch):
             batch = order[begin : begin + args.batch]
-            loss, policy, value, win, _ = batch_loss(batch)
+            total, policy, value, win, _, _, _ = loss_and_stats(batch)
+            lr_scale = max(0.05, 0.5 * (1.0 + math.cos(math.pi * warmed / max(1, total_steps))))
+            for group, base in zip(optimiser.param_groups, (args.codebook_lr, args.lr)):
+                group["lr"] = base * lr_scale
             optimiser.zero_grad(set_to_none=True)
-            loss.backward()
+            total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimiser.step()
-            total += float(loss)
+            warmed += 1
+            running += float(total)
             steps += 1
             if args.log_every and steps % args.log_every == 0:
-                print(f"  epoch {epoch} step {steps}: loss {total / steps:.4f} "
-                      f"(policy {float(policy):.3f} value {float(value):.3f} win {float(win):.4f})",
-                      flush=True)
+                print(f"  epoch {epoch} step {steps}/{steps_per_epoch}: "
+                      f"loss {running / steps:.4f} (policy {float(policy):.3f} "
+                      f"value {float(value):.3f} win {float(win):.4f}) "
+                      f"lr×{lr_scale:.2f} {time.time() - start:.0f}s", flush=True)
+
         model.eval()
         with torch.no_grad():
-            if len(val_idx):
-                chunk = val_idx[: min(4096, len(val_idx))]
-                _, policy, value, win, out = batch_loss(chunk)
-                logits = out["num"].reshape(-1, 729)
-                mask = teacher_logits[chunk] > -1e4
-                pred = torch.argmax(torch.where(mask, logits.cpu(), torch.tensor(-1e9)), dim=1)
-                target = torch.argmax(torch.where(mask, teacher_logits[chunk], torch.tensor(-1e9)), dim=1)
-                agree = float((pred == target).float().mean())
-                top5 = torch.topk(torch.where(mask, logits.cpu(), torch.tensor(-1e9)), 5, dim=1).indices
-                hit5 = float((top5 == target[:, None]).any(dim=1).float().mean())
-                print(f"epoch {epoch}: val policy {float(policy):.4f} value {float(value):.4f} "
-                      f"top1 {agree:.3f} top5 {hit5:.3f} ({time.time() - start:.0f}s)", flush=True)
+            sample = val_idx[: min(8192, len(val_idx))]
+            totals = [0.0] * 7
+            chunks = 0
+            for begin in range(0, len(sample), args.batch):
+                batch = sample[begin : begin + args.batch]
+                for i, v in enumerate(loss_and_stats(batch)):
+                    totals[i] += float(v)
+                chunks += 1
+            totals = [v / max(1, chunks) for v in totals]
+        print(f"epoch {epoch}: val loss {totals[0]:.4f} policy {totals[1]:.4f} "
+              f"value {totals[2]:.4f} win {totals[3]:.4f} | top1 {totals[4]:.3f} "
+              f"top5 {totals[5]:.3f} scoreMAE {totals[6]:.2f} ({time.time() - start:.0f}s)",
+              flush=True)
 
-    model.eval()
-    arrays = export.arrays_from_torch(model)
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    export.write_model(out_path, arrays)
-    size_mb = out_path.stat().st_size / (1024 * 1024)
-    print(f"wrote {out_path} ({size_mb:.1f} MiB)")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        export.write_model(out_path, export.arrays_from_torch(model))
+
+    final = Path(args.out)
+    export.write_model(final, export.arrays_from_torch(model))
+    print(f"wrote {final} ({final.stat().st_size / 1e6:.1f} MB)")
     return 0
 
 
