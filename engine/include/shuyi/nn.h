@@ -55,6 +55,7 @@ struct ResWorkspace {
 // `a_input=0` instead of pretending.
 constexpr int kResInputPlanes = 19;          // legacy
 constexpr int kResInputPlanesV3 = 37;       // explicit hand-count planes
+constexpr int kControlInputPlanes = 40;     // cross maxima and current scoring control
 constexpr int kResChannels = 16;
 constexpr int kResBlocks = 2;
 constexpr int kResGlobalFeaturesV3 = 22;    // v3: hands, side, raw, ply, empty

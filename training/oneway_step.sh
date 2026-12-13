@@ -68,6 +68,14 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 selfplay_args=()
 arena_args=()
+input_planes=37
+if [[ -s "$RUN/control_planes_from" ]]; then
+    read -r first_gen < "$RUN/control_planes_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
+        input_planes=40
+    fi
+fi
 if [[ -s "$RUN/search_refresh_from" ]]; then
     read -r first_gen < "$RUN/search_refresh_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
@@ -149,11 +157,11 @@ parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 
 new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
 if [ -z "$new_model" ]; then
-    log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR"
+    log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR, planes=$input_planes"
     if ! python training/train_model.py \
         --data $SHARDS --init-model "$MODEL" --freeze-bn \
         --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
-        --input-planes 37 --ruleset nopass --epochs "$EPOCHS" --batch 512 \
+        --input-planes "$input_planes" --ruleset nopass --epochs "$EPOCHS" --batch 512 \
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$(date +%s)" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \

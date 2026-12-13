@@ -72,7 +72,7 @@ def main(argv=None):
                        ruleset=RULESET_CODES[args.ruleset])
     if len(data) == 0:
         raise SystemExit("no positions loaded")
-    x, g, _ = make_inputs(data, arch_nbtft.PLANES,
+    x, g, _ = make_inputs(data, arch_nbtft.CONTROL_PLANES,
                           np.full(len(data), args.a, dtype=np.float32), arch_nbtft.GLOBALS)
     legal = make_legal_mask(data, RULESET_CODES[args.ruleset])
     target = torch.from_numpy(data["policy"]).float() * legal
@@ -88,7 +88,7 @@ def main(argv=None):
         arg = []
         with torch.no_grad():
             for start in range(0, len(x), 512):
-                bx = x[start : start + 512].to(device)
+                bx = x[start : start + 512, :net.stem_conv.in_channels].to(device)
                 bg = g[start : start + 512].to(device)
                 bm = legal[start : start + 512].to(device)
                 logits = net(bx, bg)[0].masked_fill(~bm, -1e4)

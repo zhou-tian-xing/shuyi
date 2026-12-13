@@ -179,6 +179,35 @@ def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):
     assert float(data["value"][0]) == 0.25
 
 
+def test_control_inputs_and_packed_cache():
+    import numpy as np
+    import torch
+    import train_model as trainer
+
+    data = np.zeros(2, dtype=trainer.V7_DTYPE)
+    data["side"] = [0, 1]
+    data["hand"] = np.arange(18) % 4
+    data["board"][:, [0, 2, 8, 40, 41]] = [6, -6, -9, 4, -8]
+    data["finalBoard"] = data["board"]
+    for planes in (19, 37, 40):
+        x, g, raw = trainer.make_inputs(data, planes, [0.5, 0.5])
+        packed, packed_g, packed_raw = trainer.make_inputs(data, planes, [0.5, 0.5], packed=True)
+        assert packed.dtype == torch.int8
+        assert torch.equal(x, trainer.input_batch(packed, torch.arange(2), "cpu"))
+        assert torch.equal(g, packed_g)
+        assert np.array_equal(raw, packed_raw)
+    assert torch.equal(x[0, 37:], x[1, 37:])
+    assert x[0, 39, 0, 1] == 0  # tie
+    assert x[0, 39, 1, 0] == 1  # empty cell controlled by Red, no row wrap
+    assert x[0, 39, 4, 4] == -1  # occupied by Red, controlled by Black
+    assert x[0, 37, 4, 4] == 4 / 9
+    assert x[0, 38, 4, 4] == 8 / 9
+    assert np.array_equal(x[:, 39].sum((1, 2)).numpy(), raw)
+    targets = trainer.ownership_targets(data).long() - 1
+    assert torch.equal(x[0, 39].flatten(), targets[0])
+    assert torch.equal(x[1, 39].flatten(), -targets[1])
+
+
 def test_board_symmetries_keep_final_board_targets_aligned(monkeypatch):
     import torch
 

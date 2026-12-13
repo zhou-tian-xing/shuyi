@@ -393,6 +393,23 @@ void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, i
     for (int cell = 0; cell < kCells; ++cell) {
         out[static_cast<std::size_t>(18) * kCells + cell] = sideValue;
     }
+    if (planes == kControlInputPlanes) {
+        for (int cell = 0; cell < kCells; ++cell) {
+            int red = 0, black = 0;
+            const auto include = [&](int at) {
+                red = std::max(red, static_cast<int>(board[at]));
+                black = std::max(black, -board[at]);
+            };
+            include(cell);
+            if (cell % 9 > 0) include(cell - 1);
+            if (cell % 9 < 8) include(cell + 1);
+            if (cell >= 9) include(cell - 9);
+            if (cell + 9 < kCells) include(cell + 9);
+            out[37 * kCells + cell] = red / 9.0f;
+            out[38 * kCells + cell] = black / 9.0f;
+            out[39 * kCells + cell] = static_cast<float>(Position::sign(red - black));
+        }
+    }
 }
 
 void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw,

@@ -28,6 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 PLANES = 37
+CONTROL_PLANES = 40
 GLOBALS = 24
 CELLS = 81
 POLICY = 729
@@ -387,7 +388,7 @@ def macs_per_eval(model):
         # Batch 2, not 1: BatchNorm in train mode refuses a single row per
         # channel, and this helper is called on a freshly built (train-mode) net.
         with torch.no_grad():
-            model(torch.zeros(2, PLANES, 9, 9), torch.zeros(2, GLOBALS))
+            model(torch.zeros(2, model.stem_conv.in_channels, 9, 9), torch.zeros(2, GLOBALS))
     finally:
         for handle in handles:
             handle.remove()
@@ -428,6 +429,7 @@ FLAG_SCORE = 1
 FLAG_OWNERSHIP = 1 << 1
 FLAG_TERRITORY = 1 << 2
 FEATURE_VERSION = 1
+CONTROL_FEATURE_VERSION = 2
 STEM_KERNEL = 5
 
 
@@ -549,13 +551,15 @@ def save_v5(model, path, ruleset=2):
     flags = FLAG_SCORE | FLAG_OWNERSHIP | (STEM_KERNEL << 8)
     if model.ownership_head.conv.out_channels == OWN_CLASSES:
         flags |= FLAG_TERRITORY
+    planes = model.stem_conv.in_channels
+    features = CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION
     header = b"SHUYINN5" + struct.pack(
-        "<IIIIIIII", VERSION, PLANES, GLOBALS, model.channels, model.mid,
+        "<IIIIIIII", VERSION, planes, model.stem_global.in_features, model.channels, model.mid,
         blocks, attention, kinds)
     header += struct.pack("<I", flags)
     # The u16 is the head count, not reserved: it decides the size of the
     # relative-bias table, so a reader cannot derive it from the other fields.
-    header += struct.pack("<BBH", ruleset, FEATURE_VERSION, model.heads)
+    header += struct.pack("<BBH", ruleset, features, model.heads)
     assert len(header) == HEADER_SIZE, len(header)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -581,16 +585,19 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if version not in (VERSION, 5) or planes != PLANES or globals_ != GLOBALS:
+    if version not in (VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
-    if features != FEATURE_VERSION:
+    if features != (CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
     _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf"}
     codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
     kinds_list = [_KIND_NAMES.get(code, "nbt") for code in codes]
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
-                        ownership_classes=classes)
+                        input_planes=planes, globals_=globals_, ownership_classes=classes)
+    if (model.channels, model.mid, model.heads, model.trunk, model.stem_global.in_features) != (
+            channels, mid, heads, tuple(kinds_list), globals_):
+        raise ValueError("model and warm-start trunk or global features differ")
     offset = [HEADER_SIZE]
 
     def take(count):
@@ -611,7 +618,14 @@ def load_v5(path, model=None):
         put(module.bias)
 
     with torch.no_grad():
-        put(model.stem_conv.weight)
+        stem = model.stem_conv
+        if stem.in_channels == planes:
+            put(stem.weight)
+        elif planes == PLANES and stem.in_channels == CONTROL_PLANES:
+            stem.weight.zero_()
+            put(stem.weight[:, :planes])
+        else:
+            raise ValueError(f"cannot warm start {stem.in_channels} planes from {planes}")
         unfold_bn(model.stem_bn)
         put(model.stem_global.weight)
         put(model.stem_global.bias)

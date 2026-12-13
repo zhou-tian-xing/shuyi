@@ -44,6 +44,8 @@ def main(argv=None):
     weights = checkpoint["model"]
     model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
                                 heads=args.heads,
+                                input_planes=weights["stem_conv.weight"].shape[1],
+                                globals_=weights["stem_global.weight"].shape[1],
                                 ownership_classes=weights["ownership_head.conv.bias"].numel())
     model.load_state_dict(weights)
     model.eval()

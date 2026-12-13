@@ -164,7 +164,8 @@ def test_the_file_records_the_head_count(tmp_path):
 
 
 def test_legacy_weights_warm_start_the_control_model(tmp_path):
-    model = small().eval()
+    model = arch.NbtftNet(channels=32, mid=16, trunk=("nbt", "tf", "nbt"), heads=4,
+                         input_planes=40).eval()
     legacy = arch.NbtftNet(channels=model.channels, mid=model.mid, trunk=model.trunk,
                            heads=model.heads, ownership_classes=arch.LEGACY_OWN_CLASSES).eval()
     path = arch.save_v5(legacy, tmp_path / "legacy.bin")
@@ -173,11 +174,15 @@ def test_legacy_weights_warm_start_the_control_model(tmp_path):
     assert arch.load_v5(path).ownership_head.conv.out_channels == 19
     for name, param in model.ownership_head.state_dict().items():
         assert torch.equal(param, original[name])
-    x = torch.randn(2, arch.PLANES, 9, 9)
+    assert torch.count_nonzero(model.stem_conv.weight[:, 37:]) == 0
+    x = torch.randn(2, 40, 9, 9)
     g = torch.randn(2, arch.GLOBALS)
     with torch.inference_mode():
-        for before, after in zip(legacy(x, g)[:3], model(x, g)[:3]):
-            assert torch.equal(before, after)
+        for before, after in zip(legacy(x[:, :37], g)[:3], model(x, g)[:3]):
+            torch.testing.assert_close(before, after)
+        model.stem_conv.weight[:, 37:].normal_(0, 0.01)
     new_path = arch.save_v5(model, tmp_path / "control.bin")
-    assert path.stat().st_size == new_path.stat().st_size
-    assert arch.load_v5(new_path).ownership_head.conv.out_channels == 3
+    assert new_path.stat().st_size - path.stat().st_size == 3 * 25 * model.channels * 4
+    restored = arch.load_v5(new_path)
+    assert restored.ownership_head.conv.out_channels == 3
+    assert torch.equal(restored.stem_conv.weight, model.stem_conv.weight)

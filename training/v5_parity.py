@@ -97,8 +97,8 @@ def main(argv=None):
     # same information the engine gets.
     net = arch.load_v5(model_path)
 
-    features, globals_value = write_positions(positions_path, args.positions, arch.PLANES,
-                                              arch.GLOBALS)
+    features, globals_value = write_positions(positions_path, args.positions,
+                                              net.stem_conv.in_channels, net.stem_global.in_features)
     with torch.no_grad():
         logits, value, score = net(features, globals_value)[:3]
 

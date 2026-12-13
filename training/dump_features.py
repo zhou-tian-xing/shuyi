@@ -24,6 +24,7 @@ def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", required=True, help="self-play shard to sample positions from")
     parser.add_argument("--count", type=int, default=16)
+    parser.add_argument("--input-planes", type=int, choices=(37, 40), default=37)
     parser.add_argument("--out", required=True)
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--a", type=float, default=0.5, help="A fed to the global features")
@@ -31,7 +32,7 @@ def main(argv):
 
     data = load_shards([args.shard], max_samples=args.count,
                        ruleset={"classic": 0, "blocking": 1, "nopass": 2}[args.ruleset])
-    x, g, _ = make_inputs(data, 37, np.full(len(data), args.a, dtype=np.float32), 24)
+    x, g, _ = make_inputs(data, args.input_planes, np.full(len(data), args.a, dtype=np.float32), 24)
     x = x.numpy() if hasattr(x, "numpy") else np.asarray(x)
     g = g.numpy() if hasattr(g, "numpy") else np.asarray(g)
     count = x.shape[0]

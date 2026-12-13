@@ -25,7 +25,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arch_nbtft  # noqa: E402
-from train_model import load_shards, make_inputs, make_legal_mask  # noqa: E402
+from train_model import input_batch, load_shards, make_inputs, make_legal_mask  # noqa: E402
 
 RULESET_CODES = {"classic": 0, "blocking": 1, "nopass": 2}
 
@@ -44,7 +44,7 @@ def score(net, x, g, policy, value, legal, device, batch=512):
     count = 0
     with torch.no_grad():
         for start in range(0, len(x), batch):
-            bx = x[start : start + batch].to(device)
+            bx = input_batch(x[:, :net.stem_conv.in_channels], slice(start, start + batch), device)
             bg = g[start : start + batch].to(device)
             bp = policy[start : start + batch].to(device)
             bv = value[start : start + batch].to(device)
@@ -84,10 +84,10 @@ def main(argv=None):
                        ruleset=RULESET_CODES[args.ruleset])
     if len(data) == 0:
         raise SystemExit("no positions loaded")
-    planes = arch_nbtft.PLANES
+    planes = arch_nbtft.CONTROL_PLANES
     globals_width = arch_nbtft.GLOBALS
     x, g, _ = make_inputs(data, planes, np.full(len(data), args.a, dtype=np.float32),
-                          globals_width)
+                          globals_width, packed=True)
     policy = torch.from_numpy(data["policy"]).float()
     value = torch.from_numpy(data["value"]).float()
     legal = make_legal_mask(data, RULESET_CODES[args.ruleset])

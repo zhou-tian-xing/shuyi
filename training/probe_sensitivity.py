@@ -47,7 +47,8 @@ def model_shape(path: Path):
         magic = handle.read(8)
         handle.seek(0)
         if magic == b"SHUYINN5":
-            return arch_nbtft.PLANES, arch_nbtft.GLOBALS
+            handle.seek(12)
+            return struct.unpack("<II", handle.read(8))
         head = handle.read(28)
     _, _channels, _blocks, planes, globals_width = struct.unpack("<IIIII", head[8:])
     return planes, globals_width

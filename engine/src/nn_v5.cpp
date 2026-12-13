@@ -186,7 +186,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         return false;
     }
     valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
-    if (features != kFeatureVersion) {
+    // A distinct feature version keeps older engines from silently zeroing planes 37–39.
+    if (features != (planes == kControlInputPlanes ? 2 : kFeatureVersion)) {
         if (error) *error = "unsupported feature layout " + std::to_string(features);
         return false;
     }
@@ -199,7 +200,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "unsupported v5 shape: " + path;
         return false;
     }
-    if (planes < 1 || planes > 64 || globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures) {
+    if ((planes != kResInputPlanes && planes != kResInputPlanesV3 && planes != kControlInputPlanes) ||
+        globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures) {
         if (error) *error = "unsupported v5 input shape: " + path;
         return false;
     }

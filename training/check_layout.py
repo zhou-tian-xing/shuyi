@@ -53,7 +53,7 @@ def main():
     planes, globals_width, samples = load_dump(args.dump)
     if args.planes and args.planes != planes:
         raise SystemExit(f"dump has {planes} planes, expected {args.planes}")
-    if planes not in (_tr.INPUT_PLANES, _tr.INPUT_PLANES_V3):
+    if planes not in (_tr.INPUT_PLANES, _tr.INPUT_PLANES_V3, _tr.arch_nbtft.CONTROL_PLANES):
         raise SystemExit(f"unexpected plane count {planes}")
 
     if globals_width not in (_tr.GLOBAL, _tr.GLOBAL_V3):
@@ -83,13 +83,13 @@ def main():
         data["ply"] = ply
         a_values = np.full(len(data), args.a, dtype=np.float32)
         x, g, _raw = _tr.make_inputs(data, planes, a_values, globals_width)
-        delta = np.abs(x[0] - features).max()
+        delta = np.abs(x[0].numpy() - features).max()
         g_delta = np.abs(g[0].numpy() - engine_g).max()
         if delta > 1e-6 or g_delta > 1e-6:
             failures += 1
             print(f"position {index}: layout mismatch, planes |max| = {delta}, "
                   f"globals |max| = {g_delta}")
-            diff = np.abs(x[0] - features).reshape(planes, -1).max(axis=1)
+            diff = np.abs(x[0].numpy() - features).reshape(planes, -1).max(axis=1)
             print("  planes that differ:", [i for i, d in enumerate(diff) if d > 1e-6])
             gdiff = np.abs(g[0].numpy() - engine_g)
             print("  globals that differ:", [i for i, d in enumerate(gdiff) if d > 1e-6])

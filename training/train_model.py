@@ -368,48 +368,65 @@ def _max_neighbor5(planes):
     return out
 
 
-def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GLOBAL):
-    """Vectorized feature construction matching src/nn.cpp."""
-    if input_planes not in (INPUT_PLANES, INPUT_PLANES_V3):
+def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GLOBAL, *, packed=False):
+    """Build engine features. Packed training caches store integer counts until batching."""
+    if input_planes not in (INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES):
         raise ValueError(f"unsupported input planes: {input_planes}")
     if globals_width not in (GLOBAL, GLOBAL_V3):
         raise ValueError(f"unsupported global features: {globals_width}")
     if globals_width == GLOBAL and a_values is None:
         raise ValueError("a 24-wide global vector needs a-values")
     n = len(data)
-    boards = data["board"].astype(np.int16)
+    boards = data["board"]
     hands = data["hand"].astype(np.float32)
     sides = data["side"].astype(np.float32)
-    x = np.zeros((n, input_planes, 9, 9), dtype=np.float32)
+    x = np.zeros((n, input_planes, 9, 9), dtype=np.int8 if packed else np.float32)
     for side, sign in ((0, 1), (1, -1)):
         for number in range(1, 10):
             plane = side * 9 + (number - 1)
             x[:, plane] = (boards == sign * number).reshape(n, 9, 9)
     # Fixed layout: 0..17 stones, 18 side to move, 19..36 remaining hand counts.
-    if input_planes == INPUT_PLANES_V3:
-        for side in range(2):
-            for number in range(9):
-                plane = 19 + side * 9 + number
-                x[:, plane, :, :] = (hands[:, side * 9 + number] / 3.0)[:, None, None]
+    if input_planes >= INPUT_PLANES_V3:
+        counts = hands if packed else hands / 3.0
+        x[:, 19:37] = counts[:, :, None, None]
     x[:, 18, :, :] = sides[:, None, None]
 
     g = np.zeros((n, globals_width), dtype=np.float32)
     g[:, :18] = hands / 3.0
     g[:, 18] = sides
     board3 = boards.reshape(n, 9, 9)
-    red = np.maximum(board3, 0).astype(np.float32)
-    black = np.maximum(-board3, 0).astype(np.float32)
-    rmax = _max_neighbor5(red)
-    bmax = _max_neighbor5(black)
-    raw = ((rmax > bmax).astype(np.float32) - (rmax < bmax).astype(np.float32)).sum(
-        axis=(1, 2)
-    )
+    rmax, bmax, control = cross_control(board3)
+    if input_planes == arch_nbtft.CONTROL_PLANES:
+        x[:, 37] = rmax
+        x[:, 38] = bmax
+        x[:, 39] = control
+        if not packed:
+            x[:, 37:39] /= 9.0
+    raw = control.sum(axis=(1, 2), dtype=np.float32)
     g[:, 19] = raw / 81.0
     g[:, 20] = data["ply"].astype(np.float32) / 54.0 if "ply" in data.dtype.names else 0.0
     g[:, 21] = (boards.reshape(n, CELLS) == 0).sum(axis=1) / 81.0
     if globals_width == GLOBAL:
         apply_a_features(g, a_values)
     return torch.from_numpy(x), torch.from_numpy(g), raw
+
+
+def cross_control(board):
+    """Return the two local maxima and Red's signed control for each cell."""
+    red = _max_neighbor5(np.maximum(board, 0))
+    black = _max_neighbor5(np.maximum(-board, 0))
+    return red, black, np.sign(red - black)
+
+
+def input_batch(x, indices, device):
+    batch = x[indices].to(device, non_blocking=True)
+    if batch.dtype == torch.int8:
+        batch = batch.float()
+        if batch.shape[1] >= INPUT_PLANES_V3:
+            batch[:, 19:37].div_(3)
+        if batch.shape[1] == arch_nbtft.CONTROL_PLANES:
+            batch[:, 37:39].div_(9)
+    return batch
 
 
 def apply_a_features(g, a_values):
@@ -726,10 +743,9 @@ def ownership_targets(data):
     for start in range(0, len(data), 8192):
         batch = data[start:start + 8192]
         board = batch["finalBoard"].reshape(-1, 9, 9)
-        red = _max_neighbor5(np.maximum(board, 0))
-        black = _max_neighbor5(np.maximum(-board, 0))
+        _, _, control = cross_control(board)
         perspective = np.where(batch["side"] == 0, 1, -1)[:, None, None]
-        classes[start:start + len(batch)] = (1 + np.sign(red - black) * perspective).reshape(-1, CELLS)
+        classes[start:start + len(batch)] = (1 + control * perspective).reshape(-1, CELLS)
     return torch.from_numpy(classes)
 
 
@@ -777,7 +793,7 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     mae = 0.0
     for start in range(0, len(indices), batch):
         idx = indices[start : start + batch]
-        bx = x[idx].to(device)
+        bx = input_batch(x, idx, device)
         bg = g[idx].to(device)
         bp = policy[idx].to(device)
         bv = value[idx].to(device)
@@ -833,7 +849,7 @@ def main(argv=None):
     parser.add_argument("--channels", type=int, default=32)
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--input-planes", type=int, default=INPUT_PLANES,
-                        choices=[INPUT_PLANES, INPUT_PLANES_V3])
+                        choices=[INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES])
     parser.add_argument("--ruleset", choices=["classic", "blocking", "nopass"], default="nopass",
                         help="rule set the data and the model belong to")
     parser.add_argument("--epochs", type=int, default=60)
@@ -910,6 +926,8 @@ def main(argv=None):
                         help="export the checkpoint with the lowest val_loss; requires --checkpoint")
     parser.add_argument("--log-every", type=int, default=50)
     args = parser.parse_args(argv)
+    if args.input_planes == arch_nbtft.CONTROL_PLANES and args.arch != "nbtft":
+        parser.error("40 input planes require --arch nbtft")
 
     if not 0.0 <= args.a_anchor_fraction <= 1.0:
         raise SystemExit("--a-anchor-fraction must be in [0, 1]")
@@ -942,12 +960,8 @@ def main(argv=None):
         torch.set_float32_matmul_precision("high")
 
     if args.init_only:
-        code = RULESET_CODES[args.ruleset]
-        save_bin(
-            ResNet(args.channels, args.blocks, args.input_planes, code,
-                   GLOBAL if args.a_cond else GLOBAL_V3),
-            args.out,
-        )
+        model = build_model(args, GLOBAL if args.a_cond else GLOBAL_V3)
+        save_model(model, args)
         print(f"wrote initial model {args.out}", flush=True)
         return 0
     if not args.data:
@@ -970,7 +984,7 @@ def main(argv=None):
         a_values = data["aHalf"].astype(np.float32) * 0.5
     else:
         a_values = np.full(len(data), args.a_anchor, dtype=np.float32)
-    x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width)
+    x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width, packed=True)
     policy = torch.from_numpy(data["policy"].astype(np.float32))
     if args.policy_prune > 0.0:
         policy = torch.from_numpy(
@@ -1146,7 +1160,7 @@ def main(argv=None):
             profiling = args.profile_steps > 0 and global_step < args.profile_steps
             if profiling:
                 t_data0 = time.perf_counter()
-            bx = x[idx].to(device, non_blocking=True)
+            bx = input_batch(x, idx, device)
             bg = g[idx].to(device, non_blocking=True)
             bp = policy[idx].to(device, non_blocking=True)
             bv = value[idx].to(device, non_blocking=True)

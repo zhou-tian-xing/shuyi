@@ -699,7 +699,9 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
               alloc(&dA, nc) && alloc(&dB, nc) && alloc(&dC, nm) && alloc(&dD, nm) &&
               alloc(&dMid, nm) &&
               alloc(&dWide, 2 * nc) && alloc(&dCol, maxCol) &&
-              alloc(&dTok, nc) && alloc(&dTok2, nc) && alloc(&dQ, nc) && alloc(&dK, nc) &&
+              // The stem also uses dTok for transposed input, even on narrow test networks.
+              alloc(&dTok, n * std::max(planes, channels)) &&
+              alloc(&dTok2, nc) && alloc(&dQ, nc) && alloc(&dK, nc) &&
               alloc(&dV, nc) && alloc(&dQh, nc) && alloc(&dKh, nc) && alloc(&dVh, nc) &&
               alloc(&dAtt, nc) &&
               alloc(&dScores, static_cast<long long>(batch) * heads * kCells * kCells) &&
