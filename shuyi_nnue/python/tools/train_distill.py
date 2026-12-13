@@ -49,6 +49,7 @@ from shuyi_nnue.model import ShuyiNnue  # noqa: E402
 
 GLOBALS = 24
 POLICY = 729
+CELLS = 81
 
 
 def load_corpus(paths: list[str]) -> dict:
@@ -145,6 +146,9 @@ def main() -> int:
     parser.add_argument("--attn", type=int, default=0,
                         help="width of the per-move query/key term; 0 keeps the "
                              "original head, whose board dependence low-rank")
+    parser.add_argument("--target", choices=("move", "cell"), default="move",
+                        help="'cell' marginalises the target over the nine numbers, "
+                             "training only 'where to play' (diagnostic)")
     parser.add_argument("--no-export", action="store_true",
                         help="train without writing SHUYINUE files (prototypes that "
                              "the exporter cannot represent yet)")
@@ -205,6 +209,22 @@ def main() -> int:
         p_idx = torch.from_numpy(np.argmax(dense_logits, axis=1).astype(np.int64))[:, None]
         p_prob = None
 
+    # Cell-level variant of the target: the search's preference for "which cell"
+    # with the number choice marginalised out.  If the head can fit this but not
+    # the move target, the missing capacity is in the cell x number interaction.
+    cell_prob_t = cell_top_t = None
+    if args.target == "cell":
+        probs_np = (p_prob.numpy() if p_prob is not None else dense_prob_np)
+        cell_prob = np.zeros((n_all, CELLS), dtype=np.float32)
+        cells = p_idx.numpy() // 9
+        np.add.at(cell_prob, (np.repeat(np.arange(n_all), cells.shape[1]), cells.ravel()),
+                  probs_np.ravel())
+        cell_prob_t = torch.from_numpy(cell_prob)
+        cell_top_t = torch.from_numpy(cell_prob.argmax(1).astype(np.int64))
+        entropy = -(cell_prob * np.log(np.maximum(cell_prob, 1e-12))).sum(1)
+        print(f"cell target entropy: mean {entropy.mean():.3f} "
+              f"median {np.median(entropy):.3f}", flush=True)
+
     model = ShuyiNnue(context=args.context, attn=args.attn)
     if args.resume:
         load_weights_into(model, args.resume)
@@ -234,9 +254,17 @@ def main() -> int:
     def loss_and_stats(batch: np.ndarray):
         idx_t, g, legal = batch_inputs(batch)
         out = model(idx_t, g)
-        masked = out["num"].reshape(-1, POLICY).masked_fill(~legal, -1e9)
+        if args.target == "cell":
+            legal = legal.reshape(len(batch), CELLS, 9).any(dim=2)
+            masked = out["cell"].masked_fill(~legal, -1e9)
+        else:
+            masked = out["num"].reshape(-1, POLICY).masked_fill(~legal, -1e9)
         logp = torch.log_softmax(masked, dim=1)
-        if sparse:
+        if args.target == "cell":
+            tp = cell_prob_t[batch].to(device)
+            policy = -(tp * logp).sum(dim=1).mean()
+            target_top = cell_top_t[batch].to(device)
+        elif sparse:
             ti = p_idx[batch].to(device)
             tp = p_prob[batch].to(device)
             policy = -(tp * logp.gather(1, ti)).sum(dim=1).mean()
