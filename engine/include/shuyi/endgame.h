@@ -17,6 +17,7 @@
 // "not solved" and costs nothing but the wait.
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include "shuyi/position.h"
@@ -47,5 +48,28 @@ int pliesRemaining(const Position& position);
 // how fast the machine happened to be.
 EndgameSolution solveEndgame(const Position& position, double aValue,
                              long long nodeBudget = 250000, int timeLimitMs = 0);
+
+// Who owns each cell once the game is played out.
+//
+// A solved position does not have one final board: every continuation that keeps
+// the solved value is an equally valid answer, and they differ in which cells end
+// up whose.  The map here is the average over those continuations, each optimal
+// move taken with equal probability at every ply -- a distribution of final
+// boards, which is what the solve can say and a network estimate cannot.
+//
+// `solution` is the caller's own solve of `position`; it is not paid for twice.
+// The walk solves the descendants it needs, so it costs a fraction of that solve
+// -- except where every move is equally best, which has an exponential number of
+// continuations.  There the budget stops it and one optimal line is taken instead:
+// a bounded answer beats a stalled engine, and the score is the same either way.
+struct EndgameOwnership {
+    bool solved = false;
+    // Absolute, not side-to-move relative: +1 the cell is red's at the end, -1
+    // black's, 0 neutral.  The 81 values sum to the final margin before A.
+    std::array<float, kCells> cells{};
+};
+
+EndgameOwnership solveEndgameOwnership(const Position& position, const EndgameSolution& solution,
+                                       double aValue, long long nodeBudget, int timeLimitMs);
 
 } // namespace shuyi

@@ -286,8 +286,29 @@ void testOwnership() {
     check(std::fabs(board.ownership[sq("b2")]) < 1e-6, "a neutral cell is zero");
 }
 
-void testBrokenInput() {
-    EngineAnalysisView view;
+// `ownership_after` answers with the map alone.  It is read by a different entry
+// point than the analysis, so it gets its own check: the window must not paint a
+// hovered board from a reply it could not read whole.
+void testOwnershipReply() {
+    std::string json = "{\"ownership\":[";
+    for (int index = 0; index < kCells; ++index) {
+        if (index) json += ",";
+        json += index == sq("e5") ? "0.75" : (index == sq("a1") ? "-0.5" : "0");
+    }
+    json += "]}";
+    std::array<float, kCells> map{};
+    check(parseOwnershipReply(json, map), "81 numbers are a board");
+    check(std::fabs(map[sq("e5")] - 0.75f) < 1e-6, "the reply arrives per cell");
+    check(std::fabs(map[sq("a1")] + 0.5f) < 1e-6, "the sign is kept");
+
+    std::array<float, kCells> other{};
+    check(!parseOwnershipReply("{\"ownership\":[0.1,0.2]}", other), "a partial array is refused");
+    check(!parseOwnershipReply("{}", other), "a reply without the field is refused");
+    check(!parseOwnershipReply("{\"ownership\":\"x\"}", other), "a non-array is refused");
+    check(!parseOwnershipReply("not json", other), "a broken reply is refused");
+}
+
+void testBrokenInput() {    EngineAnalysisView view;
     std::string error;
     check(!parseAnalysis("{\"engine\":", view, &error), "truncated JSON must fail");
     check(!error.empty(), "the failure has a reason");
@@ -315,6 +336,7 @@ int main() {
     testDiagonalSymmetry();
     testAnalysisReplaces();
     testOwnership();
+    testOwnershipReply();
     testBrokenInput();
     testMoveTokens();
     if (failures == 0) std::printf("engine view tests passed\n");

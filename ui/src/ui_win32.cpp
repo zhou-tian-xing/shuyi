@@ -339,6 +339,19 @@ bool g_engineOwnership = false;
 // costs a forward pass and only a model with the 3-class head can give.
 enum class OwnershipMode { Off, Current, Predicted };
 OwnershipMode g_ownership = OwnershipMode::Off;
+// The predicted map of the position after the hovered mark's move: what the board
+// would say if that move were played.  Asked of the engine while the pointer rests
+// on a mark with a prediction drawn -- the reply costs a forward and stops a
+// running search, so it is asked once per cell and kept until the position moves.
+std::array<float, kCells> g_hoverOwnership{};
+bool g_hoverOwnershipValid = false;
+std::uint64_t g_hoverOwnershipKey = 0;
+int g_hoverOwnershipCell = -1;
+std::string g_hoverOwnershipId;
+// When the pointer arrived on this cell: a sweep across the marks must not send a
+// request per cell it passes over.
+ULONGLONG g_hoverOwnershipAt = 0;
+constexpr ULONGLONG kHoverOwnershipDelayMs = 150;
 Ruleset g_ruleset = kDefaultRuleset;
 // A record given on the command line is loaded once the window exists.  Loading it
 // before the message loop runs would be undone by the queued reset.
@@ -409,6 +422,9 @@ void startSilentAnalysis();
 void requestAnalysisSnapshot();
 void setOwnershipMode(OwnershipMode mode);
 void syncOwnershipMenu();
+void pumpHoverOwnership();
+const CellAnalysisView* hoveredMark();
+void playAnalysisChoice();
 void humanGamePlayBest();
 void autoAnalysisStep();
 void autoAnalysisAdvance();
@@ -1967,7 +1983,11 @@ bool startEngineProcess() {
         MessageBoxW(g_hwnd, failure.c_str(), L"引擎", MB_OK | MB_ICONERROR);
         return false;
     }
-    // The preference outlives the process: re-arm it on the new one.
+    // The preference outlives the process: re-arm it on the new one.  A hovered
+    // candidate's map was computed by the model that just went away.
+    g_hoverOwnershipValid = false;
+    g_hoverOwnershipId.clear();
+    g_hoverOwnershipCell = -1;
     if (g_engineOwnership && g_ownership == OwnershipMode::Predicted) {
         std::string reply;
         if (!g_engineClient.command("set_ownership 1", &reply, 3000) || reply.rfind("=", 0) != 0) {
@@ -2554,6 +2574,13 @@ void handleEngineLine(int slot, const std::string& raw) {
         return;
     }
     if (!line.empty() && line[0] == '?') {
+        // A refused hover is the answer itself: the cell keeps the position's map
+        // and the command is not asked again.  It is not an error to show -- the
+        // pointer drifting over a mark must not paint the status line red.
+        if (!commandId.empty() && commandId == g_hoverOwnershipId) {
+            g_hoverOwnershipId.clear();
+            return;
+        }
         // A refusal about a command the window has already replaced is not news: a
         // wheel scroll sends `analyze` and the next notch stops it, and by the time
         // the answer is read the record has moved on.  Only the search that is
@@ -2586,6 +2613,19 @@ void handleEngineLine(int slot, const std::string& raw) {
     }
     if (line.rfind("= ", 0) != 0) return;
     const std::string payload = line.substr(2);
+    // The map of a hovered candidate is the one reply that is a JSON object; every
+    // other `=` answer is a word or a move.
+    if (!payload.empty() && payload[0] == '{') {
+        if (commandId.empty() || commandId != g_hoverOwnershipId) return;
+        g_hoverOwnershipId.clear();
+        std::array<float, kCells> map{};
+        if (parseOwnershipReply(payload, map) && g_hoverOwnershipKey == g_position.key()) {
+            g_hoverOwnership = map;
+            g_hoverOwnershipValid = true;
+            refresh();
+        }
+        return;
+    }
     if (!g_enginePending) return;
     // An empty payload is an acknowledgement of some earlier command, and a
     // different id belongs to another command: neither is the move we await.
@@ -3077,25 +3117,30 @@ void drawNextMoves(HDC dc, const Layout& layout) {
     }
 }
 
-// The line the engine expects after the move under the cursor -- the main line, the
-// one the panel would put first at every step.  It replaces the marks while it is
-// shown: once the question is "and then what", the numbers are the clutter.
-const std::vector<Move>* hoveredLine(const std::vector<int>& rankedCells) {
-    // Where the numbers are on screen they can be inspected, including an AI game
-    // whose search is still running: its rejected moves are exactly the branches
-    // nobody can play, so looking at them is the only way to see them.  Against the
-    // engine the numbers are advice and not drawn, so there is nothing to hover.
+// The mark under the cursor, when the pointer is on one: the same set the board
+// draws, because a point it does not draw is a point that cannot be pointed at.
+// Hovering one of these is what the line preview and the ownership of "what if I
+// play this" both hang off.
+const CellAnalysisView* hoveredMark() {
     if (!showsAnalysisNow()) return nullptr;
     if (g_hoverCell < 0) return nullptr;
     const auto& analysis = currentAnalysis();
     if (!analysis.valid || !analysis.hasCell[g_hoverCell]) return nullptr;
-    // Only a mark that is on the board can be hovered.
-    const std::vector<int> visible = visibleMarks(analysis, rankedCells);
+    const std::vector<int> visible =
+        visibleMarks(analysis, rankAnalysisCells(analysis, g_position));
     if (std::find(visible.begin(), visible.end(), static_cast<int>(g_hoverCell)) == visible.end()) {
         return nullptr;
     }
-    const CellAnalysisView& cell = analysis.cells[g_hoverCell];
-    return cell.line.empty() ? nullptr : &cell.line;
+    return &analysis.cells[g_hoverCell];
+}
+
+// The line the engine expects after the move under the cursor -- the main line, the
+// one the panel would put first at every step.  It replaces the marks while it is
+// shown: once the question is "and then what", the numbers are the clutter.
+const std::vector<Move>* hoveredLine() {
+    const CellAnalysisView* mark = hoveredMark();
+    if (!mark) return nullptr;
+    return mark->line.empty() ? nullptr : &mark->line;
 }
 
 // The forecast, drawn over the board rather than played into the position: the move
@@ -3137,25 +3182,36 @@ void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line
 // black for black, nothing where they are neutral.  Under `Predicted` the shade
 // carries the network's confidence, so a cell it is unsure about stays pale
 // instead of claiming a side; `Current` is what the position scores right now,
-// which is certain, so it gets one shade.  A game against the engine keeps it off
-// for the same reason the marks are: it is advice.
+// which is certain, so it gets one shade.  With a mark under the pointer the
+// prediction is the one after that move -- the board asking "and if I play this".
+// A game against the engine keeps it off for the same reason the marks are: it is
+// advice.
 void drawOwnershipWash(HDC dc, const Layout& layout) {
     if (g_ownership == OwnershipMode::Off || !showsAnalysisNow()) return;
     const EngineAnalysisView* predicted = nullptr;
+    const std::array<float, kCells>* hovered = nullptr;
     if (g_ownership == OwnershipMode::Predicted) {
         predicted = &currentAnalysis();
-        if (!predicted->valid || !predicted->hasOwnership) return;
+        if (!predicted->valid) return;
+        if (g_hoverOwnershipValid && g_hoverOwnershipKey == g_position.key() &&
+            g_hoverOwnershipCell == g_hoverCell && hoveredMark()) {
+            hovered = &g_hoverOwnership;
+        }
+        if (!hovered && !predicted->hasOwnership) return;
     }
-    // Predicted values are from the side to move's point of view; the current map
-    // is the board's own, so a positive value is red whatever the turn is.
+    // Predicted values are from the side to move's point of view, and the hovered
+    // map is the child's brought into that frame by the engine; the current map is
+    // the board's own, so a positive value is red whatever the turn is.
     const bool moverIsRed = !predicted || g_position.sideToMove() == Player::Red;
     const COLORREF plusInk = moverIsRed ? kRed : kBlack;
     const COLORREF minusInk = moverIsRed ? kBlack : kRed;
     const int cell = layout.cell;
     const RECT& board = layout.board;
     for (int index = 0; index < kCells; ++index) {
-        const double value = predicted ? predicted->ownership[static_cast<std::size_t>(index)]
-                                       : static_cast<double>(g_position.scoreCell(index));
+        const double value =
+            predicted ? (hovered ? (*hovered)[static_cast<std::size_t>(index)]
+                                 : predicted->ownership[static_cast<std::size_t>(index)])
+                      : static_cast<double>(g_position.scoreCell(index));
         const double strength = std::min(1.0, std::fabs(value));
         // A cell the position calls neutral scores 0 and has nothing to say; a
         // predicted value under about a twentieth is the model saying "undecided",
@@ -3176,7 +3232,7 @@ void drawOwnershipWash(HDC dc, const Layout& layout) {
 void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
     const int cell = layout.cell;
     const RECT& board = layout.board;
-    const std::vector<Move>* preview = hoveredLine(rankedCells);
+    const std::vector<Move>* preview = hoveredLine();
 
     fillRectColor(dc, board, kBoard);
     for (int i = 0; i < scale(5); ++i) {
@@ -4087,6 +4143,41 @@ void syncOwnershipMenu() {
     if (g_ownership == OwnershipMode::Current) id = ID_OWNERSHIP_CURRENT;
     else if (g_ownership == OwnershipMode::Predicted) id = ID_OWNERSHIP_PREDICTED;
     CheckMenuRadioItem(g_analyseMenu, ID_OWNERSHIP_OFF, ID_OWNERSHIP_PREDICTED, id, MF_BYCOMMAND);
+}
+
+// Asks the engine for the map of the position after the hovered mark's move.  One
+// request per cell, only when the pointer has settled on a mark the board draws and
+// only while the engine is idle: the command stops a search in flight, and a move
+// the mouse passes over is not a question worth stalling an analysis for.  Off in
+// every other mode -- the current map has no future to ask about.
+void pumpHoverOwnership() {
+    if (g_ownership != OwnershipMode::Predicted) return;
+    if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
+    if (g_enginePending || g_silentAnalysis || g_auto.active || g_snapshot) return;
+    if (g_analysisOn && !g_analysisFinished) return;
+    const CellAnalysisView* mark = hoveredMark();
+    if (!mark || !mark->move.valid()) return;
+    const std::uint64_t key = g_position.key();
+    if (key != g_hoverOwnershipKey || mark->move.cell != g_hoverOwnershipCell) {
+        // Another cell or another position: the cached map is not about it.
+        g_hoverOwnershipKey = key;
+        g_hoverOwnershipCell = mark->move.cell;
+        g_hoverOwnershipValid = false;
+        g_hoverOwnershipId.clear();
+        g_hoverOwnershipAt = GetTickCount64();
+        return;
+    }
+    if (g_hoverOwnershipValid || !g_hoverOwnershipId.empty()) return;
+    if (GetTickCount64() - g_hoverOwnershipAt < kHoverOwnershipDelayMs) return;
+    const Move move = mark->move;
+    const std::string id = std::to_string(++g_commandId);
+    g_commandLabels[id] = "ownership_after";
+    if (!sendEngine(id + " ownership_after " + squareName(move.cell) + " " +
+                    std::to_string(static_cast<int>(move.number)))) {
+        g_commandLabels.erase(id);
+        return;
+    }
+    g_hoverOwnershipId = id;
 }
 
 void selectNumber(int number) {
@@ -5236,6 +5327,18 @@ void openAutoAnalysisDialog() {
     SetFocus(g_autoFromBox);
 }
 
+// `,`: play the move the numbers point at, without hunting for its mark.  Study
+// only -- against the engine its advice is not drawn and an AI game is not the
+// user's move -- and silent when there is no analysis to follow.
+void playAnalysisChoice() {
+    if (g_game.phase == GamePhase::Playing) return;
+    if (g_thinking || !humanToMove() || g_position.gameOver()) return;
+    Move move = analysisChoice();
+    if (!move.valid() && g_position.mustPass()) move = Move(kPassCell, kPassNumber);
+    if (!move.valid()) return;
+    recordMove(move, g_position.sideToMove());
+}
+
 void handleBoardClick(int cell) {
     if (g_thinking || !humanToMove() || g_position.gameOver()) return;
     if (g_position.stoneAt(cell) != 0) {
@@ -5522,6 +5625,8 @@ void showGuide() {
             L"也还看得见；没有记录的棋谱不画。\n";
     text += L"· 空格：开始 / 暂停分析；分析到上限后再按一次会继续，不再限量。开着分析落子，"
             L"会在新局面自动接着算（到过上限也一样）。对局中空格不做事。\n";
+    text += L"· 逗号（,）：直接落「分析的最优点」，不用去找那个标记；没有分析就什么也不做。"
+            L"只在不带对局的时候有用——人机对局和 AI 对局里都忽略，那里数字是建议、或者轮不到你走。\n";
     text += L"· ↑ / ↓ 或鼠标滚轮：在棋谱里上一步 / 下一步（↓ 走主干；滚轮在棋谱面板上是滚动那一列，"
             L"在别处都是前后翻一手）。开着分析时，翻到哪个局面就在哪个局面接着算，不用再按空格；"
             L"分析停着时落子或后翻一手，新局面的数字立刻显示（引擎的树跟着落子走了过去），"
@@ -5560,7 +5665,11 @@ void showGuide() {
             L"网络算出的终局归属，需要 gen_022 之后带三分类头的模型，打开时向引擎要一次这个局面的"
             L"归属（每个新局面的第一次发布多一次网络评估）。颜色按归属分：当前是红=红方、黑=黑方，"
             L"预测从行棋方看（正数算行棋方那一色），深浅是网络的把握，当前是确定的、同一种深浅。"
-            L"三项的选中状态存在 shuyi-ui.ini 里；模型没有这个头时选“预测”会提示。\n";
+            L"局面已经求解出来（最后几手被算完）时，预测不是网络估的，而是最优着法一路走到底的等概率"
+            L"平均——同样最优的点可能不止一个，终局棋盘也就不止一张。\n";
+    text += L"· 鼠标停在棋盘上的分析标记上（有数字的那些点）时，预测换成「落这一手之后」的归属："
+            L"引擎单独算一次那一手之后的局面，不改搜索树。只有标记上有，也只在你停稳之后问一次。\n";
+    text += L"· 三项的选中状态存在 shuyi-ui.ini 里；模型没有这个头时选“预测”会提示。\n";
     text += L"· 分析会一起存进棋谱；载入棋谱时，每个局面的分析跟着回来。\n";
     text += L"· 下方每一步棋子右上角的小数字是这种数字还剩几颗（9³ = 还有三颗 9）。\n";
     text += L"· 左下角 A值 可以按 ± 调整（也可在 引擎 → 设置 里改）。\n";
@@ -5710,6 +5819,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_TIMER:
         if (wParam == 1) {
             drainEngineLines();
+            // A hovered mark's map is asked for from here, not from the mouse
+            // message: the pointer has to rest on a mark for a moment first.
+            pumpHoverOwnership();
             // A side with a time budget asked for a search the engine will not end
             // by itself (an analysis has no clock), so the deadline turns into the
             // `stop` that ends it, and the reply carries the final numbers.
@@ -5811,6 +5923,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         switch (wParam) {
         case VK_SPACE:
             toggleAnalysis();
+            return 0;
+        case VK_OEM_COMMA:
+            playAnalysisChoice();
             return 0;
         case VK_UP:
             stepRecord(-1);

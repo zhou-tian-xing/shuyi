@@ -62,6 +62,78 @@ double negamax(Position& position, double aValue, double alpha, double beta, Bud
     return best;
 }
 
+// Absolute control of a finished position: the same clampScore the score is
+// summed from, so the 81 cells add up to the final margin before A.
+EndgameOwnership terminalControl(const Position& position) {
+    EndgameOwnership out;
+    out.solved = true;
+    for (int cell = 0; cell < kCells; ++cell) {
+        out.cells[static_cast<std::size_t>(cell)] = static_cast<float>(position.scoreCell(cell));
+    }
+    return out;
+}
+
+// Averages the final boards of optimal play, one node at a time.  `width` is the
+// fallback switch: 0 expands every optimal move (the mixture), 1 only the first
+// one (one line to the end).  Play/undo on the caller's copy, so a node costs no
+// allocation -- the same reason `negamax` walks instead of copying.
+struct OwnershipWalk {
+    double aValue = 0.0;
+    long long budget = 0;
+    long long spent = 0;
+    int timeLimitMs = 0;
+    Clock::time_point started{};
+
+    int remainingMs() const {
+        if (timeLimitMs <= 0) return 0;
+        const auto used =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+        return static_cast<int>(std::max<long long>(0, timeLimitMs - used));
+    }
+    bool stuck() const { return spent > budget || (timeLimitMs > 0 && remainingMs() <= 0); }
+
+    // Solve `position` and add its continuation to `sum`; false when the budget or
+    // the clock ran out first.
+    bool descend(Position& position, double weight, std::array<double, kCells>& sum, int width) {
+        if (stuck()) return false;
+        if (position.gameOver()) {
+            const EndgameOwnership end = terminalControl(position);
+            for (int cell = 0; cell < kCells; ++cell) {
+                sum[static_cast<std::size_t>(cell)] += weight * end.cells[static_cast<std::size_t>(cell)];
+            }
+            return true;
+        }
+        const EndgameSolution solution =
+            solveEndgame(position, aValue, budget - spent, remainingMs());
+        spent += solution.nodes;
+        if (!solution.solved) return false;
+        return walk(position, solution, weight, sum, width);
+    }
+
+    // `position` is already solved: average its optimal continuations.
+    bool walk(Position& position, const EndgameSolution& solution, double weight,
+              std::array<double, kCells>& sum, int width) {
+        const double best = solution.score;
+        int count = 0;
+        for (const EndgameMove& move : solution.moves) {
+            if (move.score >= best - 1e-9) ++count;
+        }
+        if (count == 0) return false;
+        if (width > 0) count = std::min(count, width);
+        const double share = weight / static_cast<double>(count);
+        int taken = 0;
+        for (const EndgameMove& move : solution.moves) {
+            if (move.score < best - 1e-9) continue;
+            if (taken++ >= count) break;
+            if (!position.play(move.move)) return false;
+            const bool ok = descend(position, share, sum, width);
+            position.undo();
+            if (!ok) return false;
+        }
+        return true;
+    }
+};
+
 } // namespace
 
 int pliesRemaining(const Position& position) {
@@ -118,6 +190,40 @@ EndgameSolution solveEndgame(const Position& position, double aValue, long long 
     solution.best = bestMove;
     solution.nodes = budget.nodes;
     return solution;
+}
+
+EndgameOwnership solveEndgameOwnership(const Position& position, const EndgameSolution& solution,
+                                       double aValue, long long nodeBudget, int timeLimitMs) {
+    EndgameOwnership out;
+    if (!solution.solved) return out;
+    if (position.gameOver()) return terminalControl(position);
+
+    // The walk plays and undoes its way down, so it needs its own copy: the caller
+    // may be holding `position` for something else.
+    Position work = position;
+    std::array<double, kCells> sum{};
+    OwnershipWalk walk;
+    walk.aValue = aValue;
+    walk.budget = nodeBudget;
+    walk.timeLimitMs = timeLimitMs;
+    walk.started = Clock::now();
+    if (!walk.walk(work, solution, 1.0, sum, 0)) {
+        // Too wide (every move equally best) or out of budget: one optimal line
+        // still says where the game ends, and it is what an equal-probability
+        // mixture degenerates to when there is nothing to mix.
+        sum.fill(0.0);
+        OwnershipWalk line;
+        line.aValue = aValue;
+        line.budget = nodeBudget;
+        line.timeLimitMs = timeLimitMs;
+        line.started = Clock::now();
+        if (!line.walk(work, solution, 1.0, sum, 1)) return out;
+    }
+    out.solved = true;
+    for (int cell = 0; cell < kCells; ++cell) {
+        out.cells[static_cast<std::size_t>(cell)] = static_cast<float>(sum[static_cast<std::size_t>(cell)]);
+    }
+    return out;
 }
 
 } // namespace shuyi

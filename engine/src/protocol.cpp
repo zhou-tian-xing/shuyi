@@ -273,7 +273,7 @@ void ProtocolSession::handle(const std::string& raw) {
                        "protocol_version name version list_commands capabilities boardsize "
                        "ruleset clear_board play genmove analyze report stop set_engine set_backend "
                        "set_model set_visits set_time set_a set_score_search set_score_puct "
-                       "set_ownership bench selfplay quit");
+                       "set_ownership ownership_after bench selfplay quit");
     }
     if (command == "capabilities") return cmdCapabilities();
     if (command == "quit") {
@@ -461,6 +461,28 @@ void ProtocolSession::handle(const std::string& raw) {
         options_.reportOwnership = enabled != 0;
         if (engine_) engine_->setReportOwnership(options_.reportOwnership);
         return respond(true, options_.reportOwnership ? "on" : "off");
+    }
+    if (command == "ownership_after") {
+        // A hover, not a search: the map of the position after one move, asked for
+        // by itself so a front end can show what a candidate leads to without
+        // making the move or spending a visit on it.
+        std::string vertex;
+        int number = 0;
+        int cell = 0;
+        if (!(input >> vertex >> number) || !parseSquare(lower(vertex), cell) || number < 1 ||
+            number > 9) {
+            return respond(false, "usage: ownership_after <a1..i9> <1..9>");
+        }
+        stopAndJoin();
+        std::string error;
+        if (!ensureReady(&error)) return respond(false, error);
+        const Move move(cell, static_cast<std::uint8_t>(number));
+        if (!position_.isLegal(move)) return respond(false, "illegal move " + moveToken(move));
+        std::array<float, kCells> map{};
+        if (!engine_->ownershipAfter(position_, move, map)) {
+            return respond(false, "no ownership for this move: the model has no head for it");
+        }
+        return respond(true, "{\"ownership\":" + ownershipJson(map) + "}");
     }
     if (command == "set_a") {
         double value = 0.0;

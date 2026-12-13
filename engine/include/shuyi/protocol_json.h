@@ -20,4 +20,10 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
                          const std::string& turn, long long elapsedMs,
                          const std::string& nn, bool aInput);
 
+// The per-cell ownership map as a JSON array, in the engine's own cell order.
+// Shared by the analysis object and by `ownership_after`, which publishes the map
+// on its own: the two must print the numbers the same way or a front end would
+// read two formats for one quantity.
+std::string ownershipJson(const std::array<float, kCells>& cells);
+
 } // namespace shuyi

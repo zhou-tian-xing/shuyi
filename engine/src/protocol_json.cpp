@@ -74,6 +74,16 @@ std::string pvArray(const std::string& pv) {
 
 } // namespace
 
+std::string ownershipJson(const std::array<float, kCells>& cells) {
+    std::string out = "[";
+    for (int cell = 0; cell < kCells; ++cell) {
+        if (cell) out += ',';
+        out += number(cells[static_cast<std::size_t>(cell)], 3);
+    }
+    out += ']';
+    return out;
+}
+
 std::string analysisJson(const Analysis& analysis, const std::string& backend,
                          const std::string& turn, long long elapsedMs, const std::string& nn,
                          bool aInput) {
@@ -102,12 +112,7 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
     // (index = 9 * rank + file, so entry 0 is a1).  Present only when the front
     // end asked for it and the model has the head.
     if (analysis.hasOwnership) {
-        out << ",\"ownership\":[";
-        for (int cell = 0; cell < kCells; ++cell) {
-            if (cell) out << ',';
-            out << number(analysis.ownership[cell], 3);
-        }
-        out << ']';
+        out << ",\"ownership\":" << ownershipJson(analysis.ownership);
     }
 
     out << ",\"moves\":[";

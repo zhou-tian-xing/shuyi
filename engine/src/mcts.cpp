@@ -54,6 +54,15 @@ struct PathStep {
 // inside it (2k-80k nodes), so it is a ceiling, not a target.
 constexpr long long kExactEndgameNodes = 250000;
 
+// Who owns each cell at the end of a solved position: the average over the optimal
+// continuations.  The walk re-solves one ply at a time, which costs a fraction of
+// the solve it follows (a child is one root move's share of its parent), but a
+// position where every move is equally best has an exponential number of
+// continuations.  Both limits exist so that case falls back to one line instead of
+// stalling the analysis.
+constexpr long long kSolvedOwnershipNodes = 400000;
+constexpr int kSolvedOwnershipTimeMs = 120;
+
 class MctsEngine final : public Engine {
 public:
     MctsEngine(const EngineOptions& options, bool useNn) : options_(options), useNn_(useNn), rng_(options.seed) {
@@ -211,6 +220,49 @@ public:
         ownershipValid_ = false;
     }
 
+    // "Who owns what if I play this": the map of the child position, read in the
+    // frame of the position the caller is looking at.  It never touches the tree --
+    // a hover is not a search -- and the child answers it the same way the root
+    // does: the solver when the position is solved, the network otherwise.
+    bool ownershipAfter(const Position& position, Move move,
+                        std::array<float, kCells>& out) override {
+        if (!reportOwnership_ || !canReportOwnership()) return false;
+        Position child = position;
+        if (!child.play(move)) return false;
+        std::array<float, kCells> map{};
+        // Absolute (red-positive) when the solver answered, the child's own frame
+        // from the network: the two need different arithmetic to land in the
+        // caller's frame, so they are kept apart here.
+        bool absolute = false;
+        if (child.gameOver()) {
+            for (int cell = 0; cell < kCells; ++cell) {
+                map[cell] = static_cast<float>(child.scoreCell(cell));
+            }
+            absolute = true;
+        } else if (options_.exactEndgamePlies > 0 &&
+                   pliesRemaining(child) <= options_.exactEndgamePlies) {
+            const EndgameSolution solution = solveEndgame(child, options_.aValue, kExactEndgameNodes,
+                                                          options_.exactEndgameTimeMs);
+            if (solution.solved) {
+                const EndgameOwnership ownership =
+                    solveEndgameOwnership(child, solution, options_.aValue, kSolvedOwnershipNodes,
+                                          kSolvedOwnershipTimeMs);
+                if (ownership.solved) {
+                    map = ownership.cells;
+                    absolute = true;
+                }
+            }
+        }
+        if (!absolute) {
+            if (!options_.nnOverride || !options_.nnOverride->ownership) return false;
+            if (!options_.nnOverride->ownership(child, options_.aValue, map)) return false;
+        }
+        const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
+        for (float& value : map) value = absolute ? value * sign : -value;
+        out = map;
+        return true;
+    }
+
     // The per-cell ownership map the analysis publishes for `position`.  Kept for
     // the position it was computed for: `report` runs on every navigation step,
     // and on a CPU build the extra forward is far from free.  Deliberately off the
@@ -221,6 +273,16 @@ public:
         if (ownershipValid_ && ownershipKey_ == position.key()) return;
         ownershipValid_ = false;
         ownershipKey_ = position.key();
+        if (!canReportOwnership()) return;
+        // A finished game is already solved: the board says who owns what, and
+        // asking the network about it would be a prediction of a fact.
+        if (position.gameOver()) {
+            for (int cell = 0; cell < kCells; ++cell) {
+                ownershipMap_[cell] = static_cast<float>(position.scoreCell(cell));
+            }
+            ownershipValid_ = true;
+            return;
+        }
         if (!useNn_ || !options_.nnOverride || !options_.nnOverride->ownership) return;
         std::array<float, kCells> map{};
         if (!options_.nnOverride->ownership(position, options_.aValue, map)) return;
@@ -230,8 +292,10 @@ public:
 
     // Copy the cached map into an analysis of `key`.  A map computed for another
     // position is never attached: the only thing worse than no ownership is
-    // ownership of a different position.
+    // ownership of a different position.  A map the analysis already carries came
+    // from the solver, which is a better answer than this cache holds.
     void attachOwnership(Analysis& analysis, std::uint64_t key) const {
+        if (analysis.hasOwnership) return;
         if (!ownershipValid_ || ownershipKey_ != key) return;
         analysis.ownership = ownershipMap_;
         analysis.hasOwnership = true;
@@ -1329,6 +1393,26 @@ private:
                              return a.averageScore > b.averageScore;
                          });
         if (analysis.candidates.size() > 8) analysis.candidates.resize(8);
+
+        // Who owns each cell is the solver's answer too.  A solved position has as
+        // many final boards as there are optimal continuations, so the map is their
+        // average -- the network's forecast is a guess about a position whose
+        // future is known, and `report` must not replace this with that guess, so
+        // it goes into the cache as well.
+        if (reportOwnership_ && canReportOwnership()) {
+            const EndgameOwnership ownership = solveEndgameOwnership(
+                position, solved, options_.aValue, kSolvedOwnershipNodes, kSolvedOwnershipTimeMs);
+            if (ownership.solved) {
+                const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
+                for (int cell = 0; cell < kCells; ++cell) {
+                    ownershipMap_[cell] = sign * ownership.cells[static_cast<std::size_t>(cell)];
+                }
+                ownershipKey_ = position.key();
+                ownershipValid_ = true;
+                analysis.ownership = ownershipMap_;
+                analysis.hasOwnership = true;
+            }
+        }
         return analysis;
     }
 

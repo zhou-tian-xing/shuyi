@@ -79,6 +79,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `set_time <ms>` | `ms` | clock budget, used only when no visit budget applies |
 | `set_a <value>` | the value | score offset added to Red's raw score. With a v4 model it is also an input to the network: the *value* head is trained against a sampled A, so its win rate answers for this A. The *score* head is trained on the raw margin and cannot see the difference, so the search adds this offset to its prediction before publishing `score` |
 | `set_ownership <0\|1>` | `on` / `off` | publish per-cell ownership with every analysis object (see `ownership`). A display switch, not a search setting: it changes what an analysis says, never how a move is chosen, so the tree is kept |
+| `ownership_after <a1..i9> <1..9>` | `{"ownership":[…]}` | the map of the position **after that move**, in the frame of the position on the board (see `ownership_after`). Stops any running search, like every command that reads the engine; the tree is kept and the move is not played |
 | `bench [visits]` | `visits=… time_ms=… visits_per_second=…` | throughput probe |
 | `selfplay <games> [visits]` | `games=… red=… black=… draw=…` | sanity check of a model |
 | `quit` | empty, then exit | |
@@ -188,6 +189,27 @@ end turned `set_ownership` on and the loaded network carries the head
 (`capabilities` reports `ownership=1`); a front end must read a missing field as
 "no map", never as a board of zeros. Asking for it costs the engine one more
 forward per reported position, which is why it is a switch rather than a default.
+
+A **solved** position is answered by the solver instead: its value is exact, so
+the final board is a fact rather than a forecast, and there is more than one of
+them whenever several moves tie at the best score. The map is then the average
+over those optimal continuations, each optimal move taken with equal probability,
+so the 81 values still sum to the exact margin (before A) and every cell is a
+probability-weighted average of +1/0/−1. When that walk is too wide (a position
+where nearly every move is equally best) the engine takes one optimal line and
+says so only in the numbers: the sum is still exact, the split between cells may
+be one game rather than the distribution. A finished game is solved by
+definition, and its map is the board itself.
+
+`ownership_after` answers the same question one move ahead, in the frame of the
+position the move is played **from**: +1 means the side to move *here* is expected
+to control the cell at the end, so a front end can paint it on the board it is
+looking at without flipping signs. A child that is finished or solvable is
+answered by the solver; the rest by the network's head. It is a reading command:
+the move is not played, no visit is spent and the tree survives, but like every
+command that runs the engine it joins a running search first. It answers only
+while `set_ownership` is on; with the switch off the reply is an error, because
+the engine does not owe anyone a map it was not asked to compute.
 
 `cells[].pv` is what a front end shows when the user points at a mark: each step
 follows the move the engine ranks first, and that ranking is one rule for the

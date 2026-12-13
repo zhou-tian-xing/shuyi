@@ -278,6 +278,12 @@ public:
     // Off by default, because it costs one extra network forward per reported
     // position and most front ends never draw it.
     virtual void setReportOwnership(bool) {}
+    // Per-cell ownership of the position after `move`, in the frame of the
+    // position it is played from: +1 the side to move here is expected to control
+    // the cell at the end, -1 its opponent.  This is what a front end draws while
+    // a candidate is under the pointer -- "who owns what if I play this" -- so it
+    // must not touch the search tree.  False when this engine cannot say.
+    virtual bool ownershipAfter(const Position&, Move, std::array<float, kCells>&) { return false; }
 
     Move genmove(const Position& position, const SearchRequest& request);
 };

@@ -265,6 +265,25 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
     return true;
 }
 
+// The map alone, as `ownership_after` answers it: no visits, no move, nothing to
+// rank.  Read with the same rule as the analysis field, so the two can never
+// disagree about what a board is.
+bool parseOwnershipReply(const std::string& json, std::array<float, kCells>& out) {
+    JsonValue root;
+    if (!parseJson(json, root, nullptr)) return false;
+    if (!root.isObject()) return false;
+    const JsonValue* ownership = root.find("ownership");
+    if (!ownership || !ownership->isArray() || ownership->items.size() != kCells) return false;
+    std::array<float, kCells> map{};
+    for (int index = 0; index < kCells; ++index) {
+        const JsonValue& value = ownership->items[static_cast<std::size_t>(index)];
+        if (!value.isNumber()) return false;
+        map[static_cast<std::size_t>(index)] = static_cast<float>(value.asNumber());
+    }
+    out = map;
+    return true;
+}
+
 bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
                       const EngineAnalysisView& cached, int cachedRun) {
     if (!fresh.valid) return false;

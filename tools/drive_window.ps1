@@ -42,6 +42,7 @@ public class Drive {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -104,7 +105,7 @@ function Shot([string]$path) {
 }
 
 $keys = @{ SPACE = 0x20; UP = 0x26; DOWN = 0x28; DELETE = 0x2E; LEFT = 0x25; RIGHT = 0x27
-           RETURN = 0x0D; ESCAPE = 0x1B; TAB = 0x09 }
+           RETURN = 0x0D; ESCAPE = 0x1B; TAB = 0x09; COMMA = 0xBC }
 for ($i = 0; $i -lt 9; $i++) { $keys["$($i + 1)"] = 0x31 + $i }
 
 foreach ($action in $Actions.Split(';')) {
@@ -151,15 +152,22 @@ foreach ($action in $Actions.Split(';')) {
             # over the window is followed by a leave, which drops the hover state
             # before the screenshot.
             if ($null -eq $script:cursorHome) {
-                $home = New-Object Drive+POINT
-                [void][Drive]::GetCursorPos([ref]$home)
-                $script:cursorHome = $home
+                # Not `$home`: that name is a read-only automatic variable.
+                $origin = New-Object Drive+POINT
+                [void][Drive]::GetCursorPos([ref]$origin)
+                $script:cursorHome = $origin
             }
             $screen = New-Object Drive+POINT
             $screen.X = $p.X
             $screen.Y = $p.Y
             [void][Drive]::ClientToScreen($h, [ref]$screen)
             [void][Drive]::SetCursorPos($screen.X, $screen.Y)
+            # One real input event as well: the window arms WM_MOUSELEAVE, and a
+            # synthetic move from a pointer the system does not consider parked
+            # over the window is followed by a leave that drops the hover before
+            # the screenshot.  A 1 px nudge is a genuine move, so the leave never
+            # comes.
+            [void][Drive]::mouse_event(0x0001, 1, 0, 0, [UIntPtr]::Zero)  # MOUSEEVENTF_MOVE
             $lp = [IntPtr](($p.Y -shl 16) -bor ($p.X -band 0xFFFF))
             [void][Drive]::SendMessageW($h, 0x0200, [IntPtr]0, $lp)   # WM_MOUSEMOVE
             $now = New-Object Drive+POINT

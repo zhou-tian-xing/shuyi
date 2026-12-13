@@ -249,10 +249,194 @@ void testExactEndgameSolver() {
     CHECK(checked > 0);
 }
 
+// The averaging rule, written out without the solver's walk: at every ply the
+// optimal moves share the weight equally, and a finished position contributes its
+// own control.  Only usable two plies from the end -- it has no budget.
+void bruteForceOwnership(Position& position, double weight, double aValue,
+                         std::array<double, kCells>& sum) {
+    if (position.gameOver()) {
+        for (int cell = 0; cell < kCells; ++cell) {
+            sum[static_cast<std::size_t>(cell)] += weight * position.scoreCell(cell);
+        }
+        return;
+    }
+    std::vector<std::pair<Move, double>> scored;
+    double best = -1e18;
+    for (const Move& move : position.searchMoves()) {
+        Position child = position;
+        CHECK(child.play(move));
+        const double value = -bruteForceScore(child, aValue);
+        scored.emplace_back(move, value);
+        best = std::max(best, value);
+    }
+    int count = 0;
+    for (const auto& entry : scored) {
+        if (entry.second >= best - 1e-9) ++count;
+    }
+    if (count == 0) return;
+    const double share = weight / static_cast<double>(count);
+    for (const auto& entry : scored) {
+        if (entry.second < best - 1e-9) continue;
+        CHECK(position.play(entry.first));
+        bruteForceOwnership(position, share, aValue, sum);
+        position.undo();
+    }
+}
+
+// A solved position has no single final board: every optimal continuation is as
+// good as the others, and they differ in which cells end up whose.  The map is the
+// average over them, so it must add up to the exact margin before A, every cell
+// must stay a probability-weighted average of +1/0/-1, and the same position must
+// always give the same answer.  A finished game has nothing to average.
+void testEndgameOwnership() {
+    int checked = 0;
+    for (int game = 0; game < 4; ++game) {
+        Position late;
+        late.setRuleset(Ruleset::NoPass);
+        std::uint64_t seed = 71 + static_cast<std::uint64_t>(game) * 613;
+        while (kTotalMoves - late.stones() > 4) {
+            const std::vector<Move> moves = late.legalMoves();
+            if (moves.empty()) break;
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            late.play(moves[seed % moves.size()]);
+        }
+        if (kTotalMoves - late.stones() > 4) continue;
+
+        const double aValue = 1.0;
+        const EndgameSolution solved = solveEndgame(late, aValue);
+        CHECK(solved.solved);
+        const EndgameOwnership ownership = solveEndgameOwnership(late, solved, aValue, 400000, 0);
+        CHECK(ownership.solved);
+        double sum = 0.0;
+        for (float value : ownership.cells) {
+            CHECK(value >= -1.0f - 1e-6f && value <= 1.0f + 1e-6f);
+            sum += value;
+        }
+        // Absolute (+1 red): the cells add up to the final margin before A.
+        const double sign = late.sideToMove() == Player::Red ? 1.0 : -1.0;
+        CHECK(std::fabs(sum - (sign * solved.score - aValue)) < 1e-3);
+        // Deterministic: a solved position has one answer, not a sample.
+        const EndgameOwnership again = solveEndgameOwnership(late, solved, aValue, 400000, 0);
+        CHECK(again.solved);
+        for (int cell = 0; cell < kCells; ++cell) CHECK(again.cells[cell] == ownership.cells[cell]);
+        ++checked;
+    }
+    CHECK(checked > 0);
+
+    // Two plies from the end the mixture is small enough to write out by hand:
+    // every optimal line is enumerated and the answer has to match cell by cell.
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        Position two;
+        two.setRuleset(Ruleset::Classic);
+        std::uint64_t seed = 909 + static_cast<std::uint64_t>(attempt) * 7919;
+        while (kTotalMoves - two.stones() > 2) {
+            const std::vector<Move> moves = two.legalMoves();
+            if (moves.empty()) break;
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            two.play(moves[seed % moves.size()]);
+        }
+        if (two.gameOver() || kTotalMoves - two.stones() != 2) continue;
+        const double aValue = 1.0;
+        const EndgameSolution solved = solveEndgame(two, aValue);
+        CHECK(solved.solved);
+        const EndgameOwnership ownership = solveEndgameOwnership(two, solved, aValue, 400000, 0);
+        CHECK(ownership.solved);
+        std::array<double, kCells> expected{};
+        bruteForceOwnership(two, 1.0, aValue, expected);
+        for (int cell = 0; cell < kCells; ++cell) {
+            CHECK(std::fabs(ownership.cells[static_cast<std::size_t>(cell)] -
+                            expected[static_cast<std::size_t>(cell)]) < 1e-6);
+        }
+        break;
+    }
+
+    Position done;
+    done.setRuleset(Ruleset::Classic);
+    while (!done.gameOver()) {
+        const std::vector<Move> moves = done.searchMoves();
+        if (moves.empty()) break;
+        done.play(moves.front());
+    }
+    CHECK(done.gameOver());
+    const EndgameSolution finished = solveEndgame(done, 1.0);
+    CHECK(finished.solved);
+    const EndgameOwnership map = solveEndgameOwnership(done, finished, 1.0, 400000, 0);
+    CHECK(map.solved);
+    for (int cell = 0; cell < kCells; ++cell) {
+        CHECK(map.cells[cell] == static_cast<float>(done.scoreCell(cell)));
+    }
+}
+
+// A model whose ownership head learned nothing (every cell 0.5).  A solved
+// position must not publish that, and a hover over a move must be the solver's map
+// read in the frame of the board on screen -- the child's side to move is the other
+// one, which is the sign a front end cannot fix up by itself.
+void testSolvedOwnershipFrame() {
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [](const Position&, double) {
+        NnOutput out;
+        out.policy.fill(1.0f / static_cast<float>(kNnPolicy));
+        out.value = 0.5f;
+        out.expectedScore = 0.0f;
+        return out;
+    };
+    hook->hasOwnership = [] { return true; };
+    hook->ownership = [](const Position&, double, std::array<float, kCells>& out) {
+        out.fill(0.5f);
+        return true;
+    };
+
+    Position late;
+    late.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 555;
+    while (kTotalMoves - late.stones() > 4) {
+        const std::vector<Move> moves = late.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        late.play(moves[seed % moves.size()]);
+    }
+    if (kTotalMoves - late.stones() > 4) return;
+
+    EngineOptions options = optionsFor(9);
+    options.nnOverride = hook;
+    options.reportOwnership = true;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    SearchRequest request;
+    request.visits = 512;
+    const Analysis analysis = engine->search(late, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.proven);
+    CHECK(analysis.hasOwnership);
+
+    const double sign = late.sideToMove() == Player::Red ? 1.0 : -1.0;
+    double sum = 0.0;
+    for (float value : analysis.ownership) {
+        CHECK(value >= -1.0f - 1e-6f && value <= 1.0f + 1e-6f);
+        sum += value;
+    }
+    // Sum of the map is the expected margin before A, from the side to move.
+    CHECK(std::fabs(sum - (analysis.averageScore - sign * options.aValue)) < 1e-3);
+
+    // Every solved move's child, read back in the parent's frame.
+    for (const CellAnalysis& info : analysis.cells) {
+        std::array<float, kCells> map{};
+        CHECK(engine->ownershipAfter(late, info.move, map));
+        Position child = late;
+        CHECK(child.play(info.move));
+        const EndgameSolution solved = solveEndgame(child, options.aValue, 2000000);
+        CHECK(solved.solved);
+        double childSum = 0.0;
+        for (float value : map) childSum += value;
+        // The child's score is from the child's side to move; the map is from the
+        // parent's, so the two differ by a sign and by the A term.
+        CHECK(std::fabs(childSum + (solved.score + sign * options.aValue)) < 1e-3);
+        break;
+    }
+}
+
 // The engine publishes those exact numbers: no visits, every cell solved, and the
 // margin on the board equals the minimax score of that move.
-void testExactEndgamePublished() {
-    Position late;
+void testExactEndgamePublished() {    Position late;
     late.setRuleset(Ruleset::NoPass);
     std::uint64_t seed = 4242;
     while (kTotalMoves - late.stones() > 3) {
@@ -1024,6 +1208,8 @@ int runEngineTests() {    testEngineKinds();
     testCellLine();
     testTerminalProof();
     testExactEndgameSolver();
+    testEndgameOwnership();
+    testSolvedOwnershipFrame();
     testExactEndgamePublished();
     testSymmetryReport();
     testVisitBudget();

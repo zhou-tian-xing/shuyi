@@ -82,6 +82,11 @@ Move parseMoveToken(const std::string& text);
 // Parses the JSON object of an `info` line (without the `info ` prefix).
 bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string* error);
 
+// Parses the reply of `ownership_after`: one object holding the map of the
+// position after a move, and nothing else.  A partial array is refused for the
+// same reason the analysis drops one.
+bool parseOwnershipReply(const std::string& json, std::array<float, kCells>& out);
+
 // Whether a fresh snapshot may replace the one cached for a position.  Visits are
 // only comparable inside one analysis run: a run is one search tree, and the tree
 // is gone once the board is rebuilt, so the next run begins again from zero.  A
