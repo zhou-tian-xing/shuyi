@@ -97,7 +97,9 @@ constexpr int ID_AUTO_VALUE = 2214;
 constexpr int ID_AUTO_START = 2215;
 constexpr int ID_AUTO_CANCEL = 2216;
 constexpr int ID_AUTO_ANALYSIS = 5221; // 分析 → 自动分析…
-constexpr int ID_OWNERSHIP = 5222;     // 分析 → ownership：每格归属，画在棋盘底色上
+constexpr int ID_OWNERSHIP_OFF = 5222;       // 分析 → 不显示 ownership
+constexpr int ID_OWNERSHIP_CURRENT = 5223;   // 分析 → 显示当前 ownership
+constexpr int ID_OWNERSHIP_PREDICTED = 5224; // 分析 → 显示预测 ownership
 
 constexpr int ID_A_PLUS = 3001;
 constexpr int ID_A_MINUS = 3002;
@@ -331,10 +333,12 @@ bool g_engineReports = false;
 // exists (capabilities carries the key) and the loaded model has the 3-class
 // head (the value is 1).  Decided when the engine starts, not guessed.
 bool g_engineOwnership = false;
-// Whether the board paints ownership.  A display choice, kept in shuyi-ui.ini:
-// the engine only computes the map while it is on, because it costs one extra
-// network forward per position.
-bool g_showOwnership = false;
+// What the board shows of who owns each cell.  `Current` is the control the
+// position scores right now, which the board itself answers and no engine is
+// involved in; `Predicted` is the network's forecast of the final one, which
+// costs a forward pass and only a model with the 3-class head can give.
+enum class OwnershipMode { Off, Current, Predicted };
+OwnershipMode g_ownership = OwnershipMode::Off;
 Ruleset g_ruleset = kDefaultRuleset;
 // A record given on the command line is loaded once the window exists.  Loading it
 // before the message loop runs would be undone by the queued reset.
@@ -403,7 +407,7 @@ bool sendEngine(const std::string& line);
 void startEngineAnalysis();
 void startSilentAnalysis();
 void requestAnalysisSnapshot();
-void setShowOwnership(bool on);
+void setOwnershipMode(OwnershipMode mode);
 void syncOwnershipMenu();
 void humanGamePlayBest();
 void autoAnalysisStep();
@@ -1725,7 +1729,12 @@ void loadSettings() {
                 Ruleset parsed = g_ruleset;
                 if (parseRuleset(trimAscii(line.substr(8)), parsed)) g_ruleset = parsed;
             } else if (line.rfind("ownership=", 0) == 0) {
-                g_showOwnership = trimAscii(line.substr(10)) == "1";
+                // `1` is what versions before the three-way switch wrote for the
+                // only mode there was.
+                const std::string mode = trimAscii(line.substr(10));
+                if (mode == "current") g_ownership = OwnershipMode::Current;
+                else if (mode == "predicted" || mode == "1") g_ownership = OwnershipMode::Predicted;
+                else g_ownership = OwnershipMode::Off;
             }
         }
     }
@@ -1761,7 +1770,10 @@ void saveSettings() {
         text += rulesetName(g_ruleset);
         text += static_cast<char>(10);
         text += "ownership=";
-        text += g_showOwnership ? "1" : "0";
+        const char* ownership = "off";
+        if (g_ownership == OwnershipMode::Current) ownership = "current";
+        else if (g_ownership == OwnershipMode::Predicted) ownership = "predicted";
+        text += ownership;
         text += static_cast<char>(10);
         std::fwrite(text.data(), 1, text.size(), handle);
         std::fclose(handle);
@@ -1956,10 +1968,10 @@ bool startEngineProcess() {
         return false;
     }
     // The preference outlives the process: re-arm it on the new one.
-    if (g_engineOwnership && g_showOwnership) {
+    if (g_engineOwnership && g_ownership == OwnershipMode::Predicted) {
         std::string reply;
         if (!g_engineClient.command("set_ownership 1", &reply, 3000) || reply.rfind("=", 0) != 0) {
-            g_showOwnership = false;
+            g_ownership = OwnershipMode::Off;
             saveSettings();
             syncOwnershipMenu();
         }
@@ -2060,7 +2072,7 @@ bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
     // An AI-vs-AI game keeps its numbers on screen, so the ownership wash is part
     // of what the window shows there too.  Only when this side's engine has it:
     // an old binary would reject the command and fail the whole start-up.
-    if (g_showOwnership && probe.ownershipCommand) run("set_ownership 1");
+    if (g_ownership == OwnershipMode::Predicted && probe.ownershipCommand) run("set_ownership 1");
     run("clear_board");
     if (!failure.empty()) {
         ai.client.stop();
@@ -3121,30 +3133,38 @@ void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line
     }
 }
 
-// Per-cell ownership as a wash behind the board: red where the side to move is
-// expected to score the cell at the end, black where the opponent is, nothing
-// where the model calls it neutral.  The shade carries the confidence, so a cell
-// the network is unsure about stays pale instead of claiming a side.  A game
-// against the engine keeps it off for the same reason the marks are: it is advice.
+// Who owns each cell, as a wash behind the board: red for the cells red scores,
+// black for black, nothing where they are neutral.  Under `Predicted` the shade
+// carries the network's confidence, so a cell it is unsure about stays pale
+// instead of claiming a side; `Current` is what the position scores right now,
+// which is certain, so it gets one shade.  A game against the engine keeps it off
+// for the same reason the marks are: it is advice.
 void drawOwnershipWash(HDC dc, const Layout& layout) {
-    if (!g_showOwnership || !showsAnalysisNow()) return;
-    const auto& analysis = currentAnalysis();
-    if (!analysis.valid || !analysis.hasOwnership) return;
-    const Player side = g_position.sideToMove();
-    const COLORREF mover = side == Player::Red ? kRed : kBlack;
-    const COLORREF opponent = side == Player::Red ? kBlack : kRed;
+    if (g_ownership == OwnershipMode::Off || !showsAnalysisNow()) return;
+    const EngineAnalysisView* predicted = nullptr;
+    if (g_ownership == OwnershipMode::Predicted) {
+        predicted = &currentAnalysis();
+        if (!predicted->valid || !predicted->hasOwnership) return;
+    }
+    // Predicted values are from the side to move's point of view; the current map
+    // is the board's own, so a positive value is red whatever the turn is.
+    const bool moverIsRed = !predicted || g_position.sideToMove() == Player::Red;
+    const COLORREF plusInk = moverIsRed ? kRed : kBlack;
+    const COLORREF minusInk = moverIsRed ? kBlack : kRed;
     const int cell = layout.cell;
     const RECT& board = layout.board;
     for (int index = 0; index < kCells; ++index) {
-        const double value = analysis.ownership[static_cast<std::size_t>(index)];
+        const double value = predicted ? predicted->ownership[static_cast<std::size_t>(index)]
+                                       : static_cast<double>(g_position.scoreCell(index));
         const double strength = std::min(1.0, std::fabs(value));
-        // Below about a twentieth of a point the model is saying "undecided", and
-        // a wash there would read as a claim it did not make.
+        // A cell the position calls neutral scores 0 and has nothing to say; a
+        // predicted value under about a twentieth is the model saying "undecided",
+        // and a wash there would read as a claim it did not make.
         if (strength < 0.05) continue;
-        const COLORREF ink = value > 0.0 ? mover : opponent;
+        const COLORREF ink = value > 0.0 ? plusInk : minusInk;
         // GDI has no alpha on a bitmap: "half transparent" is a mix towards the
         // board, which is what the marks and the preview already do.
-        const COLORREF tint = mixColor(kBoard, ink, 0.15 + 0.50 * strength);
+        const COLORREF tint = mixColor(kBoard, ink, predicted ? 0.15 + 0.50 * strength : 0.35);
         const int x = xOf(index);
         const int y = yOf(index);
         const RECT box{board.left + x * cell, board.top + (8 - y) * cell,
@@ -4030,26 +4050,29 @@ void setAValue(double value) {
     refresh();
 }
 
-// 分析 → ownership: paint the network's per-cell control behind the board.  The
-// engine only computes that map while the switch is on (it is one more network
-// forward per position), so the switch is also what tells it to pay for it.
-void setShowOwnership(bool on) {
-    if (on && g_engineChoice != EngineChoice::Off && g_engineReady && !g_engineOwnership) {
+// 分析 → ownership: choose what the board paints of who owns each cell.  The
+// engine computes the predicted map only while that mode is on (it is one more
+// network forward per position), so the switch is also what tells it to pay.
+void setOwnershipMode(OwnershipMode mode) {
+    if (mode == OwnershipMode::Predicted && g_engineChoice != EngineChoice::Off && g_engineReady &&
+        !g_engineOwnership) {
         // An engine or a model without the head: saying so is the whole answer.
         g_engineMessage =
             L"这个模型没有 ownership：需要 gen_022 之后、带 3 分类头的权重";
         refresh();
         return;
     }
-    if (g_showOwnership == on) return;
-    g_showOwnership = on;
+    if (g_ownership == mode) return;
+    const bool wasWanted = g_ownership == OwnershipMode::Predicted;
+    const bool wants = mode == OwnershipMode::Predicted;
+    g_ownership = mode;
     saveSettings();
-    if (g_engineChoice != EngineChoice::Off && g_engineReady) {
-        sendEngine(std::string("set_ownership ") + (on ? "1" : "0"));
+    if (wants != wasWanted && g_engineChoice != EngineChoice::Off && g_engineReady) {
+        sendEngine(wants ? "set_ownership 1" : "set_ownership 0");
         // The numbers on screen were computed before the switch, so they carry no
         // map.  A running search delivers one in its next snapshot; a paused or
         // finished one has to be asked again, and that is what the switch does.
-        if (on) {
+        if (wants) {
             const auto& cached = currentAnalysis();
             if (!(cached.valid && cached.hasOwnership)) requestFilledSnapshot();
         }
@@ -4060,8 +4083,10 @@ void setShowOwnership(bool on) {
 
 void syncOwnershipMenu() {
     if (!g_analyseMenu) return;
-    CheckMenuItem(g_analyseMenu, ID_OWNERSHIP,
-                  MF_BYCOMMAND | (g_showOwnership ? MF_CHECKED : MF_UNCHECKED));
+    int id = ID_OWNERSHIP_OFF;
+    if (g_ownership == OwnershipMode::Current) id = ID_OWNERSHIP_CURRENT;
+    else if (g_ownership == OwnershipMode::Predicted) id = ID_OWNERSHIP_PREDICTED;
+    CheckMenuRadioItem(g_analyseMenu, ID_OWNERSHIP_OFF, ID_OWNERSHIP_PREDICTED, id, MF_BYCOMMAND);
 }
 
 void selectNumber(int number) {
@@ -5530,10 +5555,12 @@ void showGuide() {
             L"的一方看）。涨 5 个百分点以上是蓝、差不多是绿；掉 20 个百分点是红、掉 40 个是紫，中间"
             L"过渡。目差是另一把尺子：掉 5 分是红、10 分是紫；两把尺子取更差的那个，胜率没动而分值"
             L"掉了 5 分照样是红。\n";
-    text += L"· 分析 → ownership：把网络算出的每格归属画成棋盘底色。红=这一格的分（终局）归行棋方，"
-            L"黑=归对方；颜色越深，网络越确定，几乎没有颜色就是它还说不准。底色画在格线下面，"
-            L"统计标记画在上面。打开时会向引擎要一次这个局面的归属（每个新局面的第一次发布多一次网络"
-            L"评估），打开状态存在 shuyi-ui.ini 里；模型没有这个头（gen_022 之前）时打开会提示。\n";
+    text += L"· 分析 → ownership 有三项。当前：这一步盘面自己算出来的归属（每格按它和上下左右四格"
+            L"里红黑各自的最大数字定），不用引擎，81 格之和就是盘面的原始分差（A值之前）。预测："
+            L"网络算出的终局归属，需要 gen_022 之后带三分类头的模型，打开时向引擎要一次这个局面的"
+            L"归属（每个新局面的第一次发布多一次网络评估）。颜色按归属分：当前是红=红方、黑=黑方，"
+            L"预测从行棋方看（正数算行棋方那一色），深浅是网络的把握，当前是确定的、同一种深浅。"
+            L"三项的选中状态存在 shuyi-ui.ini 里；模型没有这个头时选“预测”会提示。\n";
     text += L"· 分析会一起存进棋谱；载入棋谱时，每个局面的分析跟着回来。\n";
     text += L"· 下方每一步棋子右上角的小数字是这种数字还剩几颗（9³ = 还有三颗 9）。\n";
     text += L"· 左下角 A值 可以按 ± 调整（也可在 引擎 → 设置 里改）。\n";
@@ -5618,7 +5645,9 @@ void createMenuBar(HWND hwnd) {
 
     AppendMenuW(analyse, MF_STRING, ID_AUTO_ANALYSIS, L"自动分析…");
     AppendMenuW(analyse, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(analyse, MF_STRING, ID_OWNERSHIP, L"ownership（每格归属，画在棋盘底色上）");
+    AppendMenuW(analyse, MF_STRING, ID_OWNERSHIP_OFF, L"不显示 ownership");
+    AppendMenuW(analyse, MF_STRING, ID_OWNERSHIP_CURRENT, L"显示当前 ownership");
+    AppendMenuW(analyse, MF_STRING, ID_OWNERSHIP_PREDICTED, L"显示预测 ownership");
 
     AppendMenuW(engine, MF_STRING, ID_ENGINE_OFF, L"不使用外部引擎");
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
@@ -5843,7 +5872,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_GAME_RESIGN: endGame(GameEnd::Resign); return 0;
         case ID_GAME_END: endGame(GameEnd::Abandon); return 0;
         case ID_AUTO_ANALYSIS: openAutoAnalysisDialog(); return 0;
-        case ID_OWNERSHIP: setShowOwnership(!g_showOwnership); return 0;
+        case ID_OWNERSHIP_OFF: setOwnershipMode(OwnershipMode::Off); return 0;
+        case ID_OWNERSHIP_CURRENT: setOwnershipMode(OwnershipMode::Current); return 0;
+        case ID_OWNERSHIP_PREDICTED: setOwnershipMode(OwnershipMode::Predicted); return 0;
         case ID_RULESET_CLASSIC: setRuleset(Ruleset::Classic); return 0;
         case ID_RULESET_BLOCKING: setRuleset(Ruleset::Blocking); return 0;
         case ID_RULESET_NOPASS: setRuleset(Ruleset::NoPass); return 0;
