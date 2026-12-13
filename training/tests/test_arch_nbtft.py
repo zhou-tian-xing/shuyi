@@ -161,3 +161,23 @@ def test_the_file_records_the_head_count(tmp_path):
     path = tmp_path / "v5.bin"
     arch.save_v5(net, path)
     assert arch.load_v5(path).heads == 4
+
+
+def test_legacy_weights_warm_start_the_control_model(tmp_path):
+    model = small().eval()
+    legacy = arch.NbtftNet(channels=model.channels, mid=model.mid, trunk=model.trunk,
+                           heads=model.heads, ownership_classes=arch.LEGACY_OWN_CLASSES).eval()
+    path = arch.save_v5(legacy, tmp_path / "legacy.bin")
+    original = {name: param.clone() for name, param in model.ownership_head.state_dict().items()}
+    arch.load_v5(path, model)
+    assert arch.load_v5(path).ownership_head.conv.out_channels == 19
+    for name, param in model.ownership_head.state_dict().items():
+        assert torch.equal(param, original[name])
+    x = torch.randn(2, arch.PLANES, 9, 9)
+    g = torch.randn(2, arch.GLOBALS)
+    with torch.inference_mode():
+        for before, after in zip(legacy(x, g)[:3], model(x, g)[:3]):
+            assert torch.equal(before, after)
+    new_path = arch.save_v5(model, tmp_path / "control.bin")
+    assert path.stat().st_size == new_path.stat().st_size
+    assert arch.load_v5(new_path).ownership_head.conv.out_channels == 3

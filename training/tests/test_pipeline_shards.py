@@ -116,9 +116,25 @@ def test_v6_row_layout_matches_the_cpp_writer(tmp_path):
     # The ownership target must survive the same trip.
     classes = train_model.ownership_targets(data)
     assert tuple(classes.shape) == (1, 81)
-    assert int(classes[0, 0]) == 3        # Red to move keeps the sign
-    assert int(classes[0, 39]) == 3
-    assert int(classes[0, 40]) == 0       # the second half of the final board is empty
+    assert int(classes[0, 0]) == 2        # Red controls this occupied cell.
+    assert int(classes[0, 40]) == 2       # The empty cell is next to a red stone.
+    assert int(classes[0, 80]) == 1       # The far corner is neutral.
+
+
+def test_ownership_control_sums_to_the_mover_score():
+    import numpy as np
+
+    import train_model
+
+    rows = np.zeros(2, dtype=train_model.V7_DTYPE)
+    rows["side"] = [0, 1]
+    rows["finalBoard"][:, [0, 2, 40, 41]] = [6, -6, 4, -8]
+    labels = train_model.ownership_targets(rows).numpy().astype(int)
+    assert labels[0, :4].tolist() == [2, 1, 0, 0]
+    assert labels[0, 40] == 0                  # A red stone can sit in black control.
+    assert labels[0, 80] == 1
+    assert np.array_equal(labels[1], 2 - labels[0])
+    assert (labels - 1).sum(axis=1).tolist() == [-3, 3]
 
 
 def test_v7_row_carries_the_a_the_game_was_played_at(tmp_path):

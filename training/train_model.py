@@ -3,7 +3,7 @@
 
 The trainer supports ResNet and the NBT/attention trunk (nbtft). The policy
 and value heads are trained together with optional score and, for nbtft,
-final-board ownership losses. Shard readers support SYSELF1 through SYSELF7.
+terminal control losses. Shard readers support SYSELF1 through SYSELF7.
 
 Training splits samples by game, masks illegal actions, and applies the same
 board symmetry to the input and all spatial targets. It supports CPU and CUDA,
@@ -38,8 +38,6 @@ GLOBAL_V3 = 22
 A_SCALE = 10.0
 POLICY = 729
 VALUE_HIDDEN = 32
-# 0 = empty, 1..9 = the mover's stone with that number, 10..18 = the opponent's.
-OWN_CLASSES = 19
 MAGIC1 = b"SYSELF1\x00"
 MAGIC2 = b"SYSELF2\x00"
 MAGIC3 = b"SYSELF3\x00"
@@ -93,7 +91,7 @@ V5_DTYPE = np.dtype(
 )
 
 # v6 appends the final board as 81 signed cells plus a reserved byte.
-# The ownership head predicts the final stone at each cell.
+# The final board supplies the terminal control targets.
 V6_DTYPE = np.dtype(
     [
         ("side", "u1"),
@@ -723,21 +721,16 @@ def augment_batch(x, policy, mask, generator=None, *, ownership=None):
 
 
 def ownership_targets(data):
-    """Per-cell classes from the final board, in the mover's frame.
-
-    Class 0 means empty, classes 1–9 encode the mover's stones, and classes
-    10–18 encode the opponent's stones. The final board determines the score
-    through the game's cross-neighborhood scoring rule.
-    """
-    board = data["finalBoard"].astype(np.int32)
-    sign = np.where(data["side"] == 0, 1, -1).astype(np.int32)[:, None]
-    relative = board * sign
-    classes = np.zeros_like(relative)
-    mine = relative > 0
-    theirs = relative < 0
-    classes[mine] = relative[mine]
-    classes[theirs] = 9 + (-relative[theirs])
-    return torch.from_numpy(classes).long()
+    """Encode opponent, neutral, and mover control as 0, 1, and 2."""
+    classes = np.empty((len(data), CELLS), dtype=np.uint8)
+    for start in range(0, len(data), 8192):
+        batch = data[start:start + 8192]
+        board = batch["finalBoard"].reshape(-1, 9, 9)
+        red = _max_neighbor5(np.maximum(board, 0))
+        black = _max_neighbor5(np.maximum(-board, 0))
+        perspective = np.where(batch["side"] == 0, 1, -1)[:, None, None]
+        classes[start:start + len(batch)] = (1 + np.sign(red - black) * perspective).reshape(-1, CELLS)
+    return torch.from_numpy(classes)
 
 
 def split_by_game(data, val_fraction, seed):
@@ -858,7 +851,7 @@ def main(argv=None):
     parser.add_argument("--mid", type=int, default=128, help="nbtft bottleneck width")
     parser.add_argument("--heads-nbt", type=int, default=8, help="nbtft attention heads")
     parser.add_argument("--ownership-weight", type=float, default=0.0,
-                        help=">0 trains the per-cell final-board head (needs SYSELF6 or SYSELF7 data)")
+                        help=">0 trains the per-cell terminal control head (SYSELF6 or SYSELF7)")
     parser.add_argument("--score-weight", type=float, default=0.0,
                         help=">0 enables the score head (needs SYSELF4 data with a score field)")
     parser.add_argument("--label-smoothing", type=float, default=0.02)
@@ -1045,7 +1038,11 @@ def main(argv=None):
             raise ValueError(
                 "checkpoint shape does not match --channels/--blocks/--input-planes/globals"
             )
-        model.load_state_dict(checkpoint["model"])
+        state = checkpoint["model"]
+        if args.arch == "nbtft" and state["ownership_head.conv.bias"].numel() == arch_nbtft.LEGACY_OWN_CLASSES:
+            raise ValueError("legacy stone-prediction checkpoint: export it with "
+                             "export_v5_checkpoint.py and use --init-model to start control training")
+        model.load_state_dict(state)
         optimizer.load_state_dict(checkpoint["optimizer"])
         start_epoch = int(checkpoint["epoch"]) + 1
         history = checkpoint.get("history", [])
@@ -1154,7 +1151,7 @@ def main(argv=None):
             bp = policy[idx].to(device, non_blocking=True)
             bv = value[idx].to(device, non_blocking=True)
             bm = legal[idx].to(device, non_blocking=True)
-            bo = ownership[idx].to(device, non_blocking=True) if ownership is not None else None
+            bo = ownership[idx].to(device, dtype=torch.long, non_blocking=True) if ownership is not None else None
             if args.augment:
                 bx, bp, bm, bo = augment_batch(bx, bp, bm, ownership=bo)
             if args.label_smoothing > 0:
@@ -1183,7 +1180,7 @@ def main(argv=None):
                     score_loss = F.smooth_l1_loss(outputs[2], bs)
                     loss = loss + args.score_weight * score_loss
                 if bo is not None and len(outputs) >= 4:
-                    own_logits = outputs[3].reshape(outputs[3].shape[0], OWN_CLASSES, -1)
+                    own_logits = outputs[3].flatten(2)
                     ownership_loss = F.cross_entropy(own_logits, bo)
                     loss = loss + args.ownership_weight * ownership_loss
 

@@ -41,9 +41,11 @@ def main(argv=None):
 
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     trunk = tuple(args.trunk.split(","))
+    weights = checkpoint["model"]
     model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
-                                heads=args.heads)
-    model.load_state_dict(checkpoint["model"])
+                                heads=args.heads,
+                                ownership_classes=weights["ownership_head.conv.bias"].numel())
+    model.load_state_dict(weights)
     model.eval()
     params = sum(p.numel() for p in model.parameters())
     arch_nbtft.save_v5(model, args.out, ruleset={"classic": 0, "blocking": 1,

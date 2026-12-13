@@ -51,8 +51,9 @@ VALUE_HIDDEN = 128
 # It used to be five pools wide (mean / max / min / std / policy-weighted); see
 # ValueHead for why that went away.
 VALUE_WIDTH = VALUE_CHANNELS + GLOBALS
-# 0 = empty, 1..9 = the mover's stone with that number, 10..18 = the opponent's.
-OWN_CLASSES = 19
+# 0 = opponent control, 1 = neutral, 2 = mover control.
+OWN_CLASSES = 3
+LEGACY_OWN_CLASSES = 19
 
 
 class NbtBlock(nn.Module):
@@ -258,34 +259,24 @@ class ValueHead(nn.Module):
 
 
 class OwnershipHead(nn.Module):
-    """Predicts the game's final board, one of 19 classes per cell.
+    """Predicts each cell's terminal scoring control in the mover's frame."""
 
-    Go's ownership head answers "who owns this point at the end", and its job in
-    the training signal is the same here: a dense per-cell gradient that points
-    straight at the thing the value head has to summarise.  In this game the
-    cell's final number is what the scoring rule reads (each cell scores the
-    highest red number in its 5-cell neighbourhood minus the black one), so the
-    final board determines the score -- it is not the score summed, and an
-    earlier comment here said it was.
-
-    Training only.  The engine reads the weights and never runs them (KataGo
-    ships auxiliary heads the search ignores, for the same reason).
-    """
-
-    def __init__(self, channels):
+    def __init__(self, channels, classes=OWN_CLASSES):
         super().__init__()
+        if classes not in (OWN_CLASSES, LEGACY_OWN_CLASSES):
+            raise ValueError(f"unsupported ownership class count: {classes}")
         self.bn = nn.BatchNorm2d(channels)
-        self.conv = nn.Conv2d(channels, OWN_CLASSES, 1, bias=True)
+        self.conv = nn.Conv2d(channels, classes, 1, bias=True)
 
     def forward(self, h):
-        return self.conv(F.mish(self.bn(h)))          # [B, 19, 9, 9]
+        return self.conv(F.mish(self.bn(h)))
 
 
 class NbtftNet(nn.Module):
     """NBT/attention trunk with policy, value, score, and final-board outputs."""
 
     def __init__(self, channels=CHANNELS, mid=MID, trunk=TRUNK, heads=HEADS,
-                 input_planes=PLANES, globals_=GLOBALS):
+                 input_planes=PLANES, globals_=GLOBALS, ownership_classes=OWN_CLASSES):
         super().__init__()
         self.channels = int(channels)
         self.mid = int(mid)
@@ -313,7 +304,7 @@ class NbtftNet(nn.Module):
         self.blocks = nn.ModuleList(blocks)
         self.policy_head = PolicyHead(channels, globals_)
         self.value_head = ValueHead(channels, globals_)
-        self.ownership_head = OwnershipHead(channels)
+        self.ownership_head = OwnershipHead(channels, ownership_classes)
 
     def trunk_features(self, x, global_features):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
@@ -435,6 +426,7 @@ KIND_NBT_NESTED = 1
 KIND_ATTENTION = 2
 FLAG_SCORE = 1
 FLAG_OWNERSHIP = 1 << 1
+FLAG_TERRITORY = 1 << 2
 FEATURE_VERSION = 1
 STEM_KERNEL = 5
 
@@ -527,8 +519,10 @@ def v5_tensors(model):
     scale, bias = _affine(own.bn)
     yield "own.bn.scale", _flat(scale)
     yield "own.bn.bias", _flat(bias)
-    yield "own.conv", _flat(own.conv.weight)
-    yield "own.conv.bias", _flat(own.conv.bias)
+    # Older engines skip a fixed 19-class tail.
+    padding = LEGACY_OWN_CLASSES - own.conv.out_channels
+    yield "own.conv", F.pad(_flat(own.conv.weight), (0, padding * model.channels))
+    yield "own.conv.bias", F.pad(_flat(own.conv.bias), (0, padding))
 
 
 def save_v5(model, path, ruleset=2):
@@ -553,6 +547,8 @@ def save_v5(model, path, ruleset=2):
     # bit 0 is the score head (always on in v5); bits 8..15 carry the stem kernel
     # size, which changes the length of the first tensor.
     flags = FLAG_SCORE | FLAG_OWNERSHIP | (STEM_KERNEL << 8)
+    if model.ownership_head.conv.out_channels == OWN_CLASSES:
+        flags |= FLAG_TERRITORY
     header = b"SHUYINN5" + struct.pack(
         "<IIIIIIII", VERSION, PLANES, GLOBALS, model.channels, model.mid,
         blocks, attention, kinds)
@@ -582,7 +578,9 @@ def load_v5(path, model=None):
         raise ValueError(f"bad magic in {path}: {raw[:8]!r}")
     (version, planes, globals_, channels, mid, blocks, attention, kinds) = \
         struct.unpack_from("<IIIIIIII", raw, 8)
+    flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
+    classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
     if version not in (VERSION, 5) or planes != PLANES or globals_ != GLOBALS:
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != FEATURE_VERSION:
@@ -591,7 +589,8 @@ def load_v5(path, model=None):
     codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
     kinds_list = [_KIND_NAMES.get(code, "nbt") for code in codes]
     if model is None:
-        model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads)
+        model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
+                        ownership_classes=classes)
     offset = [HEADER_SIZE]
 
     def take(count):
@@ -681,11 +680,17 @@ def load_v5(path, model=None):
         put(value.score.weight)
         put(value.score.bias)
         own = model.ownership_head
-        unfold_bn(own.bn)
-        put(own.conv.weight)
-        put(own.conv.bias)
+        if flags & FLAG_OWNERSHIP:
+            if own.conv.out_channels == classes:
+                unfold_bn(own.bn)
+                put(own.conv.weight)
+                offset[0] += (LEGACY_OWN_CLASSES - classes) * channels * 4
+                put(own.conv.bias)
+                offset[0] += (LEGACY_OWN_CLASSES - classes) * 4
+            else:
+                offset[0] += (2 * channels + LEGACY_OWN_CLASSES * (channels + 1)) * 4
     if offset[0] != len(raw):
-        raise ValueError(f"{len(raw) - offset[0]} trailing bytes in {path}")
+        raise ValueError(f"unexpected file size in {path}: got {len(raw)}, expected {offset[0]}")
     # Eval mode is part of what the file means: the BatchNorms were written as
     # their folded affine, and train mode would ignore that affine and use batch
     # statistics instead.  A training script must call .train() explicitly.
