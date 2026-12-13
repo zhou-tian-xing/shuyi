@@ -163,6 +163,9 @@ def main() -> int:
     parser.add_argument("--cell-id", type=int, default=0,
                         help="width of the per-cell identity query <P[c], key(ctx)>; "
                              "breaks the aliasing of equal-looking crosses")
+    parser.add_argument("--spatial", type=int, default=1, choices=(0, 1),
+                        help="1 feeds rows, columns and the number ledger to the "
+                             "value head (format v4); 0 keeps the v2/v3 pooled input")
     parser.add_argument("--no-export", action="store_true",
                         help="train without writing SHUYINUE files (prototypes that "
                              "the exporter cannot represent yet)")
@@ -240,7 +243,8 @@ def main() -> int:
               f"median {np.median(entropy):.3f}", flush=True)
 
     model = ShuyiNnue(context=args.context, attn=args.attn,
-                      cell_mlp=args.cell_mlp, cell_id=args.cell_id)
+                      cell_mlp=args.cell_mlp, cell_id=args.cell_id,
+                      spatial=bool(args.spatial))
     if args.resume:
         load_weights_into(model, args.resume)
         print(f"resumed from {args.resume}", flush=True)
@@ -264,11 +268,14 @@ def main() -> int:
         g = torch.from_numpy(globals_batch(b, sides[batch], plies[batch], raw[batch],
                                           a_half[batch])).to(device)
         legal = torch.from_numpy(legal_masks(b, sides[batch]).reshape(len(batch), POLICY)).to(device)
-        return idx_t, g, legal
+        if args.spatial:
+            contest = torch.from_numpy(export.contest_from_boards(b)).to(device)
+            return idx_t, g, contest, legal
+        return idx_t, g, None, legal
 
     def loss_and_stats(batch: np.ndarray):
-        idx_t, g, legal = batch_inputs(batch)
-        out = model(idx_t, g)
+        idx_t, g, contest, legal = batch_inputs(batch)
+        out = model(idx_t, g, contest)
         if args.target == "cell":
             legal = legal.reshape(len(batch), CELLS, 9).any(dim=2)
             masked = out["cell"].masked_fill(~legal, -1e9)

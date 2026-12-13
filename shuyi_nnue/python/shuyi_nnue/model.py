@@ -37,6 +37,7 @@ GROUPS = 9
 CONTEXT = 8
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
+CONTEST = 18  # the number ledger: 2 sides x 9 numbers
 
 
 def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
@@ -49,7 +50,8 @@ def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
 class ShuyiNnue(nn.Module):
     def __init__(self, channels: int = CHANNELS, hidden1: int = HIDDEN1,
                  hidden2: int = HIDDEN2, globals_dim: int = GLOBALS, groups: int = GROUPS,
-                 context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0):
+                 context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0,
+                 spatial: bool = False):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -60,6 +62,10 @@ class ShuyiNnue(nn.Module):
         self.attn = attn
         self.cell_mlp = cell_mlp
         self.cell_id_dim = cell_id
+        self.spatial = spatial
+        # v4 feeds rows, columns and the number ledger after the pooled blocks.
+        self.value_inputs = (28 * channels + CONTEST + globals_dim if spatial
+                             else 10 * channels + globals_dim)
         self.codebook = nn.Embedding(CODEBOOK_SIZE, channels)
         nn.init.normal_(self.codebook.weight, std=0.05)
 
@@ -71,9 +77,9 @@ class ShuyiNnue(nn.Module):
         self.num_b = nn.Parameter(torch.zeros(9))
         self.num_pos = nn.Parameter(torch.zeros(CELLS, 9))
         self.reg_w = nn.Parameter(torch.zeros(channels))
-        self.mod_h = nn.Linear(10 * channels + globals_dim, context)
+        self.mod_h = nn.Linear(self.value_inputs, context)
         self.mod_w = nn.Parameter(torch.zeros(context, channels) * 0.1)
-        self.num_ctx = nn.Parameter(torch.zeros(9, 10 * channels + globals_dim))
+        self.num_ctx = nn.Parameter(torch.zeros(9, self.value_inputs))
         nn.init.zeros_(self.mod_h.weight)
         nn.init.zeros_(self.mod_h.bias)
 
@@ -86,7 +92,7 @@ class ShuyiNnue(nn.Module):
         if attn:
             self.q_cell = nn.Parameter(torch.empty(attn, channels))
             self.q_num = nn.Parameter(torch.empty(9, attn))
-            self.k_ctx = nn.Linear(10 * channels + globals_dim, attn)
+            self.k_ctx = nn.Linear(self.value_inputs, attn)
             nn.init.normal_(self.q_cell, std=0.02)
             nn.init.normal_(self.q_num, std=0.02)
             nn.init.normal_(self.k_ctx.weight, std=0.02)
@@ -100,7 +106,7 @@ class ShuyiNnue(nn.Module):
         # linearity; it is too expensive for the inner nodes (81 x 376 x width
         # MACs) but the prototype here answers whether the limitation is real.
         if cell_mlp:
-            self.cell_hidden = nn.Linear(channels + 10 * channels + globals_dim, cell_mlp)
+            self.cell_hidden = nn.Linear(channels + self.value_inputs, cell_mlp)
             self.cell_out = nn.Linear(cell_mlp, 1)
             nn.init.normal_(self.cell_hidden.weight, std=0.02)
             nn.init.zeros_(self.cell_hidden.bias)
@@ -114,13 +120,13 @@ class ShuyiNnue(nn.Module):
         # breaks the alias for 81 x width parameters and 81 x width MACs a node.
         if cell_id:
             self.cell_id = nn.Parameter(torch.empty(CELLS, cell_id))
-            self.cell_key = nn.Linear(10 * channels + globals_dim, cell_id)
+            self.cell_key = nn.Linear(self.value_inputs, cell_id)
             nn.init.normal_(self.cell_id, std=0.05)
             nn.init.normal_(self.cell_key.weight, std=0.02)
             nn.init.zeros_(self.cell_key.bias)
 
         # Value head: pooled features plus the globals.
-        value_inputs = 10 * channels + globals_dim
+        value_inputs = self.value_inputs
         self.v1 = nn.Linear(value_inputs, hidden1)
         self.v2 = nn.Linear(hidden1, hidden2)
         self.v3 = nn.Linear(hidden2, 1)
@@ -131,14 +137,22 @@ class ShuyiNnue(nn.Module):
         c = e.shape[2]
         return e.reshape(b, 3, 3, 3, 3, c).mean(dim=(2, 4)).reshape(b, self.groups, c)
 
-    def forward(self, indices: torch.Tensor, globals_: torch.Tensor):
+    def forward(self, indices: torch.Tensor, globals_: torch.Tensor,
+                contest: torch.Tensor | None = None):
         e = self.codebook(indices)  # B, 81, C
         b = e.shape[0]
         c = self.channels
         mean = e.mean(dim=1)
         regions = self.regions(e)  # B, 9, C
-        pooled = torch.cat([mean, regions.reshape(b, self.groups * c)], dim=1)
-        ctx = torch.cat([pooled, globals_], dim=1)
+        pooled = [mean, regions.reshape(b, self.groups * c)]
+        if self.spatial:
+            if contest is None:
+                raise ValueError("a spatial model needs the number ledger")
+            grid = e.reshape(b, 9, 9, c)
+            rows = grid.mean(dim=2).reshape(b, 9 * c)
+            cols = grid.mean(dim=1).reshape(b, 9 * c)
+            pooled += [rows, cols, contest]
+        ctx = torch.cat(pooled + [globals_], dim=1)
 
         h = torch.relu(self.v1(ctx))
         h = torch.relu(self.v2(h))

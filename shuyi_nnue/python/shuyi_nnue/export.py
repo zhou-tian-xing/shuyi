@@ -30,6 +30,9 @@ from .patterns import CELLS, CELL_GROUP, CODEBOOK_SIZE
 MAGIC = b"SHUYINUE"
 VERSION = 2
 VERSION_CELL_ID = 3  # v3 appends the per-cell identity query
+VERSION_SPATIAL = 4  # v4 appends rows, columns and the number ledger
+CONTEST = 18
+VALUE_INPUT_SPATIAL = 28 * 32 + 18 + 24  # 938: pooled blocks + ledger + globals
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
@@ -64,7 +67,11 @@ class Arrays:
     v_b4: float
     # v3 only: cell(c) += <cell_id[c], cell_key * ctx> / POLICY_SCALE
     cell_id: np.ndarray | None = None    # (81, W) int16
-    cell_key: np.ndarray | None = None   # (W, 10C+K) float32
+    cell_key: np.ndarray | None = None   # (W, valueInput) float32
+
+    @property
+    def spatial(self) -> bool:
+        return self.v_w1.shape[1] == VALUE_INPUT_SPATIAL
 
     @property
     def channels(self) -> int:
@@ -84,27 +91,34 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
     channels = arrays.codebook.shape[1]
     hidden1 = arrays.v_w1.shape[0]
     hidden2 = arrays.v_w2.shape[0]
-    globals_dim = arrays.num_ctx.shape[1] - 10 * channels
     value_input = arrays.v_w1.shape[1]
+    spatial = arrays.spatial
+    if spatial:
+        globals_dim = value_input - 28 * channels - CONTEST
+    else:
+        globals_dim = value_input - 10 * channels
     assert arrays.codebook.shape[0] == CODEBOOK_SIZE, "codebook size mismatch"
-    assert value_input == 10 * channels + globals_dim, "value head input width mismatch"
+    assert arrays.num_ctx.shape[1] == value_input, "value head input width mismatch"
     context = int(arrays.mod_w.shape[0])
     assert arrays.mod_w.shape == (context, channels), "modulation shape mismatch"
     assert arrays.mod_h_w.shape == (context, value_input), "modulation input mismatch"
     assert 1 <= context <= 64, "context width out of range"
     cell_id_dim = 0 if arrays.cell_id is None else int(arrays.cell_id.shape[1])
     if cell_id_dim:
-        version = VERSION_CELL_ID
         assert arrays.cell_id.shape == (CELLS, cell_id_dim), "cell-id shape mismatch"
         assert arrays.cell_key.shape == (cell_id_dim, value_input), "cell-key shape mismatch"
         assert 1 <= cell_id_dim <= 128, "cell-id width out of range"
+    if spatial:
+        version = VERSION_SPATIAL
+    elif cell_id_dim:
+        version = VERSION_CELL_ID
     else:
         version = VERSION
     flags = 1 | (context << 8) | (cell_id_dim << 16)
     header = struct.pack(
         "<8sIIIIIIIIffIIQ",
         MAGIC, version, channels, CODEBOOK_SIZE, 9, hidden1, hidden2, globals_dim,
-        flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE, 0, 0, 0,
+        flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE, value_input, 0, 0,
     )
     assert len(header) == HEADER_SIZE
     with open(path, "wb") as handle:
@@ -150,14 +164,23 @@ def read_model(path: str | Path) -> Arrays:
         raise ValueError(f"bad magic in {path}: {raw[:8]!r}")
     (version, channels, codebook_size, groups, hidden1, hidden2, globals_dim, flags,
      feature_scale, policy_scale) = struct.unpack_from("<IIIIIIIIff", raw, 8)
-    if version not in (VERSION, VERSION_CELL_ID):
-        raise ValueError(f"unsupported version {version} (this build reads v{VERSION} "
-                         f"and v{VERSION_CELL_ID})")
+    header_value_input = struct.unpack_from("<I", raw, 48)[0]
+    if version not in (VERSION, VERSION_CELL_ID, VERSION_SPATIAL):
+        raise ValueError(f"unsupported version {version} (this build reads v2, v3 and v4)")
     if codebook_size != CODEBOOK_SIZE or groups != 9:
         raise ValueError("codebook/group count mismatch")
     context = (flags >> 8) & 0xFF
     if not 1 <= context <= 64:
         raise ValueError(f"unsupported context width {context}")
+    spatial = version == VERSION_SPATIAL
+    if spatial:
+        value_input = 28 * channels + CONTEST + globals_dim
+        if header_value_input not in (0, value_input):
+            raise ValueError("value-head input width does not match the version")
+    else:
+        value_input = 10 * channels + globals_dim
+        if header_value_input not in (0, value_input):
+            raise ValueError("unexpected value-head input width")
     offset = HEADER_SIZE
 
     def take_int16(count: int) -> np.ndarray:
@@ -178,7 +201,6 @@ def read_model(path: str | Path) -> Arrays:
         offset += 4
         return float(value)
 
-    value_input = 10 * channels + globals_dim
     codebook = take_int16(codebook_size * channels).reshape(codebook_size, channels)
     cell_w = take_int16(channels)
     cell_b = take_scalar()
@@ -218,16 +240,70 @@ def pooled_from_indices(indices: np.ndarray, codebook: np.ndarray) -> tuple[np.n
     return mean, regions
 
 
-def build_ctx(indices: np.ndarray, globals_: np.ndarray, codebook: np.ndarray) -> np.ndarray:
+def row_col_from_indices(indices: np.ndarray, codebook: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(N, 81) -> (row means, column means), divided by the feature scale."""
+    e = codebook[indices].astype(np.float32)
+    n, _cells, c = e.shape
+    grid = e.reshape(n, 9, 9, c)
+    rows = grid.mean(axis=2) / FEATURE_SCALE
+    cols = grid.mean(axis=1) / FEATURE_SCALE
+    return rows, cols
+
+
+def _cross_max(field: np.ndarray) -> np.ndarray:
+    """Max over the cross (self + four orthogonal neighbours) of an (N, 9, 9) field."""
+    out = field.copy()
+    out[:, 1:, :] = np.maximum(out[:, 1:, :], field[:, :-1, :])
+    out[:, :-1, :] = np.maximum(out[:, :-1, :], field[:, 1:, :])
+    out[:, :, 1:] = np.maximum(out[:, :, 1:], field[:, :, :-1])
+    out[:, :, :-1] = np.maximum(out[:, :, :-1], field[:, :, 1:])
+    return out
+
+
+def contest_from_boards(boards: np.ndarray) -> np.ndarray:
+    """The number ledger: (N, 18) how many empty cells each number can still take.
+
+    For side s and number n the count is the number of empty cells whose enemy
+    cross maximum is below n (so placing n there is legal by the blocking rule
+    and wins the cell), and zero when the side has no copy of n left.
+    """
+    b = boards.reshape(len(boards), 9, 9).astype(np.int16)
+    red = np.where(b > 0, b, 0)
+    blk = np.where(b < 0, -b, 0).astype(np.int16)
+    red_max = _cross_max(red).reshape(len(b), CELLS)
+    black_max = _cross_max(blk).reshape(len(b), CELLS)
+    empty = (b == 0).reshape(len(b), CELLS)
+    out = np.zeros((len(b), CONTEST), dtype=np.float32)
+    for side, enemy_max in ((0, black_max), (1, red_max)):
+        for number in range(1, 10):
+            reach = np.zeros(len(b), dtype=np.int32)
+            for m in range(number):
+                reach += ((enemy_max == m) & empty).sum(axis=1)
+            placed = (b == (number if side == 0 else -number)).sum(axis=(1, 2))
+            out[:, side * 9 + number - 1] = np.where(placed >= 3, 0.0, reach / 81.0)
+    return out
+
+
+def build_ctx(indices: np.ndarray, globals_: np.ndarray, codebook: np.ndarray,
+              contest: np.ndarray | None = None) -> np.ndarray:
+    """The value head's input: pooled blocks, then the spatial blocks when present."""
     mean, regions = pooled_from_indices(indices, codebook)
     n = indices.shape[0]
-    return np.concatenate(
-        [mean, regions.reshape(n, 9 * codebook.shape[1]), globals_.astype(np.float32)], axis=1)
+    parts = [mean, regions.reshape(n, 9 * codebook.shape[1])]
+    if contest is not None:
+        rows, cols = row_col_from_indices(indices, codebook)
+        parts += [rows.reshape(n, 9 * codebook.shape[1]), cols.reshape(n, 9 * codebook.shape[1]),
+                  contest.astype(np.float32)]
+    parts.append(globals_.astype(np.float32))
+    return np.concatenate(parts, axis=1)
 
 
-def numpy_forward(arrays: Arrays, indices: np.ndarray, globals_: np.ndarray) -> dict:
+def numpy_forward(arrays: Arrays, indices: np.ndarray, globals_: np.ndarray,
+                  contest: np.ndarray | None = None) -> dict:
     """The C++ forward, in numpy.  Returns score, win, cell and number logits."""
-    ctx = build_ctx(indices, globals_, arrays.codebook)
+    if arrays.spatial and contest is None:
+        raise ValueError("a v4 model needs `contest` (see contest_from_boards)")
+    ctx = build_ctx(indices, globals_, arrays.codebook, contest)
     _, regions = pooled_from_indices(indices, arrays.codebook)
 
     h1 = np.maximum(ctx @ arrays.v_w1.T.astype(np.float32) + arrays.v_b1, 0.0)

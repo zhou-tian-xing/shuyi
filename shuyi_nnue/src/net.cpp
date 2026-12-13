@@ -13,6 +13,7 @@ namespace {
 
 constexpr char kMagic[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'U', 'E'};
 constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kVersionSpatial = 4;  // rows, columns and the number ledger
 constexpr std::uint32_t kVersionCellId = 3;  // appends cellId/cellKey
 constexpr std::size_t kHeaderSize = 64;
 constexpr std::uint32_t kFlagWinHead = 1u;
@@ -65,12 +66,41 @@ void Net::buildContext(const Features& features, const float* globals, float* ct
         float* dst = ctx + kChannels + g * kChannels;
         for (int k = 0; k < kChannels; ++k) dst[k] = static_cast<float>(grp[k]) * invGroup;
     }
-    std::memcpy(ctx + 10 * kChannels, globals, sizeof(float) * kGlobals);
+    if (!spatial_) {
+        std::memcpy(ctx + 10 * kChannels, globals, sizeof(float) * kGlobals);
+        return;
+    }
+    // v4: the same pooling along rows and columns, so the head can tell "which
+    // line" apart instead of only "how much".
+    for (int r = 0; r < 9; ++r) {
+        const std::int32_t* row = features.row(r);
+        float* dst = ctx + kRowOffset + r * kChannels;
+        for (int k = 0; k < kChannels; ++k) dst[k] = static_cast<float>(row[k]) * invGroup;
+    }
+    for (int c = 0; c < 9; ++c) {
+        const std::int32_t* col = features.col(c);
+        float* dst = ctx + kColOffset + c * kChannels;
+        for (int k = 0; k < kChannels; ++k) dst[k] = static_cast<float>(col[k]) * invGroup;
+    }
+    // Number ledger: for each side and number, how many empty cells it can take
+    // with that number (legal by the blocking rule, and winning the cell).  A
+    // number with no copies left takes nothing.
+    for (int s = 0; s < 2; ++s) {
+        for (int n = 1; n <= 9; ++n) {
+            const int remaining = static_cast<int>(globals[s * 9 + n - 1] * 3.0f + 0.5f);
+            int cells = 0;
+            if (remaining > 0) {
+                for (int m = 0; m < n; ++m) cells += features.bucket(s, m);
+            }
+            ctx[kContestOffset + s * 9 + n - 1] = static_cast<float>(cells) * (1.0f / 81.0f);
+        }
+    }
+    std::memcpy(ctx + kGlobalsOffset, globals, sizeof(float) * kGlobals);
 }
 
 void Net::valueFromContext(const float* ctx, NetOut& out) const {
     alignas(32) float h1[kHidden1];
-    simd::gemvF32(h1, vW1_.data(), ctx, vB1_.data(), kHidden1, kValueInput);
+    simd::gemvF32(h1, vW1_.data(), ctx, vB1_.data(), kHidden1, valueInput_);
     for (int i = 0; i < kHidden1; ++i) h1[i] = h1[i] > 0.0f ? h1[i] : 0.0f;
     alignas(32) float h2[kHidden2];
     simd::gemvF32(h2, vW2_.data(), h1, vB2_.data(), kHidden2, kHidden1);
@@ -89,7 +119,7 @@ void Net::prepare(const Features& features, const float* globals, NodeEval& node
 
     // Global modulation of the cell weights: w_node = cellW + modW*tanh(modH*ctx).
     alignas(32) float hctxRaw[kContextMax];
-    simd::gemvF32(hctxRaw, modHW_.data(), node.ctx, modHB_.data(), context_, kValueInput);
+    simd::gemvF32(hctxRaw, modHW_.data(), node.ctx, modHB_.data(), context_, valueInput_);
     for (int j = 0; j < context_; ++j) node.h8[j] = std::tanh(hctxRaw[j]);
     for (int k = 0; k < kChannels; ++k) {
         // modW is stored context-major (context, channels), like the file.
@@ -114,7 +144,7 @@ void Net::prepare(const Features& features, const float* globals, NodeEval& node
     // The per-number global prior: nine dot products per node.
     for (int n = 0; n < 9; ++n)
         node.numCtx[n] = simd::dotF32(
-            node.ctx, numCtx_.data() + static_cast<std::size_t>(n) * kValueInput, kValueInput);
+            node.ctx, numCtx_.data() + static_cast<std::size_t>(n) * valueInput_, valueInput_);
 
     const float unit = policyUnit();
     for (int c = 0; c < kCells; ++c) {
@@ -128,7 +158,7 @@ void Net::prepare(const Features& features, const float* globals, NodeEval& node
         // pattern embedding aliases every cell whose cross looks the same, so this
         // table is what lets the head prefer one of them over another.
         alignas(32) float key[kCellIdMax];
-        simd::gemvF32(key, cellKey_.data(), node.ctx, nullptr, cellIdDim_, kValueInput);
+        simd::gemvF32(key, cellKey_.data(), node.ctx, nullptr, cellIdDim_, valueInput_);
         for (int c = 0; c < kCells; ++c)
             node.cell[c] += simd::dotF32(cellIdF_.data() + static_cast<std::size_t>(c) * cellIdDim_,
                                          key, cellIdDim_) * (1.0f / 1024.0f);
@@ -180,14 +210,16 @@ bool Net::load(const std::string& path, std::string* error) {
     std::memcpy(&h.flags, headerBytes + 36, 4);
     std::memcpy(&h.featureScale, headerBytes + 40, 4);
     std::memcpy(&h.policyScale, headerBytes + 44, 4);
+    std::uint32_t valueInput = 0;
+    std::memcpy(&valueInput, headerBytes + 48, 4);
 
     auto fail = [&](const char* why) {
         if (error) *error = std::string(why) + " (" + path + ")";
         std::fclose(file);
         return false;
     };
-    if (h.version != kVersion && h.version != kVersionCellId)
-        return fail("unsupported model version (this build reads v2 and v3)");
+    if (h.version != kVersion && h.version != kVersionCellId && h.version != kVersionSpatial)
+        return fail("unsupported model version (this build reads v2, v3 and v4)");
     if (h.channels != static_cast<std::uint32_t>(kChannels))
         return fail("model width does not match this build");
     if (h.codebookSize != static_cast<std::uint32_t>(pattern::kCodebookSize))
@@ -201,8 +233,14 @@ bool Net::load(const std::string& path, std::string* error) {
     if (context < 1 || context > kContextMax) return fail("unexpected context width");
     const int cellIdDim = static_cast<int>((h.flags >> 16) & 0xFF);
     if (cellIdDim < 0 || cellIdDim > kCellIdMax) return fail("unexpected cell-id width");
-    if (cellIdDim != 0 && h.version != kVersionCellId) return fail("cell-id tensors missing");
+    if (cellIdDim != 0 && h.version < kVersionCellId) return fail("cell-id tensors missing");
     if (std::fabs(h.featureScale - kFeatureScale) > 1e-3f) return fail("unexpected feature scale");
+    const bool spatial = h.version == kVersionSpatial;
+    const int expectInput = spatial ? kValueInput : kValueInputLegacy;
+    if (valueInput != 0 && static_cast<int>(valueInput) != expectInput)
+        return fail("value-head input width does not match the version");
+    if (!spatial && valueInput != 0 && static_cast<int>(valueInput) != kValueInputLegacy)
+        return fail("unexpected value-head input width");
 
     codebook_.resize(static_cast<std::size_t>(h.codebookSize) * kChannels);
     cellW_.resize(kChannels);
@@ -211,10 +249,10 @@ bool Net::load(const std::string& path, std::string* error) {
     numPos_.resize(kCells * 9);
     regionW_.resize(kChannels);
     modW_.resize(static_cast<std::size_t>(context) * kChannels);
-    modHW_.resize(static_cast<std::size_t>(context) * kValueInput);
+    modHW_.resize(static_cast<std::size_t>(context) * static_cast<std::size_t>(expectInput));
     modHB_.resize(context);
-    numCtx_.resize(static_cast<std::size_t>(9) * kValueInput);
-    vW1_.resize(static_cast<std::size_t>(kHidden1) * kValueInput);
+    numCtx_.resize(static_cast<std::size_t>(9) * static_cast<std::size_t>(expectInput));
+    vW1_.resize(static_cast<std::size_t>(kHidden1) * static_cast<std::size_t>(expectInput));
     vB1_.resize(kHidden1);
     vW2_.resize(static_cast<std::size_t>(kHidden2) * kHidden1);
     vB2_.resize(kHidden2);
@@ -224,7 +262,8 @@ bool Net::load(const std::string& path, std::string* error) {
     cellIdDim_ = cellIdDim;
     cellId_.assign(static_cast<std::size_t>(kCells) * cellIdDim, 0);
     cellIdF_.assign(static_cast<std::size_t>(kCells) * cellIdDim, 0.0f);
-    cellKey_.assign(static_cast<std::size_t>(cellIdDim) * kValueInput, 0.0f);
+    cellKey_.assign(static_cast<std::size_t>(cellIdDim) * static_cast<std::size_t>(expectInput),
+                    0.0f);
 
     auto read = [&](void* dst, std::size_t bytes) {
         return std::fread(dst, 1, bytes, file) == bytes;
@@ -253,6 +292,8 @@ bool Net::load(const std::string& path, std::string* error) {
     if (!good) return fail("truncated model file");
     for (std::size_t i = 0; i < cellIdF_.size(); ++i)
         cellIdF_[i] = static_cast<float>(cellId_[i]);
+    spatial_ = spatial;
+    valueInput_ = expectInput;
     std::fclose(file);
     loaded_ = true;
     rebuildDerived();
@@ -282,7 +323,8 @@ bool Net::save(const std::string& path, std::string* error) const {
     }
     std::uint8_t header[kHeaderSize]{};
     std::memcpy(header, kMagic, 8);
-    const std::uint32_t version = cellIdDim_ > 0 ? kVersionCellId : kVersion;
+    const std::uint32_t version =
+        spatial_ ? kVersionSpatial : (cellIdDim_ > 0 ? kVersionCellId : kVersion);
     const std::uint32_t channels = kChannels;
     const std::uint32_t codebookSize = static_cast<std::uint32_t>(codebook_.size() / kChannels);
     const std::uint32_t groups = kGroups;
@@ -292,6 +334,7 @@ bool Net::save(const std::string& path, std::string* error) const {
     const std::uint32_t flags = packFlags(context_, cellIdDim_);
     const float featureScale = kFeatureScale;
     const float policyScale = kFeatureScale * 1024.0f;
+    const std::uint32_t valueInput = static_cast<std::uint32_t>(valueInput_);
     std::memcpy(header + 8, &version, 4);
     std::memcpy(header + 12, &channels, 4);
     std::memcpy(header + 16, &codebookSize, 4);
@@ -302,6 +345,7 @@ bool Net::save(const std::string& path, std::string* error) const {
     std::memcpy(header + 36, &flags, 4);
     std::memcpy(header + 40, &featureScale, 4);
     std::memcpy(header + 44, &policyScale, 4);
+    std::memcpy(header + 48, &valueInput, 4);
 
     bool ok = std::fwrite(header, 1, kHeaderSize, file) == kHeaderSize;
     auto write = [&](const void* src, std::size_t bytes) {
@@ -380,6 +424,8 @@ void Net::initRandom(std::uint64_t seed) {
     vB4_ = 0.0f;
     context_ = kContext;
     cellIdDim_ = 0;
+    spatial_ = true;
+    valueInput_ = kValueInput;
     cellId_.clear();
     cellIdF_.clear();
     cellKey_.clear();
@@ -410,6 +456,8 @@ void Net::initZero() {
     vB4_ = 0.0f;
     context_ = kContext;
     cellIdDim_ = 0;
+    spatial_ = true;
+    valueInput_ = kValueInput;
     cellId_.clear();
     cellIdF_.clear();
     cellKey_.clear();

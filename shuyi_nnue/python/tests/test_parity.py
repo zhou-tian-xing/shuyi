@@ -106,6 +106,22 @@ def run_cpp(nnue_move: Path, model: Path, moves: str) -> dict:
     return out
 
 
+def spatial_arrays(rng: np.random.Generator) -> export.Arrays:
+    """A v4 model: rows, columns and the number ledger fed to the value head."""
+    import torch
+
+    from shuyi_nnue.model import ShuyiNnue
+
+    torch.manual_seed(int(rng.integers(1 << 30)))
+    model = ShuyiNnue(spatial=True)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.dim() == 0:
+                continue
+            p.normal_(0.0, 0.4 if name.startswith(("v4", "v3")) else 0.1)
+    return export.arrays_from_torch(model)
+
+
 def with_cell_id(arrays: export.Arrays, rng: np.random.Generator,
                  width: int = 8) -> export.Arrays:
     """The same model with the v3 per-cell identity query switched on."""
@@ -153,6 +169,8 @@ def main() -> int:
                 positions.append((list(history), board.clone()))
 
     def run_case(arrays: export.Arrays, tag: str) -> None:
+        print(f"  {tag}: value input {arrays.v_w1.shape[1]}, "
+              f"cell-id {0 if arrays.cell_id is None else arrays.cell_id.shape[1]}", flush=True)
         model_path = workdir / f"parity_model_{tag}.bin"
         export.write_model(model_path, arrays)
         reloaded = export.read_model(model_path)
@@ -168,7 +186,11 @@ def main() -> int:
             features = arrays.codebook[indices].astype(np.int64)
             check(f"{tag} feature sum", cpp["sum"], features.sum(axis=0), 0)
 
-            forward = export.numpy_forward(reloaded, indices[None, :], globals_[None, :])
+            contest = export.contest_from_boards(board.flat[None, :])
+            if "contest" in cpp:
+                check(f"{tag} contest", cpp["contest"], contest[0], 1e-6)
+            forward = export.numpy_forward(reloaded, indices[None, :], globals_[None, :],
+                                           contest if reloaded.spatial else None)
             check(f"{tag} value score", cpp["score"], forward["score"][0], 2e-4)
             check(f"{tag} value win", cpp["win"], forward["win"][0], 2e-5)
             check(f"{tag} cell logits", cpp["cell"], forward["cell"][0], 2e-5)
@@ -177,14 +199,15 @@ def main() -> int:
     base = random_arrays(rng)
     run_case(base, "v2")
     run_case(with_cell_id(base, rng), "v3")
+    run_case(spatial_arrays(rng), "v4")
 
     # The encoding must agree on *all* 20^5 slot assignments, not just on shapes
     # that happen to occur in a game.  Cross-check the counting identity used by
     # the C++ side: 20 centres x 8855 multisets = 177100.
     assert patterns.STATES * patterns.ARM_MULTISETS == patterns.CODEBOOK_SIZE
 
-    print(f"parity: {len(positions[: args.positions * 3])} positions x 2 formats, "
-          f"{failures} failures")
+    print(f"parity: {len(positions[: args.positions * 3])} positions x 3 formats "
+          f"(v2, v3, v4), {failures} failures")
     return 0 if failures == 0 else 1
 
 

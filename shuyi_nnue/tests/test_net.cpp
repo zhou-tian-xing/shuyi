@@ -108,5 +108,9 @@ TEST_CASE(netFeatureScaleMatchesFormat) {
     // The codebook stores int16 values in units of 1/32; the loader and the
     // exporter must agree on that, so the constant is checked against the file.
     CHECK(kFeatureScale == 32.0f);
-    CHECK(kValueInput == 10 * kChannels + kGlobals);
+    // v4 appends rows, columns and the number ledger after the pooled blocks.
+    CHECK(kValueInput == 28 * kChannels + kContest + kGlobals);
+    CHECK(kValueInputLegacy == 10 * kChannels + kGlobals);
+    CHECK(kRowOffset == 10 * kChannels);
+    CHECK(kGlobalsOffset + kGlobals == kValueInput);
 }

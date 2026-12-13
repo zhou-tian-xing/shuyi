@@ -73,7 +73,17 @@
 
 namespace shuyi::nnue {
 
-constexpr int kValueInput = 10 * kChannels + kGlobals;  // 344
+// Value-head input layout.  v2/v3 stop after the globals (10 pooled blocks =
+// 344); v4 appends row means, column means and the number ledger, because mean
+// pooling is blind to arrangement and the ledger is what says which numbers can
+// still take what.
+constexpr int kPooledBlocks = 10;                            // mean + 9 regions
+constexpr int kRowOffset = kPooledBlocks * kChannels;        // 320
+constexpr int kColOffset = kRowOffset + 9 * kChannels;       // 608
+constexpr int kContestOffset = kColOffset + 9 * kChannels;   // 896
+constexpr int kGlobalsOffset = kContestOffset + kContest;    // 914
+constexpr int kValueInput = kGlobalsOffset + kGlobals;       // 938
+constexpr int kValueInputLegacy = 10 * kChannels + kGlobals;  // 344
 constexpr int kHidden1 = 64;
 constexpr int kHidden2 = 32;
 constexpr int kContext = 8;  // default width of the global modulation vector
@@ -153,6 +163,9 @@ private:
     // dequantised copy so the per-cell dot is a plain float FMA on 81 x width.
     int context_ = kContext;
     int cellIdDim_ = 0;
+    // v4: the value head also reads rows, columns and the number ledger.
+    bool spatial_ = false;
+    int valueInput_ = kValueInput;
     std::vector<std::int16_t> cellId_;
     std::vector<float> cellIdF_;
     std::vector<float> cellKey_;

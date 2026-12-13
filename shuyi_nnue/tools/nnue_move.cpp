@@ -130,6 +130,18 @@ int main(int argc, char** argv) {
         std::printf("win %.9g\n", out.win);
         std::printf("globals");
         for (int k = 0; k < kGlobals; ++k) std::printf(" %.9g", globals[k]);
+        std::printf("\ncontest");
+        for (int s = 0; s < 2; ++s) {
+            for (int n = 1; n <= 9; ++n) {
+                // Same rule as Net::buildContext: cells reachable by this number,
+                // zero when the side has no copy of it left.
+                const int remaining = static_cast<int>(globals[s * 9 + n - 1] * 3.0f + 0.5f);
+                int cells = 0;
+                if (remaining > 0)
+                    for (int m = 0; m < n; ++m) cells += features.bucket(s, m);
+                std::printf(" %.9g", static_cast<float>(cells) * (1.0f / 81.0f));
+            }
+        }
         std::printf("\nidx");
         for (int c = 0; c < kCells; ++c) std::printf(" %d", static_cast<int>(features.pattern(c)));
         std::printf("\nsum");
