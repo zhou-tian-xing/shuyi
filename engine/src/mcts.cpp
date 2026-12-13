@@ -63,6 +63,13 @@ constexpr long long kExactEndgameNodes = 250000;
 constexpr long long kSolvedOwnershipNodes = 400000;
 constexpr int kSolvedOwnershipTimeMs = 120;
 
+// The hover preview of a solved position: how deep a line walks and what all of
+// them together may cost.  Small on purpose -- the line is what a pointer shows,
+// and the exact numbers are already in the analysis.
+constexpr long long kSolvedLineNodes = 400000;
+constexpr int kSolvedLineTimeMs = 150;
+constexpr int kSolvedLinePlies = 8;
+
 class MctsEngine final : public Engine {
 public:
     MctsEngine(const EngineOptions& options, bool useNn) : options_(options), useNn_(useNn), rng_(options.seed) {
@@ -1393,6 +1400,59 @@ private:
                              return a.averageScore > b.averageScore;
                          });
         if (analysis.candidates.size() > 8) analysis.candidates.resize(8);
+
+        // The hover preview.  The network path publishes one line per cell, so a
+        // solved position has to as well -- the board would otherwise go quiet in
+        // exactly the phase where the answer is exact.  There is no tree to read it
+        // off, so the solver walks its own answer once per move, under one budget:
+        // a line is a look-ahead for the pointer, not a second analysis.
+        const auto token = [](Move move) {
+            if (isPass(move)) return std::string("pass");
+            return squareName(move.cell) + ":" + std::to_string(static_cast<int>(move.number));
+        };
+        long long lineNodes = kSolvedLineNodes;
+        const auto lineStarted = Clock::now();
+        const auto timeLeft = [&]() {
+            const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  Clock::now() - lineStarted).count();
+            return kSolvedLineTimeMs - used;
+        };
+        const auto walkLine = [&](Move move) {
+            std::string pv = token(move);
+            const long long left = timeLeft();
+            if (lineNodes <= 0 || left <= 0) return pv;
+            Position child = position;
+            if (!child.play(move)) return pv;
+            const EndgameLine line = solveEndgameLine(child, options_.aValue, kSolvedLinePlies,
+                                                      lineNodes, static_cast<int>(left));
+            lineNodes -= line.nodes;
+            for (const Move& step : line.moves) {
+                pv += ',';
+                pv += token(step);
+            }
+            return pv;
+        };
+        if (solved.best.valid()) analysis.pv = walkLine(solved.best);
+        // Highest score first: a budget that runs out truncates the moves a front
+        // end is least likely to be pointing at.
+        std::vector<int> order;
+        order.reserve(analysis.cells.size());
+        for (int index = 0; index < static_cast<int>(analysis.cells.size()); ++index) {
+            order.push_back(index);
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return analysis.cells[static_cast<std::size_t>(a)].averageScore >
+                   analysis.cells[static_cast<std::size_t>(b)].averageScore;
+        });
+        for (int index : order) {
+            CellAnalysis& info = analysis.cells[static_cast<std::size_t>(index)];
+            if (analysis.best.valid() && info.move.cell == analysis.best.cell &&
+                info.move.number == analysis.best.number) {
+                info.pv = analysis.pv;
+                continue;
+            }
+            info.pv = walkLine(info.move);
+        }
 
         // Who owns each cell is the solver's answer too.  A solved position has as
         // many final boards as there are optimal continuations, so the map is their

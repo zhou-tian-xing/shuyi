@@ -434,6 +434,86 @@ void testSolvedOwnershipFrame() {
     }
 }
 
+// A solved position has no tree, but the hover preview still has to show what
+// happens next -- the network path publishes one line per cell and this is the same
+// promise.  Every line must start with its own move and every move in it must be a
+// best move of the position it is played in, which is checked against the plain
+// minimax rather than against the solver that produced it.
+void testSolvedLinePreview() {
+    Position late;
+    late.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 313;
+    while (kTotalMoves - late.stones() > 3) {
+        const std::vector<Move> moves = late.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        late.play(moves[seed % moves.size()]);
+    }
+    if (late.gameOver() || kTotalMoves - late.stones() != 3) return;
+
+    const double aValue = 1.0;
+    EngineOptions options = optionsFor(17);
+    options.aValue = aValue;
+    auto engine = makeEngine(EngineKind::Mcts, options);  // no model needed
+    SearchRequest request;
+    request.visits = 512;
+    const Analysis analysis = engine->search(late, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.proven);
+    CHECK(!analysis.cells.empty());
+    CHECK(!analysis.pv.empty());
+    CHECK(analysis.pv.rfind(squareName(analysis.best.cell) + ":" +
+                                std::to_string(static_cast<int>(analysis.best.number)),
+                            0) == 0);
+
+    const auto parseToken = [](const std::string& token, Move& move) {
+        const std::size_t colon = token.find(':');
+        if (colon == std::string::npos) return false;
+        int cell = -1;
+        if (!parseSquare(token.substr(0, colon), cell)) return false;
+        const int number = std::atoi(token.substr(colon + 1).c_str());
+        if (number < 1 || number > 9) return false;
+        move = Move(cell, static_cast<std::uint8_t>(number));
+        return true;
+    };
+
+    int checked = 0;
+    for (const CellAnalysis& info : analysis.cells) {
+        const std::string head =
+            squareName(info.move.cell) + ":" + std::to_string(static_cast<int>(info.move.number));
+        CHECK(info.pv.rfind(head, 0) == 0);
+        std::vector<std::string> steps;
+        std::size_t start = 0;
+        while (start <= info.pv.size()) {
+            const std::size_t comma = info.pv.find(',', start);
+            steps.push_back(info.pv.substr(start, comma == std::string::npos
+                                                      ? std::string::npos
+                                                      : comma - start));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        CHECK(steps.size() == static_cast<std::size_t>(kTotalMoves - late.stones()));
+        Position walk = late;
+        for (std::size_t step = 0; step < steps.size(); ++step) {
+            Move move;
+            CHECK(parseToken(steps[step], move));
+            CHECK(walk.isLegal(move));
+            // The first move is the cell's own -- it may be a bad one, and the line
+            // is what happens after it.  Every move after that is optimal play.
+            if (step > 0) {
+                const double best = bruteForceScore(walk, aValue);
+                Position child = walk;
+                CHECK(child.play(move));
+                CHECK(std::fabs(-bruteForceScore(child, aValue) - best) < 1e-9);
+            }
+            CHECK(walk.play(move));
+        }
+        CHECK(walk.gameOver());  // the line is the whole endgame, not a prefix
+        ++checked;
+    }
+    CHECK(checked > 0);
+}
+
 // The engine publishes those exact numbers: no visits, every cell solved, and the
 // margin on the board equals the minimax score of that move.
 void testExactEndgamePublished() {    Position late;
@@ -1209,6 +1289,7 @@ int runEngineTests() {    testEngineKinds();
     testTerminalProof();
     testExactEndgameSolver();
     testEndgameOwnership();
+    testSolvedLinePreview();
     testSolvedOwnershipFrame();
     testExactEndgamePublished();
     testSymmetryReport();

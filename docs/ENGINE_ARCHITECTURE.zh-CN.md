@@ -127,6 +127,9 @@ edgePrior[]       NN 先验 / 均匀先验
 - `ownership_after <a1..i9> <1..9>` 回答「落这一手之后」的同一张图，符号已经翻到
   下这一手的那一方（前端的棋盘不用自己改号）；不改棋盘、不花访问、不动搜索树，
   但和所有要读引擎的命令一样会先 `stopAndJoin`。
+- 求解局面没有树可读线，`solveEndgameLine` 于是自己走：`cells[].pv` 的第一手是这一格
+  （不管好坏），之后是最优着法一直走到终局；整批线共用一个预算（`kSolvedLineNodes` /
+  `kSolvedLineTimeMs`），走不完就截断，所以悬停看主变在求解局面和网络局面里一样有。
 
 ## 6. GTP-like 协议
 

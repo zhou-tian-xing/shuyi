@@ -226,4 +226,29 @@ EndgameOwnership solveEndgameOwnership(const Position& position, const EndgameSo
     return out;
 }
 
+EndgameLine solveEndgameLine(const Position& position, double aValue, int maxPlies,
+                             long long nodeBudget, int timeLimitMs) {
+    EndgameLine line;
+    Position work = position;
+    long long spent = 0;
+    const auto started = Clock::now();
+    for (int ply = 0; ply < maxPlies; ++ply) {
+        if (work.gameOver() || spent >= nodeBudget) break;
+        int remaining = 0;
+        if (timeLimitMs > 0) {
+            const auto used =
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+            remaining = static_cast<int>(std::max<long long>(0, timeLimitMs - used));
+            if (remaining <= 0) break;
+        }
+        const EndgameSolution solution = solveEndgame(work, aValue, nodeBudget - spent, remaining);
+        spent += solution.nodes;
+        if (!solution.solved || !solution.best.valid()) break;
+        if (!work.play(solution.best)) break;
+        line.moves.push_back(solution.best);
+    }
+    line.nodes = spent;
+    return line;
+}
+
 } // namespace shuyi

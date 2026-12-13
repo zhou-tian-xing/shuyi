@@ -179,7 +179,7 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells` | one entry per board cell with data; the UI draws these |
 | `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
-| `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move has no subtree |
+| `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
 | `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score (`score` minus the A term) |
 
 `ownership` is a *position* property, not a move property: it comes from the
@@ -219,6 +219,12 @@ exact number), the estimates follow by the visits the search spent, and solved
 moves that are worse than a better estimate come last -- a solved *loss* is
 certain, not good. The first row of the list, the first move of the line and the
 move the engine plays therefore cannot disagree.
+
+A solved position has no tree for that line to come from, so the engine walks its
+own answer instead: the first move is the cell's (whatever it is worth) and the
+rest is optimal play after it, to the end of the game. The whole set is budgeted
+(`kSolvedLineNodes` / `kSolvedLineTimeMs` in `mcts.cpp`), so a position where every
+move is equally best may publish shorter lines -- truncated, never wrong.
 
 The field is additive: a v2 engine built before it existed omits `pv`, and a front
 end must read that as "no line to draw" rather than as an error. A UI that shows

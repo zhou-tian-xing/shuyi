@@ -72,4 +72,17 @@ struct EndgameOwnership {
 EndgameOwnership solveEndgameOwnership(const Position& position, const EndgameSolution& solution,
                                        double aValue, long long nodeBudget, int timeLimitMs);
 
+// The continuation optimal play takes from `position` -- the position *after* a
+// move -- best move first.  A solved position has no tree to read a line off, and
+// a front end that previews "and then what" needs one from it too, so the solver
+// walks its own answer.  `maxPlies` and the budget bound the cost, and a line that
+// runs out is still a preview of the first moves.
+struct EndgameLine {
+    std::vector<Move> moves;
+    long long nodes = 0;
+};
+
+EndgameLine solveEndgameLine(const Position& position, double aValue, int maxPlies,
+                             long long nodeBudget, int timeLimitMs);
+
 } // namespace shuyi
