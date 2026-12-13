@@ -34,6 +34,7 @@ LR="${LR:-1e-4}"
 MIN_LR="${MIN_LR:-1e-5}"
 ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"
+ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-64}"
 SEARCH_SHAPE="${SEARCH_SHAPE:---root-k 0 --top-k 0 --no-forced-first}"
 UTILITY="${UTILITY:-mixed}"
 UTILITY_SCORE="${UTILITY_SCORE:-0.35}"
@@ -194,7 +195,7 @@ fi
 if ! grep -qs '^MATCH_RESULT ' "$DIR/arena_vs_parent.log" ||
    { ((${#arena_output[@]})) && [ ! -s "$raw_report" ]; }; then
     if ! ./build/shuyi_selfplay_gpu --mode match --model "$new_model" --model-b "$MODEL" \
-        --games "$ARENA_GAMES" --batch-games 16 --visits "$ARENA_VISITS" \
+        --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
         --ruleset nopass --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 $SEARCH_SHAPE \
         "${arena_args[@]}" "${arena_output[@]}" \
         > "$DIR/arena_vs_parent.log" 2>&1; then
