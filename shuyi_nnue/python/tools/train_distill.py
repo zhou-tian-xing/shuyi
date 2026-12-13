@@ -149,6 +149,12 @@ def main() -> int:
     parser.add_argument("--target", choices=("move", "cell"), default="move",
                         help="'cell' marginalises the target over the nine numbers, "
                              "training only 'where to play' (diagnostic)")
+    parser.add_argument("--cell-mlp", type=int, default=0,
+                        help="hidden width of a per-cell readout on [E[c], ctx]; 0 "
+                             "keeps the cell score linear in E[c]")
+    parser.add_argument("--cell-id", type=int, default=0,
+                        help="width of the per-cell identity query <P[c], key(ctx)>; "
+                             "breaks the aliasing of equal-looking crosses")
     parser.add_argument("--no-export", action="store_true",
                         help="train without writing SHUYINUE files (prototypes that "
                              "the exporter cannot represent yet)")
@@ -225,7 +231,8 @@ def main() -> int:
         print(f"cell target entropy: mean {entropy.mean():.3f} "
               f"median {np.median(entropy):.3f}", flush=True)
 
-    model = ShuyiNnue(context=args.context, attn=args.attn)
+    model = ShuyiNnue(context=args.context, attn=args.attn,
+                      cell_mlp=args.cell_mlp, cell_id=args.cell_id)
     if args.resume:
         load_weights_into(model, args.resume)
         print(f"resumed from {args.resume}", flush=True)

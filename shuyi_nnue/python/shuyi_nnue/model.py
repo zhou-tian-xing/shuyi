@@ -49,7 +49,7 @@ def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
 class ShuyiNnue(nn.Module):
     def __init__(self, channels: int = CHANNELS, hidden1: int = HIDDEN1,
                  hidden2: int = HIDDEN2, globals_dim: int = GLOBALS, groups: int = GROUPS,
-                 context: int = CONTEXT, attn: int = 0):
+                 context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -58,6 +58,8 @@ class ShuyiNnue(nn.Module):
         self.groups = groups
         self.context = context
         self.attn = attn
+        self.cell_mlp = cell_mlp
+        self.cell_id_dim = cell_id
         self.codebook = nn.Embedding(CODEBOOK_SIZE, channels)
         nn.init.normal_(self.codebook.weight, std=0.05)
 
@@ -89,6 +91,33 @@ class ShuyiNnue(nn.Module):
             nn.init.normal_(self.q_num, std=0.02)
             nn.init.normal_(self.k_ctx.weight, std=0.02)
             nn.init.zeros_(self.k_ctx.bias)
+
+        # Optional per-cell hidden layer: [pattern embedding, board context] -> one
+        # score.  Every other position-dependent term is a *linear* functional of
+        # E[c] (the modulation, the region projection, the attention query all
+        # reduce to <E[c], v(position)>), so a shared 32-wide codebook can only
+        # express 32 directions per position.  One hidden layer breaks that
+        # linearity; it is too expensive for the inner nodes (81 x 376 x width
+        # MACs) but the prototype here answers whether the limitation is real.
+        if cell_mlp:
+            self.cell_hidden = nn.Linear(channels + 10 * channels + globals_dim, cell_mlp)
+            self.cell_out = nn.Linear(cell_mlp, 1)
+            nn.init.normal_(self.cell_hidden.weight, std=0.02)
+            nn.init.zeros_(self.cell_hidden.bias)
+            nn.init.normal_(self.cell_out.weight, std=0.02)
+            nn.init.zeros_(self.cell_out.bias)
+
+        # Optional per-cell identity query: <P[c], key(ctx)>.  The pattern
+        # embedding aliases every cell whose five-cell cross looks the same, which
+        # in the opening is most of the board, so no readout of E[c] can prefer one
+        # of those cells over another.  A table indexed by the cell id (81 x width)
+        # breaks the alias for 81 x width parameters and 81 x width MACs a node.
+        if cell_id:
+            self.cell_id = nn.Parameter(torch.empty(CELLS, cell_id))
+            self.cell_key = nn.Linear(10 * channels + globals_dim, cell_id)
+            nn.init.normal_(self.cell_id, std=0.05)
+            nn.init.normal_(self.cell_key.weight, std=0.02)
+            nn.init.zeros_(self.cell_key.bias)
 
         # Value head: pooled features plus the globals.
         value_inputs = 10 * channels + globals_dim
@@ -137,6 +166,14 @@ class ShuyiNnue(nn.Module):
             key = self.k_ctx(ctx)                                   # B, A
             q = torch.einsum("bck,ak->bac", e, self.q_cell)         # B, A, 81
             cell = cell + torch.einsum("bac,ba->bc", q, key)
+
+        if self.cell_mlp:
+            ctx_b = ctx.unsqueeze(1).expand(-1, CELLS, -1)
+            hidden = torch.relu(self.cell_hidden(torch.cat([e, ctx_b], dim=2)))
+            cell = cell + self.cell_out(hidden).squeeze(-1)
+
+        if self.cell_id_dim:
+            cell = cell + torch.einsum("cw,bw->bc", self.cell_id, self.cell_key(ctx))
 
         # Number logits: the cell's own score lifts all of its numbers; the local
         # pattern contributes a per-number differential; the globals shift each

@@ -76,7 +76,9 @@ namespace shuyi::nnue {
 constexpr int kValueInput = 10 * kChannels + kGlobals;  // 344
 constexpr int kHidden1 = 64;
 constexpr int kHidden2 = 32;
-constexpr int kContext = 8;  // width of the global modulation vector
+constexpr int kContext = 8;  // default width of the global modulation vector
+constexpr int kContextMax = 64;
+constexpr int kCellIdMax = 128;
 
 struct NetOut {
     float score = 0.0f;  // expected final total (P + A) from the side to move, points
@@ -87,7 +89,7 @@ struct NetOut {
 // the value head's output and the 81 cell policy logits.
 struct NodeEval {
     float ctx[kValueInput]{};
-    float h8[kContext]{};
+    float h8[kContextMax]{};
     std::int16_t wNode[kChannels]{};
     float regionScore[kGroups]{};
     float numCtx[9]{};
@@ -119,6 +121,7 @@ public:
 
     const std::int16_t* codebook() const { return codebook_.data(); }
     std::size_t codebookEntries() const { return codebook_.size() / kChannels; }
+    int cellIdWidth() const { return cellIdDim_; }
 
     // Everything a search node needs in one pass: value head + policy context +
     // the 81 cell logits.  Leaves use `valueOnly`, which skips the policy work.
@@ -146,6 +149,13 @@ private:
     std::vector<std::int16_t> modW_;
     std::vector<float> modHW_, modHB_;
     std::vector<float> numCtx_;
+    // v3: cell(c) += <cellId[c], cellKey * ctx> / policyScale.  `cellIdF_` is the
+    // dequantised copy so the per-cell dot is a plain float FMA on 81 x width.
+    int context_ = kContext;
+    int cellIdDim_ = 0;
+    std::vector<std::int16_t> cellId_;
+    std::vector<float> cellIdF_;
+    std::vector<float> cellKey_;
     // Per codebook row: dot(codebook row, numW[n]) for the nine numbers.  It is
     // 6.4 MB of int32 and saves a 9-dot product for every shortlisted cell.
     std::vector<std::int32_t> numTable_;

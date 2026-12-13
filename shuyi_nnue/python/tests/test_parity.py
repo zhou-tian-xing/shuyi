@@ -106,6 +106,15 @@ def run_cpp(nnue_move: Path, model: Path, moves: str) -> dict:
     return out
 
 
+def with_cell_id(arrays: export.Arrays, rng: np.random.Generator,
+                 width: int = 8) -> export.Arrays:
+    """The same model with the v3 per-cell identity query switched on."""
+    return export.Arrays(
+        **{**arrays.__dict__,
+           "cell_id": rng.integers(-512, 513, size=(patterns.CELLS, width)).astype(np.int16),
+           "cell_key": rng.uniform(-0.05, 0.05, size=(width, VALUE_INPUT)).astype(np.float32)})
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nnue-move", required=True)
@@ -116,11 +125,6 @@ def main() -> int:
     workdir = Path(args.workdir) if args.workdir else Path("build/parity")
     workdir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261213)
-    arrays = random_arrays(rng)
-    model_path = workdir / "parity_model.bin"
-    export.write_model(model_path, arrays)
-    reloaded = export.read_model(model_path)
-
     failures = 0
 
     def check(name: str, got, want, atol: float) -> None:
@@ -148,30 +152,39 @@ def main() -> int:
             if board.ply % 9 == 0:
                 positions.append((list(history), board.clone()))
 
-    for index, (history, board) in enumerate(positions[: args.positions * 3]):
-        moves = move_text(history)
-        cpp = run_cpp(Path(args.nnue_move), model_path, moves)
-        indices = patterns.cross_indices(board.flat[None, :])[0]
-        check("pattern index", cpp["idx"], indices, 0)
+    def run_case(arrays: export.Arrays, tag: str) -> None:
+        model_path = workdir / f"parity_model_{tag}.bin"
+        export.write_model(model_path, arrays)
+        reloaded = export.read_model(model_path)
+        for history, board in positions[: args.positions * 3]:
+            moves = move_text(history)
+            cpp = run_cpp(Path(args.nnue_move), model_path, moves)
+            indices = patterns.cross_indices(board.flat[None, :])[0]
+            check(f"{tag} pattern index", cpp["idx"], indices, 0)
 
-        globals_ = python_globals(board, 1)
-        check("globals", cpp["globals"], globals_, 1e-6)
+            globals_ = python_globals(board, 1)
+            check(f"{tag} globals", cpp["globals"], globals_, 1e-6)
 
-        features = arrays.codebook[indices].astype(np.int64)
-        check("feature sum", cpp["sum"], features.sum(axis=0), 0)
+            features = arrays.codebook[indices].astype(np.int64)
+            check(f"{tag} feature sum", cpp["sum"], features.sum(axis=0), 0)
 
-        forward = export.numpy_forward(reloaded, indices[None, :], globals_[None, :])
-        check("value score", cpp["score"], forward["score"][0], 2e-4)
-        check("value win", cpp["win"], forward["win"][0], 2e-5)
-        check("cell logits", cpp["cell"], forward["cell"][0], 2e-5)
-        check("number logits", cpp["num"], forward["num"][0].reshape(-1), 2e-5)
+            forward = export.numpy_forward(reloaded, indices[None, :], globals_[None, :])
+            check(f"{tag} value score", cpp["score"], forward["score"][0], 2e-4)
+            check(f"{tag} value win", cpp["win"], forward["win"][0], 2e-5)
+            check(f"{tag} cell logits", cpp["cell"], forward["cell"][0], 2e-5)
+            check(f"{tag} number logits", cpp["num"], forward["num"][0].reshape(-1), 2e-5)
+
+    base = random_arrays(rng)
+    run_case(base, "v2")
+    run_case(with_cell_id(base, rng), "v3")
 
     # The encoding must agree on *all* 20^5 slot assignments, not just on shapes
     # that happen to occur in a game.  Cross-check the counting identity used by
     # the C++ side: 20 centres x 8855 multisets = 177100.
     assert patterns.STATES * patterns.ARM_MULTISETS == patterns.CODEBOOK_SIZE
 
-    print(f"parity: {len(positions[: args.positions * 3])} positions, {failures} failures")
+    print(f"parity: {len(positions[: args.positions * 3])} positions x 2 formats, "
+          f"{failures} failures")
     return 0 if failures == 0 else 1
 
 

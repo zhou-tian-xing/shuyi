@@ -187,14 +187,26 @@ Python (torch)  ──train_distill.py──▶  student.bin (SHUYINUE)
                         nnue_move / Searcher ┘   src/net.cpp 只认这一个格式
 ```
 
-`SHUYINUE` 头 64 字节：magic、**version=2**、channels、codebookSize、groups、hidden1/2、
-globals、flags（bit0 胜率头，bit8-15 调制宽度）、featureScale(32)、policyScale(32768)。
+`SHUYINUE` 头 64 字节：magic、**version=2 或 3**、channels、codebookSize、groups、hidden1/2、
+globals、flags（bit0 胜率头，bit8-15 调制宽度，bit16-23 每格标识查询宽度）、
+featureScale(32)、policyScale(32768)。
 随后是 int16 码本、int16 的 cell/num/mod 权重、float32 的位置/区域/全局调制表与价值头。
-C++ 读入时校验版本、宽度、码本大小与调制宽度，不匹配直接拒绝（不会"猜"着用）。
+
+**v3** 在文件末尾追加两张表，用于"每格标识查询"（见 `DIAGNOSIS.zh-CN.md`）：
+
+```
+i16 cellId[81 * W]          # 每格的查询向量，scale 1024
+f32 cellKey[W * valueInput] # 把 ctx 投到 W 维的键
+cell(c) += <cellId[c], cellKey * ctx> / 1024
+```
+
+v3 只比 v2 多 81×W 个 int16 与 W×344 个 float32（W=32 时约 50 KB），前向多 81×W 次乘加。
+C++ 读入时校验版本、宽度、码本大小、调制宽度与 cell-id 宽度，不匹配直接拒绝（不会"猜"着用）。
 
 **对拍**：`python/tests/test_parity.py`（CTest 里叫 `shuyi_nnue_python`）用 Python 生成随机
 模型 → C++ 加载 → 6 局随机对局里取 18 个局面，比较 81 个模式索引、32 维特征和、24 维全局量、
-value score/win、81 个 cell logit、729 个 number logit。两边实现一旦漂移，这个测试立刻红。
+value score/win、81 个 cell logit、729 个 number logit；v2 与 v3 各跑一遍。两边实现一旦漂移，
+这个测试立刻红。
 
 ---
 

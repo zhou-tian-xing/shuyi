@@ -13,6 +13,7 @@ namespace {
 
 constexpr char kMagic[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'U', 'E'};
 constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kVersionCellId = 3;  // appends cellId/cellKey
 constexpr std::size_t kHeaderSize = 64;
 constexpr std::uint32_t kFlagWinHead = 1u;
 
@@ -32,8 +33,9 @@ struct Header {
     float policyScale = 0.0f;
 };
 
-inline std::uint32_t packFlags() {
-    return kFlagWinHead | (static_cast<std::uint32_t>(kContext) << 8);
+inline std::uint32_t packFlags(int context, int cellIdDim) {
+    return kFlagWinHead | (static_cast<std::uint32_t>(context) << 8) |
+           (static_cast<std::uint32_t>(cellIdDim) << 16);
 }
 
 }  // namespace
@@ -86,13 +88,13 @@ void Net::prepare(const Features& features, const float* globals, NodeEval& node
     node.win = out.win;
 
     // Global modulation of the cell weights: w_node = cellW + modW*tanh(modH*ctx).
-    alignas(32) float hctxRaw[kContext];
-    simd::gemvF32(hctxRaw, modHW_.data(), node.ctx, modHB_.data(), kContext, kValueInput);
-    for (int j = 0; j < kContext; ++j) node.h8[j] = std::tanh(hctxRaw[j]);
+    alignas(32) float hctxRaw[kContextMax];
+    simd::gemvF32(hctxRaw, modHW_.data(), node.ctx, modHB_.data(), context_, kValueInput);
+    for (int j = 0; j < context_; ++j) node.h8[j] = std::tanh(hctxRaw[j]);
     for (int k = 0; k < kChannels; ++k) {
         // modW is stored context-major (context, channels), like the file.
         float delta = 0.0f;
-        for (int j = 0; j < kContext; ++j)
+        for (int j = 0; j < context_; ++j)
             delta += static_cast<float>(modW_[static_cast<std::size_t>(j) * kChannels + k]) *
                      node.h8[j];
         const long long quantised = cellW_[k] + std::llround(delta);
@@ -119,6 +121,17 @@ void Net::prepare(const Features& features, const float* globals, NodeEval& node
         const float local =
             static_cast<float>(simd::dotI16(features.cell(c), node.wNode, kChannels)) * unit;
         node.cell[c] = local + cellB_ + cellPos_[c] + node.regionScore[pattern::groupOf(c)];
+    }
+
+    if (cellIdDim_ > 0) {
+        // Per-cell identity query: cell(c) += <cellId[c], cellKey * ctx> / 1024.  The
+        // pattern embedding aliases every cell whose cross looks the same, so this
+        // table is what lets the head prefer one of them over another.
+        alignas(32) float key[kCellIdMax];
+        simd::gemvF32(key, cellKey_.data(), node.ctx, nullptr, cellIdDim_, kValueInput);
+        for (int c = 0; c < kCells; ++c)
+            node.cell[c] += simd::dotF32(cellIdF_.data() + static_cast<std::size_t>(c) * cellIdDim_,
+                                         key, cellIdDim_) * (1.0f / 1024.0f);
     }
 }
 
@@ -173,7 +186,8 @@ bool Net::load(const std::string& path, std::string* error) {
         std::fclose(file);
         return false;
     };
-    if (h.version != kVersion) return fail("unsupported model version (this build reads v2)");
+    if (h.version != kVersion && h.version != kVersionCellId)
+        return fail("unsupported model version (this build reads v2 and v3)");
     if (h.channels != static_cast<std::uint32_t>(kChannels))
         return fail("model width does not match this build");
     if (h.codebookSize != static_cast<std::uint32_t>(pattern::kCodebookSize))
@@ -183,8 +197,11 @@ bool Net::load(const std::string& path, std::string* error) {
         h.hidden2 != static_cast<std::uint32_t>(kHidden2))
         return fail("unexpected value-head width");
     if (h.globals != static_cast<std::uint32_t>(kGlobals)) return fail("unexpected global width");
-    if (((h.flags >> 8) & 0xFF) != static_cast<std::uint32_t>(kContext))
-        return fail("unexpected context width");
+    const int context = static_cast<int>((h.flags >> 8) & 0xFF);
+    if (context < 1 || context > kContextMax) return fail("unexpected context width");
+    const int cellIdDim = static_cast<int>((h.flags >> 16) & 0xFF);
+    if (cellIdDim < 0 || cellIdDim > kCellIdMax) return fail("unexpected cell-id width");
+    if (cellIdDim != 0 && h.version != kVersionCellId) return fail("cell-id tensors missing");
     if (std::fabs(h.featureScale - kFeatureScale) > 1e-3f) return fail("unexpected feature scale");
 
     codebook_.resize(static_cast<std::size_t>(h.codebookSize) * kChannels);
@@ -193,9 +210,9 @@ bool Net::load(const std::string& path, std::string* error) {
     numW_.resize(9 * kChannels);
     numPos_.resize(kCells * 9);
     regionW_.resize(kChannels);
-    modW_.resize(static_cast<std::size_t>(kContext) * kChannels);
-    modHW_.resize(static_cast<std::size_t>(kContext) * kValueInput);
-    modHB_.resize(kContext);
+    modW_.resize(static_cast<std::size_t>(context) * kChannels);
+    modHW_.resize(static_cast<std::size_t>(context) * kValueInput);
+    modHB_.resize(context);
     numCtx_.resize(static_cast<std::size_t>(9) * kValueInput);
     vW1_.resize(static_cast<std::size_t>(kHidden1) * kValueInput);
     vB1_.resize(kHidden1);
@@ -203,6 +220,11 @@ bool Net::load(const std::string& path, std::string* error) {
     vB2_.resize(kHidden2);
     vW3_.resize(kHidden2);
     vW4_.resize(kHidden2);
+    context_ = context;
+    cellIdDim_ = cellIdDim;
+    cellId_.assign(static_cast<std::size_t>(kCells) * cellIdDim, 0);
+    cellIdF_.assign(static_cast<std::size_t>(kCells) * cellIdDim, 0.0f);
+    cellKey_.assign(static_cast<std::size_t>(cellIdDim) * kValueInput, 0.0f);
 
     auto read = [&](void* dst, std::size_t bytes) {
         return std::fread(dst, 1, bytes, file) == bytes;
@@ -225,7 +247,12 @@ bool Net::load(const std::string& path, std::string* error) {
                 read(vB2_.data(), vB2_.size() * sizeof(float)) &&
                 read(vW3_.data(), vW3_.size() * sizeof(float)) && read(&vB3_, sizeof(float)) &&
                 read(vW4_.data(), vW4_.size() * sizeof(float)) && read(&vB4_, sizeof(float));
+    if (good && cellIdDim > 0)
+        good = read(cellId_.data(), cellId_.size() * sizeof(std::int16_t)) &&
+               read(cellKey_.data(), cellKey_.size() * sizeof(float));
     if (!good) return fail("truncated model file");
+    for (std::size_t i = 0; i < cellIdF_.size(); ++i)
+        cellIdF_[i] = static_cast<float>(cellId_[i]);
     std::fclose(file);
     loaded_ = true;
     rebuildDerived();
@@ -255,14 +282,14 @@ bool Net::save(const std::string& path, std::string* error) const {
     }
     std::uint8_t header[kHeaderSize]{};
     std::memcpy(header, kMagic, 8);
-    const std::uint32_t version = kVersion;
+    const std::uint32_t version = cellIdDim_ > 0 ? kVersionCellId : kVersion;
     const std::uint32_t channels = kChannels;
     const std::uint32_t codebookSize = static_cast<std::uint32_t>(codebook_.size() / kChannels);
     const std::uint32_t groups = kGroups;
     const std::uint32_t hidden1 = kHidden1;
     const std::uint32_t hidden2 = kHidden2;
     const std::uint32_t globals = kGlobals;
-    const std::uint32_t flags = packFlags();
+    const std::uint32_t flags = packFlags(context_, cellIdDim_);
     const float featureScale = kFeatureScale;
     const float policyScale = kFeatureScale * 1024.0f;
     std::memcpy(header + 8, &version, 4);
@@ -296,7 +323,10 @@ bool Net::save(const std::string& path, std::string* error) const {
          write(vW2_.data(), vW2_.size() * sizeof(float)) &&
          write(vB2_.data(), vB2_.size() * sizeof(float)) &&
          write(vW3_.data(), vW3_.size() * sizeof(float)) && write(&vB3_, sizeof(float)) &&
-         write(vW4_.data(), vW4_.size() * sizeof(float)) && write(&vB4_, sizeof(float));
+         write(vW4_.data(), vW4_.size() * sizeof(float)) && write(&vB4_, sizeof(float)) &&
+         (cellIdDim_ == 0 ||
+          (write(cellId_.data(), cellId_.size() * sizeof(std::int16_t)) &&
+           write(cellKey_.data(), cellKey_.size() * sizeof(float))));
     std::fclose(file);
     if (!ok) {
         if (error) *error = "short write to " + path;
@@ -348,6 +378,11 @@ void Net::initRandom(std::uint64_t seed) {
     for (auto& v : vW4_) v = uniform(scale2);
     vB3_ = 0.0f;
     vB4_ = 0.0f;
+    context_ = kContext;
+    cellIdDim_ = 0;
+    cellId_.clear();
+    cellIdF_.clear();
+    cellKey_.clear();
     loaded_ = true;
     rebuildDerived();
 }
@@ -373,6 +408,11 @@ void Net::initZero() {
     vW4_.assign(kHidden2, 0.0f);
     vB3_ = 0.0f;
     vB4_ = 0.0f;
+    context_ = kContext;
+    cellIdDim_ = 0;
+    cellId_.clear();
+    cellIdF_.clear();
+    cellKey_.clear();
     loaded_ = true;
     rebuildDerived();
 }

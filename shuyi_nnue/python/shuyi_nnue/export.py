@@ -29,6 +29,7 @@ from .patterns import CELLS, CELL_GROUP, CODEBOOK_SIZE
 
 MAGIC = b"SHUYINUE"
 VERSION = 2
+VERSION_CELL_ID = 3  # v3 appends the per-cell identity query
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
@@ -61,6 +62,9 @@ class Arrays:
     v_b3: float
     v_w4: np.ndarray          # (H2,)
     v_b4: float
+    # v3 only: cell(c) += <cell_id[c], cell_key * ctx> / POLICY_SCALE
+    cell_id: np.ndarray | None = None    # (81, W) int16
+    cell_key: np.ndarray | None = None   # (W, 10C+K) float32
 
     @property
     def channels(self) -> int:
@@ -88,10 +92,18 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
     assert arrays.mod_w.shape == (context, channels), "modulation shape mismatch"
     assert arrays.mod_h_w.shape == (context, value_input), "modulation input mismatch"
     assert 1 <= context <= 64, "context width out of range"
-    flags = 1 | (context << 8)
+    cell_id_dim = 0 if arrays.cell_id is None else int(arrays.cell_id.shape[1])
+    if cell_id_dim:
+        version = VERSION_CELL_ID
+        assert arrays.cell_id.shape == (CELLS, cell_id_dim), "cell-id shape mismatch"
+        assert arrays.cell_key.shape == (cell_id_dim, value_input), "cell-key shape mismatch"
+        assert 1 <= cell_id_dim <= 128, "cell-id width out of range"
+    else:
+        version = VERSION
+    flags = 1 | (context << 8) | (cell_id_dim << 16)
     header = struct.pack(
         "<8sIIIIIIIIffIIQ",
-        MAGIC, VERSION, channels, CODEBOOK_SIZE, 9, hidden1, hidden2, globals_dim,
+        MAGIC, version, channels, CODEBOOK_SIZE, 9, hidden1, hidden2, globals_dim,
         flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE, 0, 0, 0,
     )
     assert len(header) == HEADER_SIZE
@@ -127,6 +139,9 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
         put_scalar(arrays.v_b3)
         put_f32(arrays.v_w4)
         put_scalar(arrays.v_b4)
+        if cell_id_dim:
+            put_i16(arrays.cell_id)
+            put_f32(arrays.cell_key)
 
 
 def read_model(path: str | Path) -> Arrays:
@@ -135,8 +150,9 @@ def read_model(path: str | Path) -> Arrays:
         raise ValueError(f"bad magic in {path}: {raw[:8]!r}")
     (version, channels, codebook_size, groups, hidden1, hidden2, globals_dim, flags,
      feature_scale, policy_scale) = struct.unpack_from("<IIIIIIIIff", raw, 8)
-    if version != VERSION:
-        raise ValueError(f"unsupported version {version} (this build reads v{VERSION})")
+    if version not in (VERSION, VERSION_CELL_ID):
+        raise ValueError(f"unsupported version {version} (this build reads v{VERSION} "
+                         f"and v{VERSION_CELL_ID})")
     if codebook_size != CODEBOOK_SIZE or groups != 9:
         raise ValueError("codebook/group count mismatch")
     context = (flags >> 8) & 0xFF
@@ -183,9 +199,14 @@ def read_model(path: str | Path) -> Arrays:
     v_b3 = take_scalar()
     v_w4 = take_float32(hidden2)
     v_b4 = take_scalar()
+    cell_id_dim = (flags >> 16) & 0xFF
+    cell_id = cell_key = None
+    if cell_id_dim:
+        cell_id = take_int16(CELLS * cell_id_dim).reshape(CELLS, cell_id_dim)
+        cell_key = take_float32(cell_id_dim * value_input).reshape(cell_id_dim, value_input)
     return Arrays(codebook, cell_w, cell_b, cell_pos, num_w, num_b, num_pos, region_w,
                   mod_w, mod_h_w, mod_h_b, num_ctx, v_w1, v_b1, v_w2, v_b2, v_w3, v_b3,
-                  v_w4, v_b4)
+                  v_w4, v_b4, cell_id, cell_key)
 
 
 def pooled_from_indices(indices: np.ndarray, codebook: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -224,6 +245,9 @@ def numpy_forward(arrays: Arrays, indices: np.ndarray, globals_: np.ndarray) -> 
     local = np.einsum("nck,nk->nc", rows, w_node).astype(np.float32) * unit
     region_score = regions @ arrays.region_w.astype(np.float32)  # N, 9
     cell = local + arrays.cell_b + arrays.cell_pos[None, :] + region_score[:, CELL_GROUP]
+    if arrays.cell_id is not None and arrays.cell_id.size:
+        key = ctx @ arrays.cell_key.astype(np.float32).T          # N, W
+        cell = cell + (key @ arrays.cell_id.astype(np.float32).T) / POLICY_SCALE
 
     num_int = np.einsum("nck,ok->nco", rows, arrays.num_w.astype(np.int64)).astype(np.float32)
     num = num_int * unit + arrays.num_b.reshape(1, 1, 9) + arrays.num_pos.reshape(1, CELLS, 9)
@@ -261,4 +285,8 @@ def arrays_from_torch(model) -> Arrays:
             v_b3=float(model.v3.bias.detach().cpu()),
             v_w4=f32(model.v4.weight).reshape(-1),
             v_b4=float(model.v4.bias.detach().cpu()),
+            cell_id=(quantize_policy(model.cell_id.detach().cpu().numpy())
+                     if getattr(model, "cell_id_dim", 0) else None),
+            cell_key=(f32(model.cell_key.weight)
+                      if getattr(model, "cell_id_dim", 0) else None),
         )
