@@ -5,6 +5,7 @@
 // engine answered correctly, which is exactly the failure mode worth a test.
 #include "engine_view.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -249,6 +250,42 @@ void testAnalysisReplaces() {
     check(!analysisReplaces(solved, 7, provedCached, 7), "a proof does not replace a larger proof");
 }
 
+// The ownership array is 81 numbers in the engine's own cell order, and a board
+// painted from a partial one would be a picture of nothing: it is accepted whole
+// or not at all.
+const char* kOwnership =
+    "{\"engine\":\"mcts_nn\",\"turn\":\"red\",\"backend\":\"cuda\","
+    "\"visits\":64,\"nodes\":100,\"depth\":1,\"proven\":false,"
+    "\"winrate\":0.6,\"has_score\":true,\"score\":2.5,\"best\":\"e5:3\","
+    "\"elapsed_ms\":3,\"nn\":\"m.bin\",\"a_input\":1,"
+    "\"ownership\":[0.9,-0.4,0.0,{\"x\":1}],"
+    "\"cells\":[]}";
+
+void testOwnership() {
+    EngineAnalysisView view;
+    std::string error;
+    check(parseAnalysis(kOwnership, view, &error), "an analysis with an ownership array parses");
+    // Four entries is not a board: the whole array is dropped.
+    check(!view.hasOwnership, "a partial ownership array is not a board");
+
+    std::string full = kOwnership;
+    const std::size_t at = full.find("\"ownership\"");
+    const std::size_t end = full.find(']', at);
+    std::string array = "[";
+    for (int index = 0; index < kCells; ++index) {
+        if (index) array += ",";
+        array += std::to_string(index == sq("e5") ? 0.75 : (index == sq("a1") ? -0.5 : 0.0));
+    }
+    array += "]";
+    full.replace(full.find('[', at), end - full.find('[', at) + 1, array);
+    EngineAnalysisView board;
+    check(parseAnalysis(full, board, &error), "a full ownership array parses");
+    check(board.hasOwnership, "81 numbers are a board");
+    check(std::fabs(board.ownership[sq("e5")] - 0.75f) < 1e-6, "ownership arrives per cell");
+    check(std::fabs(board.ownership[sq("a1")] + 0.5f) < 1e-6, "the sign is kept");
+    check(std::fabs(board.ownership[sq("b2")]) < 1e-6, "a neutral cell is zero");
+}
+
 void testBrokenInput() {
     EngineAnalysisView view;
     std::string error;
@@ -277,6 +314,7 @@ int main() {
     testDistinctSymmetricCells();
     testDiagonalSymmetry();
     testAnalysisReplaces();
+    testOwnership();
     testBrokenInput();
     testMoveTokens();
     if (failures == 0) std::printf("engine view tests passed\n");

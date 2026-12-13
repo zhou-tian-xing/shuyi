@@ -350,6 +350,15 @@ trunk 被头的原地归一化覆盖、以及 `blockSum` 缺一个 `__syncthread
 SHUYINN5 的 bit 2 标记三分类头，文件末尾的辅助头张量补齐到原 19 类尺寸，以兼容现有引擎。
 从旧模型热启动时，训练器初始化三分类头并恢复其余权重。
 
+引擎侧按同一约定读这个头：`NbtftNet::load` 在 bit 2 存在时保留权重（`hasOwnership()`），
+`NbtftNet::ownership` / `CudaNbtftNet::ownership` 单独跑一次主干加这个头，按三个类别算
+`p(我方) − p(对方)` 得到每格 [−1, 1] 的期望归属，81 格之和即该局面预期的原始分差。
+它**不**挂在 `evaluate` 上：搜索从不按归属排序，把这一头塞进每次叶子评估等于为没人看的
+数字付费，而且 `evaluate` 的数值是 parity 测试钉住的基线。协议侧由 `set_ownership 0|1`
+开关（`capabilities` 报 `ownership=0|1`），打开后每个分析对象带 `ownership` 数组；
+`report` 也会带上，所以分析暂停时逐手翻棋谱同样能画。
+三分类头之前的 19 类头预测的是终局棋盘，不是归属，引擎读到它时 `hasOwnership()` 为假。
+
 以下是 2026-12-02 首次加入辅助头时的实现记录。
 
 围棋模型的 ownership 头给主干的是**稠密逐格梯度**，而且直接指向终局。数弈的对应物是

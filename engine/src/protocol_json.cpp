@@ -98,6 +98,18 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
         out << ",\"pv\":" << pvArray(analysis.pv);
     }
 
+    // Per-cell ownership, one number per square in the engine's own cell order
+    // (index = 9 * rank + file, so entry 0 is a1).  Present only when the front
+    // end asked for it and the model has the head.
+    if (analysis.hasOwnership) {
+        out << ",\"ownership\":[";
+        for (int cell = 0; cell < kCells; ++cell) {
+            if (cell) out << ',';
+            out << number(analysis.ownership[cell], 3);
+        }
+        out << ']';
+    }
+
     out << ",\"moves\":[";
     for (std::size_t i = 0; i < analysis.candidates.size(); ++i) {
         const AnalysisCandidate& candidate = analysis.candidates[i];

@@ -67,6 +67,7 @@ public:
             nn_.load(options_.nnModelPath, &loadError_);
         }
         useFasterNn_ = useNn_ && options_.nnOverride && options_.nnOverride->evaluate;
+        reportOwnership_ = options_.reportOwnership;
         resetTree();
     }
 
@@ -195,10 +196,52 @@ public:
         resetTree();
     }
 
+    // Whether the active network can say who controls each cell at the end.
+    bool canReportOwnership() const override {
+        if (!useNn_) return false;
+        if (useFasterNn_ && options_.nnOverride->hasOwnership) {
+            return options_.nnOverride->hasOwnership();
+        }
+        return false;
+    }
+
+    void setReportOwnership(bool on) override {
+        if (reportOwnership_ == on) return;
+        reportOwnership_ = on;
+        ownershipValid_ = false;
+    }
+
+    // The per-cell ownership map the analysis publishes for `position`.  Kept for
+    // the position it was computed for: `report` runs on every navigation step,
+    // and on a CPU build the extra forward is far from free.  Deliberately off the
+    // search's path -- the search never ranks a move by ownership -- so a front
+    // end that does not draw it pays nothing.
+    void ensureOwnership(const Position& position) const {
+        if (!reportOwnership_) return;
+        if (ownershipValid_ && ownershipKey_ == position.key()) return;
+        ownershipValid_ = false;
+        ownershipKey_ = position.key();
+        if (!useNn_ || !options_.nnOverride || !options_.nnOverride->ownership) return;
+        std::array<float, kCells> map{};
+        if (!options_.nnOverride->ownership(position, options_.aValue, map)) return;
+        ownershipMap_ = map;
+        ownershipValid_ = true;
+    }
+
+    // Copy the cached map into an analysis of `key`.  A map computed for another
+    // position is never attached: the only thing worse than no ownership is
+    // ownership of a different position.
+    void attachOwnership(Analysis& analysis, std::uint64_t key) const {
+        if (!ownershipValid_ || ownershipKey_ != key) return;
+        analysis.ownership = ownershipMap_;
+        analysis.hasOwnership = true;
+    }
+
     Analysis report(const Position& position) override {
         // The tree answers only for the position it is rooted at: after a rebuild
         // (`clear_board`, a jump across the record) it holds nothing about this one.
         if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) return Analysis{};
+        ensureOwnership(position);
         return snapshot();
     }
 
@@ -207,11 +250,13 @@ public:
         // them exactly makes the answer deterministic and complete: every legal
         // move gets its own margin, instead of a proof that stops at the first
         // winning line and leaves the margin unpublished.
+        ensureOwnership(position);
         if (options_.exactEndgamePlies > 0 &&
             pliesRemaining(position) <= options_.exactEndgamePlies) {
             Analysis exact = exactAnalysis(position, kExactEndgameNodes,
                                            options_.exactEndgameTimeMs);
             if (exact.valid) {
+                attachOwnership(exact, position.key());
                 // Publish it like any other snapshot: a front end learns the
                 // position from the info stream, and a search that returns without
                 // one leaves the board empty even though the answer was exact.
@@ -243,6 +288,7 @@ public:
             // is still the answer: re-solving it would be the work this branch
             // exists to avoid.
             Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot();
+            attachOwnership(held, position.key());
             if (request.onUpdate) request.onUpdate(held);
             return held;
         }
@@ -309,8 +355,10 @@ public:
         // for this position, because an extending analysis must not pay seconds for
         // the same solve on every refresh.
         if (lateExactHasScore_) {
-            if (request.onUpdate) request.onUpdate(lateExactCached_);
-            return lateExactCached_;
+            Analysis held = lateExactCached_;
+            attachOwnership(held, position.key());
+            if (request.onUpdate) request.onUpdate(held);
+            return held;
         }
         Analysis analysis = snapshot();
         const int pliesLeft = pliesRemaining(position);
@@ -322,6 +370,7 @@ public:
             if (exact.valid) {
                 lateExactCached_ = exact;
                 lateExactHasScore_ = true;
+                attachOwnership(exact, position.key());
                 if (request.onUpdate) request.onUpdate(exact);
                 return exact;
             }
@@ -1368,6 +1417,9 @@ private:
                              ? static_cast<int>(std::lround(analysis.averageScore))
                              : 0;
         analysis.pv = pvFromRoot();
+        // The positional overlay the front end asked for (if any): the network's
+        // per-cell control of this same position, not of the line.
+        attachOwnership(analysis, rootKey_);
 
         std::vector<int> order;
         for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
@@ -1505,6 +1557,13 @@ private:
     std::string loadError_;
     mutable std::mt19937_64 rng_;
     PolicyValueNet nn_;
+    // Per-cell ownership, published with an analysis only when a front end asked
+    // for it (protocol: `set_ownership`).  `ownershipKey_` is the position the
+    // cached map belongs to; a snapshot of any other position must not reuse it.
+    bool reportOwnership_ = false;
+    mutable std::array<float, kCells> ownershipMap_{};
+    mutable bool ownershipValid_ = false;
+    mutable std::uint64_t ownershipKey_ = 0;
 
     // SoA node arrays.
     std::vector<Move> nodeMove_;

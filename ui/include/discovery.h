@@ -15,6 +15,10 @@ struct EngineProbe {
     std::string backend;   // "cuda" or "cpu"
     std::string proto;     // protocol major version, "" when it did not answer
     bool visitBudget = false;
+    // `capabilities` carries `ownership=0|1`: the key means the engine knows
+    // `set_ownership`, the value that the model it loaded has the 3-class head.
+    bool ownershipCommand = false;
+    bool ownershipHead = false;
     std::string raw;       // the whole capabilities line
 };
 

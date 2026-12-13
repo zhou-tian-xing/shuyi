@@ -273,7 +273,7 @@ void ProtocolSession::handle(const std::string& raw) {
                        "protocol_version name version list_commands capabilities boardsize "
                        "ruleset clear_board play genmove analyze report stop set_engine set_backend "
                        "set_model set_visits set_time set_a set_score_search set_score_puct "
-                       "bench selfplay quit");
+                       "set_ownership bench selfplay quit");
     }
     if (command == "capabilities") return cmdCapabilities();
     if (command == "quit") {
@@ -453,6 +453,15 @@ void ProtocolSession::handle(const std::string& raw) {
         options_.timeLimitMs = ms;
         return respond(true, std::to_string(ms));
     }
+    if (command == "set_ownership") {
+        // A display switch, not a search setting: it changes what an analysis
+        // publishes, never how a move is chosen, so the tree is left alone.
+        int enabled = 0;
+        if (!(input >> enabled)) return respond(false, "usage: set_ownership <0|1>");
+        options_.reportOwnership = enabled != 0;
+        if (engine_) engine_->setReportOwnership(options_.reportOwnership);
+        return respond(true, options_.reportOwnership ? "on" : "off");
+    }
     if (command == "set_a") {
         double value = 0.0;
         if (!(input >> value) || !std::isfinite(value)) return respond(false, "usage: set_a <value>");
@@ -608,6 +617,7 @@ void ProtocolSession::cmdCapabilities() {
     out << "engine=shuyi_engine proto=" << kProtocolVersion << " cuda=" << (cuda ? 1 : 0)
         << " backend=" << backendUsed_ << " rulesets=classic,blocking,nopass visits=1 stream=1 json=1"
         << " report=1 model=" << (model ? 1 : 0) << " a_input=" << (aInput_ ? 1 : 0)
+        << " ownership=" << (engine_ && engine_->canReportOwnership() ? 1 : 0)
         << " utility=" << utility
         << " score_search=" << (options_.searchUtility == EngineOptions::SearchUtility::Score ? 1 : 0)
         << " score_puct=" << options_.scorePuct

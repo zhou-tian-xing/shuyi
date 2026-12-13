@@ -5,14 +5,19 @@
 //
 // positions.txt: "<count>", then per position inputPlanes*81 floats followed by
 // globals floats, whitespace separated.  Output: one line per position,
-// "<value> <expectedScore> <729 policy logits>".
+// "<value> <expectedScore> <729 policy logits> <81 ownership values>".
 //
 // The planes come from the file rather than from a Position on purpose: what has
 // to agree byte for byte is the network (convolutions, attention, pooling), and
 // feeding features in keeps a rules bug from being reported as a network bug.
 // Feature construction is covered by the existing CPU/CUDA parity path.
+//
+// Ownership comes from its own entry point (`NbtftNet::ownership`), which runs the
+// trunk again: it is not part of `evaluate` because the search never ranks a move
+// by it.  A model without the head prints 81 zeros.
 #include "shuyi/nn_v5.h"
 
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -44,6 +49,7 @@ int main(int argc, char** argv) {
     const int globals = net.globalFeatures();
     std::vector<float> features(static_cast<std::size_t>(planes) * shuyi::kCells);
     std::vector<float> globalsValue(static_cast<std::size_t>(globals));
+    std::array<float, shuyi::kCells> ownership{};
     std::cout << std::setprecision(9);
     for (int i = 0; i < count; ++i) {
         for (float& value : features) {
@@ -61,6 +67,12 @@ int main(int argc, char** argv) {
         const shuyi::NbtftOutput out = net.evaluate(features.data(), globalsValue.data());
         std::cout << out.value << ' ' << out.expectedScore;
         for (float value : out.policy) std::cout << ' ' << value;
+        ownership.fill(0.0f);
+        if (net.hasOwnership() && !net.ownership(features.data(), globalsValue.data(), ownership)) {
+            std::cerr << "ownership failed for position " << i << "\n";
+            return 1;
+        }
+        for (float value : ownership) std::cout << ' ' << value;
         std::cout << '\n';
     }
     return 0;

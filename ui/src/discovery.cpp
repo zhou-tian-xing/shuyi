@@ -120,5 +120,10 @@ EngineProbe probeEngine(const std::wstring& path) {
     info.backend = reply.find("cuda=1") != std::string::npos ? "cuda" : "cpu";
     info.visitBudget = reply.find("visits=1") != std::string::npos;
     info.proto = field("proto=");
+    // The key is the command, the value is the model: an engine old enough to
+    // predate both has neither, and one with a model that has no head answers
+    // ownership=0 rather than leaving the key out.
+    info.ownershipCommand = reply.find("ownership=") != std::string::npos;
+    info.ownershipHead = field("ownership=") == "1";
     return info;
 }

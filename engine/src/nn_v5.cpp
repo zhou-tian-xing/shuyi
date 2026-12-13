@@ -31,6 +31,10 @@ constexpr std::uint32_t kVersionFivePool = 5;
 constexpr int kValuePoolsFive = 5;
 constexpr std::uint32_t kFlagScoreHead = 1u << 0;
 constexpr std::uint32_t kFlagOwnership = 1u << 1;
+// The ownership head behind kFlagOwnership is the 3-class one (opponent /
+// neutral / mover, `Position::evaluateCell`'s control).  Without it the head is
+// the older 19-class final board, which says nothing about ownership.
+constexpr std::uint32_t kFlagTerritory = 1u << 2;
 constexpr std::uint8_t kKindNbt = 0;
 // A bottleneck whose forward keeps the bottleneck activation as an inner
 // residual.  The weights are the same four convolutions as kKindNbt (their
@@ -49,7 +53,6 @@ constexpr int kRelWidth = 17;   // 9 rows + 9 rows - 1
 constexpr int kPolicyChannelsV5 = 64;
 constexpr int kValueChannelsV5 = 128;
 constexpr int kValueHiddenV5 = 128;
-constexpr int kOwnClassesV5 = 19;
 constexpr int kStemKernelMax = 9;
 
 constexpr int kPlane = kCells;
@@ -145,6 +148,11 @@ void NbtftNet::clear() {
     attn_.clear();
     nbtIndex_.clear();
     attnIndex_.clear();
+    hasOwnership_ = false;
+    ownScale_.clear();
+    ownBias_.clear();
+    ownW_.clear();
+    ownB_.clear();
     loaded_ = false;
     modelName_.clear();
 }
@@ -326,14 +334,14 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(valueScoreW_, H);
     readFloats(valueScoreB_, 1);
     if (flags & kFlagOwnership) {
-        // Training-only head: read it so every later offset stays honest, then
-        // drop it.  The search never evaluates it -- the dense per-cell gradient
-        // is a training signal, not an output the engine has any use for.
-        std::vector<float> discard;
-        readFloats(discard, C);                  // folded BatchNorm scale
-        readFloats(discard, C);                  // folded BatchNorm bias
-        readFloats(discard, static_cast<std::size_t>(kOwnClassesV5) * C);
-        readFloats(discard, kOwnClassesV5);
+        // The file always stores kOwnFileRows rows per cell.  A 3-class head is
+        // padded with zero rows to that length (training/arch_nbtft.py,
+        // `v5_tensors`), so the offset after the head is the same for both.
+        hasOwnership_ = (flags & kFlagTerritory) != 0;
+        readFloats(ownScale_, C);
+        readFloats(ownBias_, C);
+        readFloats(ownW_, static_cast<std::size_t>(kOwnFileRows) * C);
+        readFloats(ownB_, kOwnFileRows);
     }
     if (!ok) {
         clear();
@@ -395,6 +403,9 @@ NbtftWeights NbtftNet::weights() const {
     out.valFc1W = valueFc1W_; out.valFc1B = valueFc1B_;
     out.valOutW = valueOutW_; out.valOutB = valueOutB_;
     out.valScoreW = valueScoreW_; out.valScoreB = valueScoreB_;
+    out.hasOwnership = hasOwnership_;
+    out.ownScale = ownScale_; out.ownBias = ownBias_;
+    out.ownW = ownW_; out.ownB = ownB_;
     return out;
 }
 
@@ -758,6 +769,61 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     return out;
 }
 
+bool NbtftNet::ownership(const float* planes, const float* globals,
+                         std::array<float, kCells>& out) const {
+    if (!loaded_ || !hasOwnership_) return false;
+    std::lock_guard<std::mutex> lock(evalMutex_);
+    return ownershipLocked(planes, globals, out);
+}
+
+bool NbtftNet::ownershipLocked(const float* planes, const float* globals,
+                               std::array<float, kCells>& out) const {
+    NbtftScratch& s = scratch_;
+    const int C = channels_;
+    s.trunk.resize(static_cast<std::size_t>(C) * kPlane);
+    trunkFeaturesLocked(planes, globals, s.trunk.data());
+    // The head normalises the trunk with its own folded BatchNorm and applies
+    // Mish, exactly as the policy and value heads do.
+    s.b.resize(static_cast<std::size_t>(C) * kPlane);
+    for (int c = 0; c < C; ++c) {
+        const float* src = s.trunk.data() + static_cast<std::size_t>(c) * kPlane;
+        float* dst = s.b.data() + static_cast<std::size_t>(c) * kPlane;
+        const float scale = ownScale_[c], bias = ownBias_[c];
+        for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
+    }
+    // One class row per cell, then the three that carry meaning.  The padded
+    // rows are zero weights and a zero bias, so they are not part of the softmax.
+    s.ownLogits.resize(static_cast<std::size_t>(kOwnFileRows) * kPlane);
+    conv1x1(s.b.data(), C, kOwnFileRows, ownW_.data(), ownB_.data(), s.ownLogits.data());
+    for (int cell = 0; cell < kPlane; ++cell) {
+        const float theirs = s.ownLogits[static_cast<std::size_t>(0) * kPlane + cell];
+        const float neutral = s.ownLogits[static_cast<std::size_t>(1) * kPlane + cell];
+        const float mine = s.ownLogits[static_cast<std::size_t>(2) * kPlane + cell];
+        const float peak = std::max(mine, std::max(theirs, neutral));
+        const float eMine = std::exp(mine - peak);
+        const float eNeutral = std::exp(neutral - peak);
+        const float eTheirs = std::exp(theirs - peak);
+        out[cell] = (eMine - eTheirs) / (eMine + eNeutral + eTheirs);
+    }
+    return true;
+}
+
+bool NbtftNet::ownership(const Position& position, double aValue,
+                         std::array<float, kCells>& out) const {
+    if (!loaded_ || !hasOwnership_) return false;
+    std::array<std::int8_t, kCells> board{};
+    for (int cell = 0; cell < kCells; ++cell) {
+        board[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
+    }
+    std::lock_guard<std::mutex> lock(evalMutex_);
+    NbtftScratch& s = scratch_;
+    s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
+    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data());
+    s.globals.resize(static_cast<std::size_t>(globals_));
+    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
+    return ownershipLocked(s.planes.data(), s.globals.data(), out);
+}
+
 std::shared_ptr<NnOverride> nbtftOverride(const std::string& path, std::string* error) {
     // Peek at the magic before loading: "this file is not v5" is not an error,
     // it just means the caller keeps using PolicyValueNet.
@@ -777,6 +843,13 @@ std::shared_ptr<NnOverride> nbtftOverride(const std::string& path, std::string* 
     auto hook = std::make_shared<NnOverride>();
     hook->evaluate = [net](const Position& position, double aValue) {
         return net->evaluate(position, aValue);
+    };
+    // Ownership rides on the same seam but not on the same call: the search never
+    // asks for it unless a front end draws it (see NnOverride::ownership).
+    hook->hasOwnership = [net] { return net->hasOwnership(); };
+    hook->ownership = [net](const Position& position, double aValue,
+                            std::array<float, kCells>& out) {
+        return net->ownership(position, aValue, out);
     };
     // v5 always carries a score head, and it reads A: the two flags the search
     // asks about are constants for this architecture, not load-dependent.

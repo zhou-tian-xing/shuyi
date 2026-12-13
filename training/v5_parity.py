@@ -53,7 +53,8 @@ def run_engine(runner, model, positions):
     rows = []
     for line in result.stdout.strip().splitlines():
         values = [float(item) for item in line.split()]
-        rows.append((values[0], values[1], values[2:]))
+        rows.append((values[0], values[1], values[2:2 + arch.POLICY],
+                     values[2 + arch.POLICY:]))
     return rows
 
 
@@ -100,7 +101,14 @@ def main(argv=None):
     features, globals_value = write_positions(positions_path, args.positions,
                                               net.stem_conv.in_channels, net.stem_global.in_features)
     with torch.no_grad():
-        logits, value, score = net(features, globals_value)[:3]
+        logits, value, score, own_logits = net(features, globals_value)[:4]
+    # The engine reports ownership as p(mover controls) - p(opponent controls),
+    # the three classes the head was trained on.  A file without that head prints
+    # zeros and is not compared.
+    has_ownership = own_logits.shape[1] == arch.OWN_CLASSES
+    if has_ownership:
+        probabilities = torch.softmax(own_logits, dim=1)
+        expected = (probabilities[:, 2] - probabilities[:, 0]).reshape(args.positions, -1)
 
     rows = run_engine(args.runner, model_path, positions_path)
     if len(rows) != args.positions:
@@ -109,21 +117,31 @@ def main(argv=None):
     worst_policy = 0.0
     worst_value = 0.0
     worst_score = 0.0
-    for index, (engine_value, engine_score, engine_policy) in enumerate(rows):
+    worst_ownership = 0.0
+    for index, (engine_value, engine_score, engine_policy, engine_ownership) in enumerate(rows):
         policy = torch.tensor(engine_policy, dtype=torch.float32)
         if policy.numel() != arch.POLICY:
             raise SystemExit(f"position {index}: {policy.numel()} logits, expected {arch.POLICY}")
         worst_policy = max(worst_policy, float((policy - logits[index]).abs().max()))
         worst_value = max(worst_value, abs(engine_value - float(value[index])))
         worst_score = max(worst_score, abs(engine_score - float(score[index]) * 30.0))
+        if has_ownership:
+            if len(engine_ownership) != arch.CELLS:
+                raise SystemExit(f"position {index}: {len(engine_ownership)} ownership values, "
+                                 f"expected {arch.CELLS}")
+            mine = torch.tensor(engine_ownership, dtype=torch.float32)
+            worst_ownership = max(worst_ownership, float((mine - expected[index]).abs().max()))
 
     print(f"model   {model_path} ({model_path.stat().st_size} bytes, "
           f"{arch.layer_count(net)} layers)")
     print(f"runner  {args.runner}")
-    print(f"{'positions':>10s} {'policy':>12s} {'value':>12s} {'score(points)':>14s}")
-    print(f"{args.positions:10d} {worst_policy:12.3e} {worst_value:12.3e} {worst_score:14.3e}")
+    print(f"{'positions':>10s} {'policy':>12s} {'value':>12s} {'score(points)':>14s} "
+          f"{'ownership':>12s}")
+    print(f"{args.positions:10d} {worst_policy:12.3e} {worst_value:12.3e} {worst_score:14.3e} "
+          f"{worst_ownership:12.3e}")
     over = [name for name, worst in (("policy", worst_policy), ("value", worst_value),
-                                     ("score", worst_score)) if worst > args.tol]
+                                     ("score", worst_score), ("ownership", worst_ownership))
+            if worst > args.tol]
     if over:
         print(f"FAIL: {', '.join(over)} over {args.tol:g}", file=sys.stderr)
         return 1

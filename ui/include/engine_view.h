@@ -60,6 +60,12 @@ struct EngineAnalysisView {
     std::vector<AnalysisCandidateView> candidates;
     std::array<CellAnalysisView, kCells> cells{};
     std::array<bool, kCells> hasCell{};
+    // Per-cell ownership, one number per square in the engine's cell order:
+    // +1 where the side to move is expected to control the cell at the end (the
+    // cell is worth a point to it), -1 where the opponent is.  The window paints
+    // it as a background; a position the engine did not send a map for has none.
+    std::array<float, kCells> ownership{};
+    bool hasOwnership = false;
 };
 
 std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Position& position);

@@ -36,6 +36,15 @@ public:
     void evaluate(const float* x, const float* globals, int batch, float* logitsOut,
                   float* valueOut, float* scoreOut);
 
+    // Per-cell ownership: ownershipOut holds batch * 81 floats, +1 where the side
+    // to move is expected to control the cell at the end and -1 where the
+    // opponent is.  Returns false (and writes nothing) when the file has no
+    // 3-class head.  This runs the ordinary forward and then the head on the
+    // trunk it leaves behind, so `evaluate` itself keeps the shape and the cost
+    // the search was tuned against.
+    bool ownership(const float* x, const float* globals, int batch, float* ownershipOut);
+    bool hasOwnership() const;
+
     // Trunk only, for parity debugging: `out` holds batch * channels() * 81 floats.
     void trunkOutput(const float* x, const float* globals, int batch, float* out);
     // The pooled value vector z, one row of 5*valueChannels+globals per position.

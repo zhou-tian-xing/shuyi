@@ -69,6 +69,7 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         static_cast<std::size_t>(net->globalFeatures()));
     auto logits = std::make_shared<std::vector<float>>(kNbtftPolicy);
     auto board = std::make_shared<std::array<std::int8_t, kCells>>();
+    auto ownValues = std::make_shared<std::vector<float>>(kCells);
 
     auto hook = std::make_shared<NnOverride>();
     hook->evaluate = [net, planes, globals, logits, board](const Position& position,
@@ -87,6 +88,23 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         out.value = value;
         out.expectedScore = score;
         return out;
+    };
+    // Ownership is a second entry point, not a field of the call above: a front
+    // end that does not draw it never pays for the extra forward.
+    hook->hasOwnership = [net] { return net->hasOwnership(); };
+    hook->ownership = [net, planes, globals, board, ownValues](
+                          const Position& position, double aValue,
+                          std::array<float, kCells>& out) {
+        if (!net->hasOwnership()) return false;
+        for (int cell = 0; cell < kCells; ++cell) {
+            (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
+        }
+        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data());
+        buildGlobals(*board, position.ply(), position.rawScore(), aValue,
+                     net->globalFeatures(), globals->data());
+        if (!net->ownership(planes->data(), globals->data(), 1, ownValues->data())) return false;
+        for (int cell = 0; cell < kCells; ++cell) out[cell] = (*ownValues)[cell];
+        return true;
     };
     hook->hasScoreHead = [] { return true; };
     hook->aInput = [] { return true; };

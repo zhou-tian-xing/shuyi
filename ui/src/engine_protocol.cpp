@@ -190,6 +190,24 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
         }
     }
 
+    // Per-cell ownership: 81 numbers in the engine's own cell order.  A partial
+    // array is a broken engine, not a board, so it is dropped rather than
+    // half-painted.
+    const JsonValue* ownership = root.find("ownership");
+    if (ownership && ownership->isArray() && ownership->items.size() == kCells) {
+        bool complete = true;
+        for (int index = 0; index < kCells && complete; ++index) {
+            const JsonValue& value = ownership->items[static_cast<std::size_t>(index)];
+            if (!value.isNumber()) {
+                complete = false;
+                break;
+            }
+            view.ownership[static_cast<std::size_t>(index)] =
+                static_cast<float>(value.asNumber());
+        }
+        view.hasOwnership = complete;
+    }
+
     const JsonValue* moves = root.find("moves");
     if (moves && moves->isArray()) {
         for (const JsonValue& item : moves->items) {

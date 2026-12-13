@@ -62,7 +62,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `name` | `ShuyiEngine` | |
 | `version` | e.g. `0.3.0` | |
 | `list_commands` | space separated names | |
-| `capabilities` | `engine=shuyi_engine proto=2 cuda=0\|1 backend=cpu\|cuda rulesets=classic,blocking,nopass visits=1 stream=1 json=1 model=0\|1 a_input=0\|1` | probe before choosing a binary |
+| `capabilities` | `engine=shuyi_engine proto=2 cuda=0\|1 backend=cpu\|cuda rulesets=classic,blocking,nopass visits=1 stream=1 json=1 model=0\|1 a_input=0\|1 ownership=0\|1` | probe before choosing a binary |
 | `boardsize <n>` | empty | only 9 is accepted; anything else is an error |
 | `ruleset [classic\|blocking\|nopass]` | the active rule set | only before the first move; `nopass` is the product default |
 | `clear_board` | empty | resets the position and the tree |
@@ -78,6 +78,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `set_visits <n>` | `n` or `off` | default budget only; does not touch the tree |
 | `set_time <ms>` | `ms` | clock budget, used only when no visit budget applies |
 | `set_a <value>` | the value | score offset added to Red's raw score. With a v4 model it is also an input to the network: the *value* head is trained against a sampled A, so its win rate answers for this A. The *score* head is trained on the raw margin and cannot see the difference, so the search adds this offset to its prediction before publishing `score` |
+| `set_ownership <0\|1>` | `on` / `off` | publish per-cell ownership with every analysis object (see `ownership`). A display switch, not a search setting: it changes what an analysis says, never how a move is chosen, so the tree is kept |
 | `bench [visits]` | `visits=… time_ms=… visits_per_second=…` | throughput probe |
 | `selfplay <games> [visits]` | `games=… red=… black=… draw=…` | sanity check of a model |
 | `quit` | empty, then exit | |
@@ -146,6 +147,7 @@ cannot be read); a front end must keep whatever numbers it already had.
   "best": "e5:3",
   "elapsed_ms": 412,
   "pv": ["e5:3", "d4:1"],
+  "ownership": [0.82, -0.35, 0.0, ...],
   "moves": [
     {"move": "e5:3", "winrate": 0.5312, "visits": 210, "score": 1.234}
   ],
@@ -177,6 +179,15 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move has no subtree |
+| `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score (`score` minus the A term) |
+
+`ownership` is a *position* property, not a move property: it comes from the
+network's per-cell head, evaluated on the position the analysis describes, and it
+does not move when the search changes its mind. It is sent only when the front
+end turned `set_ownership` on and the loaded network carries the head
+(`capabilities` reports `ownership=1`); a front end must read a missing field as
+"no map", never as a board of zeros. Asking for it costs the engine one more
+forward per reported position, which is why it is a switch rather than a default.
 
 `cells[].pv` is what a front end shows when the user points at a mark: each step
 follows the move the engine ranks first, and that ranking is one rule for the

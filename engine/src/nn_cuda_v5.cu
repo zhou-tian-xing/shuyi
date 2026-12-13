@@ -467,6 +467,25 @@ __global__ void digitBiasKernel(const float* __restrict__ perCell, const float* 
 
 } // namespace
 
+// Ownership: the head's three classes per cell are channel-major ([class][cell]),
+// so one thread reads them with a stride of `cells` and writes the expected
+// score of that cell.  Class 0 is the opponent, 1 neutral, 2 the side to move;
+// the padded rows the file carries are zero weights and take no part.
+__global__ void ownershipValueKernel(const float* __restrict__ logits,
+                                     float* __restrict__ out, long long cells) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < cells;
+         i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const float theirs = logits[i];
+        const float neutral = logits[cells + i];
+        const float mine = logits[2 * cells + i];
+        const float peak = fmaxf(mine, fmaxf(theirs, neutral));
+        const float eMine = expf(mine - peak);
+        const float eNeutral = expf(neutral - peak);
+        const float eTheirs = expf(theirs - peak);
+        out[i] = (eMine - eTheirs) / (eMine + eNeutral + eTheirs);
+    }
+}
+
 struct CudaNbtftNet::Impl {
     cublasHandle_t blas = nullptr;
     cudaStream_t stream = nullptr;
@@ -510,6 +529,11 @@ struct CudaNbtftNet::Impl {
     float *dValZnScale = nullptr, *dValZnBias = nullptr;
     float *dValFc1W = nullptr, *dValFc1B = nullptr;
     float *dValOutW = nullptr, *dValOutB = nullptr, *dValScoreW = nullptr, *dValScoreB = nullptr;
+    // Ownership head (3 classes stored in kOwnFileRows rows).
+    float *dOwnScale = nullptr, *dOwnBias = nullptr, *dOwnW = nullptr, *dOwnB = nullptr;
+    float* dOwnCell = nullptr;    // [kOwnFileRows * n]
+    float* dOwnValue = nullptr;   // [n]
+    float* hOwnValue = nullptr;   // [batch * 81]
 
     int batch = 0;
     long long n = 0;
@@ -643,11 +667,19 @@ void CudaNbtftNet::Impl::release() {
     pushUnique(seen, dLogits);
     pushUnique(seen, dValue);
     pushUnique(seen, dScore);
+    pushUnique(seen, dOwnScale);
+    pushUnique(seen, dOwnBias);
+    pushUnique(seen, dOwnW);
+    pushUnique(seen, dOwnB);
+    pushUnique(seen, dOwnCell);
+    pushUnique(seen, dOwnValue);
     for (void* p : seen) cudaFree(p);
     delete[] hLogits;
     delete[] hValue;
     delete[] hScore;
+    delete[] hOwnValue;
     hLogits = hValue = hScore = nullptr;
+    hOwnValue = nullptr;
     batch = 0;
 }
 
@@ -666,7 +698,8 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
     std::vector<void*> old;
     float* scratch[] = {dIn, dGlobalsT, dProj, dA, dB, dC, dD, dWide, dCol, dTok, dTok2,
                         dQ, dK, dV, dQh, dKh, dVh, dScores, dAtt, dPerCell, dMass,
-                        dValueMap, dZ, dHidden, dLogits, dValue, dScore, dMid};
+                        dValueMap, dZ, dHidden, dLogits, dValue, dScore, dMid, dOwnCell,
+                        dOwnValue};
     for (float* p : scratch) {
         if (p) old.push_back(p);
     }
@@ -675,9 +708,11 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
     dTok = dTok2 = dQ = dK = dV = dQh = dKh = dVh = dScores = dAtt = nullptr;
     dPerCell = dMass = dValueMap = dZ = dHidden = dLogits = dValue = dScore = nullptr;
     dMid = nullptr;
+    dOwnCell = dOwnValue = nullptr;
     delete[] hLogits;
     delete[] hValue;
     delete[] hScore;
+    delete[] hOwnValue;
 
     batch = batch_;
     n = static_cast<long long>(batch) * kCells;
@@ -711,11 +746,14 @@ bool CudaNbtftNet::Impl::allocateFor(int batch_, std::string* error) {
                            (w.valuePools * kValueChannels + globals)) &&
               alloc(&dHidden, static_cast<long long>(batch) * kValueHidden) &&
               alloc(&dLogits, static_cast<long long>(batch) * 729) &&
-              alloc(&dValue, batch) && alloc(&dScore, batch);
+              alloc(&dValue, batch) && alloc(&dScore, batch) &&
+              alloc(&dOwnCell, static_cast<long long>(kOwnFileRows) * n) &&
+              alloc(&dOwnValue, n);
     if (!ok) return false;
     hLogits = new float[static_cast<std::size_t>(batch) * 729];
     hValue = new float[batch];
     hScore = new float[batch];
+    hOwnValue = new float[static_cast<std::size_t>(batch) * kCells];
     return true;
 }
 
@@ -1036,7 +1074,49 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) {
     d.dValOutB = toDevice(d.w.valOutB);
     d.dValScoreW = toDevice(d.w.valScoreW);
     d.dValScoreB = toDevice(d.w.valScoreB);
+    if (d.w.hasOwnership) {
+        d.dOwnScale = toDevice(d.w.ownScale);
+        d.dOwnBias = toDevice(d.w.ownBias);
+        d.dOwnW = toDevice(d.w.ownW);
+        d.dOwnB = toDevice(d.w.ownB);
+        if (!d.dOwnScale || !d.dOwnBias || !d.dOwnW || !d.dOwnB) {
+            if (error) *error = "cudaMalloc failed for the ownership head";
+            return false;
+        }
+    }
     d.ready = true;
+    return true;
+}
+
+bool CudaNbtftNet::hasOwnership() const { return impl_ && impl_->ready && impl_->w.hasOwnership; }
+
+bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, float* ownershipOut) {
+    Impl& d = *impl_;
+    if (!d.ready || batch <= 0 || !d.w.hasOwnership || !ownershipOut) return false;
+    // The ordinary forward, which leaves the trunk in dTok (it saves it there
+    // before the heads normalise dA in place), then the ownership head on that.
+    std::vector<float> logits(static_cast<std::size_t>(batch) * 729);
+    std::vector<float> value(static_cast<std::size_t>(batch));
+    std::vector<float> score(static_cast<std::size_t>(batch));
+    evaluate(x, globals, batch, logits.data(), value.data(), score.data());
+    if (!d.ready) return false;
+    const int C = d.channels;
+    const long long cells = d.n;
+    cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
+                    cudaMemcpyDeviceToDevice, d.stream);
+    affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) / kBlock),
+                       kBlock, 0, d.stream>>>(d.dA, d.dOwnScale, d.dOwnBias, C, cells);
+    d.conv(d.dA, C, kOwnFileRows, 1, d.dOwnW, d.dOwnB, d.dOwnCell, 0);
+    ownershipValueKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
+        d.dOwnCell, d.dOwnValue, cells);
+    cudaMemcpyAsync(d.hOwnValue, d.dOwnValue,
+                    static_cast<std::size_t>(batch) * kCells * sizeof(float),
+                    cudaMemcpyDeviceToHost, d.stream);
+    if (cudaStreamSynchronize(d.stream) != cudaSuccess) {
+        std::fprintf(stderr, "cuda v5 ownership failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    std::memcpy(ownershipOut, d.hOwnValue, static_cast<std::size_t>(batch) * kCells * sizeof(float));
     return true;
 }
 

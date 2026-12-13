@@ -116,6 +116,10 @@ edgePrior[]       NN 先验 / 均匀先验
   policy target、终局胜负作为 value target；GPU 版还写终局 raw score 供可选分数头使用。
   `training/train_model.py` 训练并导出 C++ 二进制权重。
 - `info` 行携带 `nn=文件名`；v3 模型报 `a_input=0`，v4 模型报 `a_input=1`。
+- 逐格 ownership 头不在搜索的评估路径上：`NbtftNet::ownership`（CUDA 是
+  `CudaNbtftNet::ownership`）单独跑一次主干加这个头，按预测的三分类（对方/中立/我方）
+  算每格 `p(我方) − p(对方)`。`set_ownership 1` 之后分析对象才带 `ownership` 数组，
+  `capabilities` 报 `ownership=0|1`；搜索本身从不按它排序。
 
 ## 6. GTP-like 协议
 

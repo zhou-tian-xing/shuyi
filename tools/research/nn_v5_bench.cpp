@@ -65,31 +65,46 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
 
     std::vector<float> cpuLogits(static_cast<std::size_t>(count) * 729);
     std::vector<float> cpuValue(count), cpuScore(count);
+    std::vector<float> cpuOwnership(static_cast<std::size_t>(count) * shuyi::kCells);
+    std::array<float, shuyi::kCells> ownershipMap{};
     for (int b = 0; b < count; ++b) {
-        const shuyi::NbtftOutput out =
-            cpu.evaluate(x.data() + static_cast<std::size_t>(b) * planeSize,
-                         g.data() + static_cast<std::size_t>(b) * globals);
+        const float* planes = x.data() + static_cast<std::size_t>(b) * planeSize;
+        const float* global = g.data() + static_cast<std::size_t>(b) * globals;
+        const shuyi::NbtftOutput out = cpu.evaluate(planes, global);
         for (int i = 0; i < 729; ++i) {
             cpuLogits[static_cast<std::size_t>(b) * 729 + i] = out.policy[i];
         }
         cpuValue[b] = out.value;
         cpuScore[b] = out.expectedScore;
+        // The ownership head is a second call, by design: the search does not rank
+        // moves by it, so it never rides on `evaluate`.
+        ownershipMap.fill(0.0f);
+        cpu.ownership(planes, global, ownershipMap);
+        std::copy(ownershipMap.begin(), ownershipMap.end(),
+                  cpuOwnership.begin() + static_cast<std::size_t>(b) * shuyi::kCells);
     }
     std::vector<float> gpuLogits(static_cast<std::size_t>(count) * 729);
     std::vector<float> gpuValue(count), gpuScore(count);
     gpu.evaluate(x.data(), g.data(), count, gpuLogits.data(), gpuValue.data(), gpuScore.data());
+    std::vector<float> gpuOwnership(static_cast<std::size_t>(count) * shuyi::kCells);
+    const bool hasOwnership = gpu.ownership(x.data(), g.data(), count, gpuOwnership.data());
+    if (!hasOwnership) gpuOwnership = cpuOwnership;   // nothing to compare
 
-    float policyDiff = 0.0f, valueDiff = 0.0f, scoreDiff = 0.0f;
+    float policyDiff = 0.0f, valueDiff = 0.0f, scoreDiff = 0.0f, ownershipDiff = 0.0f;
     for (std::size_t i = 0; i < cpuLogits.size(); ++i) {
         policyDiff = std::max(policyDiff, std::fabs(cpuLogits[i] - gpuLogits[i]));
+    }
+    for (std::size_t i = 0; i < cpuOwnership.size(); ++i) {
+        ownershipDiff = std::max(ownershipDiff, std::fabs(cpuOwnership[i] - gpuOwnership[i]));
     }
     for (int i = 0; i < count; ++i) {
         valueDiff = std::max(valueDiff, std::fabs(cpuValue[i] - gpuValue[i]));
         scoreDiff = std::max(scoreDiff, std::fabs(cpuScore[i] - gpuScore[i]));
     }
-    std::printf("  real features: %d positions, policy %.3e value %.3e score %.3e\n", count,
-                policyDiff, valueDiff, scoreDiff);
-    const bool ok = policyDiff < 5e-2f && valueDiff < 2e-3f && scoreDiff < 2e-1f;
+    std::printf("  real features: %d positions, policy %.3e value %.3e score %.3e ownership %.3e\n",
+                count, policyDiff, valueDiff, scoreDiff, ownershipDiff);
+    const bool ok = policyDiff < 5e-2f && valueDiff < 2e-3f && scoreDiff < 2e-1f &&
+                    ownershipDiff < 2e-2f;
     std::printf("  %s\n", ok ? "ok" : "FAIL, the two disagree");
     return ok ? 0 : 1;
 }

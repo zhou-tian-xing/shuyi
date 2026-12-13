@@ -38,6 +38,7 @@ struct NbtftScratch {
     std::vector<float> mid;          // bottleneck activation kept by kind 1 [mid * kCells]
     std::vector<float> valueMap;     // [valueChannels * kCells]
     std::vector<float> cellMass;     // [kCells], format 5 heads only
+    std::vector<float> ownLogits;    // [kOwnFileRows * kCells], the ownership head
     std::vector<float> trunk;        // trunk output [channels * kCells]
     std::vector<float> planes;       // encoded input planes
     std::vector<float> globals;      // encoded global features
@@ -95,9 +96,23 @@ struct NbtftWeights {
     int valuePools = 1;
     std::vector<float> valZnScale, valZnBias;   // empty unless valuePools == 5
     std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
+    // The per-cell ownership head.  Empty when the file has none; `hasOwnership`
+    // says whether it is the 3-class one, because the older 19-class head
+    // predicted the final board rather than ownership and cannot be read as it.
+    bool hasOwnership = false;
+    std::vector<float> ownScale, ownBias;   // folded BatchNorm, [channels]
+    std::vector<float> ownW, ownB;          // [kOwnFileRows][channels] and [kOwnFileRows]
 };
 
 constexpr int kNbtftPolicy = kCells * 9;
+// Ownership classes: 0 = the opponent controls the cell at the end, 1 = neutral,
+// 2 = the side to move does.  The class minus one is the cell's terminal score
+// (core/src/position.cpp, evaluateCell), so p2 - p0 is the cell's expected score.
+constexpr int kOwnClasses = 3;
+// Rows the file stores per cell.  A 3-class head is padded with zero rows to the
+// length the 19-class head had, so the tail of every SHUYINN5 file is the same
+// size and an engine that reads it as 19 classes stays in sync.
+constexpr int kOwnFileRows = 19;
 
 struct NbtftOutput {
     std::array<float, kNbtftPolicy> policy{};
@@ -162,10 +177,30 @@ public:
     // returns the search's NnOutput.  This is what the MCTS sees.
     NnOutput evaluate(const Position& position, double aValue) const;
 
+    // Per-cell ownership of one position, from the 3-class head: +1 where the
+    // side to move is expected to control the cell at the end (the cell is worth
+    // a point to it), -1 where the opponent is, 0 where it is neutral.  The 81
+    // values sum to the position's expected final score in points, from the side
+    // to move and before the A term.
+    //
+    // A separate entry point from `evaluate` on purpose: the search never ranks a
+    // move by ownership, so this must not cost every leaf an extra head, and the
+    // forward the parity test pins stays byte for byte the same.  It does run the
+    // trunk again, which is the whole cost of the call.
+    // Returns false when the file has no 3-class head (an older model, or one
+    // trained before ownership became terminal control).
+    bool ownership(const float* planes, const float* globals,
+                   std::array<float, kCells>& out) const;
+    bool ownership(const Position& position, double aValue,
+                   std::array<float, kCells>& out) const;
+    bool hasOwnership() const { return hasOwnership_; }
+
 private:
     bool loadHeader(std::string* error);
     void clear();
     NbtftOutput evaluateLocked(const float* planes, const float* globals) const;
+    bool ownershipLocked(const float* planes, const float* globals,
+                         std::array<float, kCells>& out) const;
     void trunkFeaturesLocked(const float* planes, const float* globals, float* out) const;
 
     int channels_ = 256;
@@ -198,6 +233,8 @@ private:
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;
     std::vector<float> valueScoreW_, valueScoreB_;
+    bool hasOwnership_ = false;
+    std::vector<float> ownScale_, ownBias_, ownW_, ownB_;
     mutable std::mutex evalMutex_;
     mutable NbtftScratch scratch_;
     bool loaded_ = false;

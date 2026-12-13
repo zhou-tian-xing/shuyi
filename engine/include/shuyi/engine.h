@@ -26,6 +26,14 @@ struct NnOverride {
     std::function<NnOutput(const Position&, double aValue)> evaluate;
     std::function<bool()> hasScoreHead;
     std::function<bool()> aInput;
+    // Per-cell ownership of a position, when the active model has the 3-class
+    // head: +1 where the side to move is expected to control the cell at the end,
+    // -1 where the opponent is.  A front end that draws it asks the search for it
+    // (`Engine::setReportOwnership`); the search never ranks a move by it, and
+    // computing it costs one more forward, so a caller that does not want it must
+    // not pay for it.
+    std::function<bool(const Position&, double aValue, std::array<float, kCells>&)> ownership;
+    std::function<bool()> hasOwnership;
     // The v5 trunk loads without a PolicyValueNet behind it, so the two facts
     // the search used to read off that object have to come from the hook.
     // Optional: the CUDA backend leaves them empty and keeps using the loaded
@@ -144,6 +152,8 @@ struct EngineOptions {
     double aValue = 1.0;
     std::string nnModelPath;
     std::shared_ptr<NnOverride> nnOverride;
+    // Publish per-cell ownership with every analysis (protocol: `set_ownership`).
+    bool reportOwnership = false;
 };
 
 struct AnalysisCandidate {
@@ -204,6 +214,14 @@ struct Analysis {
     std::string pv;
     std::vector<AnalysisCandidate> candidates;
     std::vector<CellAnalysis> cells;
+    // Per-cell expected ownership from the network's 3-class head, side-to-move
+    // perspective: +1 where the side to move is expected to control the cell at
+    // the end (the cell is worth a point to it), -1 where the opponent is, 0
+    // where it is neutral.  The 81 values sum to the expected final score in
+    // points, before the A term.  Only filled when the front end asked for it
+    // (`Engine::setReportOwnership`) and the model carries the head.
+    std::array<float, kCells> ownership{};
+    bool hasOwnership = false;
 };
 
 struct SearchRequest {
@@ -251,6 +269,15 @@ public:
     // ask for -- and on a tree below the number it was handed, one it cannot
     // distinguish from "there is nothing here".
     virtual Analysis report(const Position&) { return Analysis{}; }
+
+    // Whether the active network carries the 3-class ownership head, so an
+    // analysis can publish `ownership` at all.  A front end greys the control out
+    // when it is false instead of offering a switch that does nothing.
+    virtual bool canReportOwnership() const { return false; }
+    // Turn per-cell ownership on for every analysis this engine publishes.
+    // Off by default, because it costs one extra network forward per reported
+    // position and most front ends never draw it.
+    virtual void setReportOwnership(bool) {}
 
     Move genmove(const Position& position, const SearchRequest& request);
 };
