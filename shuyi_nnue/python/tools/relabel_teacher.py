@@ -22,8 +22,8 @@ The blend follows Rapfi's 75/25 rule: the teacher carries a systematic view of
 the position, the final total carries the ground truth of how it actually ended.
 
     python shuyi_nnue/python/tools/relabel_teacher.py --data \
-        shuyi_nnue/runs/corpus_gen0*.npz --positions 400000 --out \
-        shuyi_nnue/runs/corpus_teacher400k.npz
+        build/shuyi_nnue/runs/corpus_gen0*.npz --positions 400000 --out \
+        build/shuyi_nnue/runs/corpus_teacher400k.npz
 """
 
 from __future__ import annotations

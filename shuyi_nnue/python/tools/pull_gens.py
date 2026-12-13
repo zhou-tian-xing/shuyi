@@ -29,7 +29,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
-RUNS = REPO / "shuyi_nnue/runs"
+RUNS = REPO / "build/shuyi_nnue/runs"
 SHARDS = RUNS / "shards"
 REMOTE = "/root/shuyi/runs/training/tf2-b12c336nbt2-nopass-20261208"
 

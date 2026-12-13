@@ -123,6 +123,11 @@ def load_weights_into(model, path: str) -> None:
         model.v3.bias.copy_(torch.tensor([arrays.v_b3]))
         model.v4.weight.copy_(torch.from_numpy(arrays.v_w4).reshape(1, -1))
         model.v4.bias.copy_(torch.tensor([arrays.v_b4]))
+        if getattr(model, "cell_id_dim", 0) and arrays.cell_id is not None:
+            model.cell_id.copy_(torch.from_numpy(
+                arrays.cell_id.astype(np.float32) / export.POLICY_SCALE))
+            model.cell_key.weight.copy_(torch.from_numpy(arrays.cell_key.astype(np.float32)))
+            model.cell_key.bias.copy_(torch.zeros(model.cell_id_dim))
 
 
 def main() -> int:
@@ -136,6 +141,9 @@ def main() -> int:
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--codebook-decay", type=float, default=2e-6)
     parser.add_argument("--value-weight", type=float, default=0.05)
+    parser.add_argument("--policy-weight", type=float, default=1.0,
+                        help="0 trains the value/win heads alone, leaving the policy "
+                             "where it is (used when only the score target changed)")
     parser.add_argument("--score-field", default="score",
                         help="corpus field holding the score target in points "
                              "('score', or 'score_teacher' from relabel_teacher.py)")
@@ -283,7 +291,7 @@ def main() -> int:
             target_top = ti[:, 0]
         value = F.mse_loss(out["score"], score_target[batch].to(device))
         win = F.binary_cross_entropy_with_logits(out["win"], win_target[batch].to(device))
-        total = policy + args.value_weight * value + args.win_weight * win
+        total = args.policy_weight * policy + args.value_weight * value + args.win_weight * win
         with torch.no_grad():
             top5 = torch.topk(masked, 5, dim=1).indices
             top1_hit = (torch.argmax(masked, dim=1) == target_top).float().mean()

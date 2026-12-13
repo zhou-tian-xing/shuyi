@@ -10,9 +10,9 @@
 ## 快速开始
 
 ```bat
-cmake -S shuyi_nnue -B shuyi_nnue/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build shuyi_nnue/build -j 8
-ctest --test-dir shuyi_nnue/build --output-on-failure
+cmake -S shuyi_nnue -B build/shuyi_nnue -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/shuyi_nnue -j 8
+ctest --test-dir build/shuyi_nnue --output-on-failure
 
 :: 吞吐
 shuyi_nnue\build\nnue_bench.exe --random-net --depth 5 --games 6
@@ -56,13 +56,13 @@ runs/           本地产物（语料、模型、日志），不入库
 
 ## 引擎（协议 v2）
 
-`shuyi_nnue/build/shuyi_nnue_engine.exe` 说同一份 `protocol/ENGINE_PROTOCOL.md`：
+`build/shuyi_nnue/shuyi_nnue_engine.exe` 说同一份 `protocol/ENGINE_PROTOCOL.md`：
 `genmove` / `play` / `analyze` / `report` / `set_model` / `set_visits`（节点数）/ `set_a` 等，
 可以直接被界面或 `training/arena.py` 驱动。对局工具（两侧不同预算 + 每步耗时）：
 
 ```bat
 python shuyi_nnue\python	ools\match_engines.py ^
-  --a nnue --a-exe shuyi_nnueuild\shuyi_nnue_engine.exe --a-model m.bin --a-nodes 200000 ^
+  --a nnue --a-exe build\shuyi_nnue\shuyi_nnue_engine.exe --a-model m.bin --a-nodes 200000 ^
   --b mcts_nn --b-exe build\shuyi_engine.exe --b-model models4c32-s42012-d595499.bin --b-visits 512 ^
   --games 20
 ```

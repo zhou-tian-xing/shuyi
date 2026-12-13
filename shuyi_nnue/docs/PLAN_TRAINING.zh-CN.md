@@ -64,7 +64,7 @@
 | 数据 | 300 局随机对局，教师批量标注，**14,987 局面**（10.9 MB npz） |
 | 训练 | 8 epoch，batch 256，AdamW，MX350，**16 s** |
 | 结果 | val policy 5.41（均匀 = 6.59），**top1 6.3%、top5 24%**；score MSE 7.2（RMSE 2.7 分） |
-| 产出 | `shuyi_nnue/runs/student_smoke.bin`（10.9 MiB），C++ 侧可加载、可搜索 |
+| 产出 | `build/shuyi_nnue/runs/student_smoke.bin`（10.9 MiB），C++ 侧可加载、可搜索 |
 | 结论 | 管线通了（训练→导出→C++ 求值→搜索→对拍）；**这个模型没有任何棋力**，距离可用还差约 100× 数据 |
 
 T0 的另一个结论：随机对局产生的位置分布太偏（大量"已经下崩"的局面），教师的策略在这些

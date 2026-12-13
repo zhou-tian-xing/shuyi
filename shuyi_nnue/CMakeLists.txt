@@ -1,10 +1,12 @@
 # shuyi_nnue: the pattern-codebook NNUE evaluator and its depth-first searcher.
 #
-# This tree builds on its own and links only `shuyi_core` (the rules):
+# Every build of this tree writes *only* under its own binary directory, which is
+# `build/shuyi_nnue` whether it is configured on its own or pulled in by the
+# umbrella build.  Artifacts (models, corpora, logs) live in `build/shuyi_nnue/runs`.
 #
-#   cmake -S shuyi_nnue -B build-nnue -G Ninja -DCMAKE_BUILD_TYPE=Release
-#   cmake --build build-nnue -j 8
-#   ctest --test-dir build-nnue --output-on-failure
+#   cmake -S shuyi_nnue -B build/shuyi_nnue -G Ninja -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build/shuyi_nnue -j 8
+#   ctest --test-dir build/shuyi_nnue --output-on-failure
 #
 # It is also added to the umbrella build through the SHUYI_BUILD_NNUE option.
 cmake_minimum_required(VERSION 3.20)
@@ -24,7 +26,7 @@ option(SHUYI_NNUE_NATIVE "Compile for the host CPU (-march=native / /arch:AVX2)"
 
 set(SHUYI_NNUE_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(NOT TARGET shuyi_core)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../core ${CMAKE_BINARY_DIR}/shuyi_core)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../core ${CMAKE_CURRENT_BINARY_DIR}/shuyi_core)
 endif()
 
 if(MSVC)
@@ -40,8 +42,9 @@ if(SHUYI_NNUE_NATIVE)
     endif()
 endif()
 
-# Everything lands in the build root, like the other products.
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+# Everything lands in this tree's own binary directory: `build/shuyi_nnue` in the
+# umbrella build, the -B directory when configured standalone.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
 add_library(shuyi_nnue STATIC
     src/board.cpp
@@ -92,7 +95,7 @@ if(SHUYI_NNUE_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_parity.py
                     --nnue-move $<TARGET_FILE:nnue_move>
-                    --workdir ${CMAKE_BINARY_DIR}/nnue_parity)
+                    --workdir ${CMAKE_CURRENT_BINARY_DIR}/nnue_parity)
     # The encoding itself is testable without torch or numpy being new: keep it
     # separate so a missing heavy dependency never hides an encoding regression.
     add_test(NAME shuyi_nnue_patterns

@@ -243,13 +243,13 @@ AVX2+FMA 运行时分派，单线程搜索，64 MB TT。
 ## 8. 复现命令
 
 ```bat
-cmake -S shuyi_nnue -B shuyi_nnue/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build shuyi_nnue/build -j 8
-shuyi_nnue\build\shuyi_nnue_tests.exe            :: 21 个测试
-ctest --test-dir shuyi_nnue/build --output-on-failure
+cmake -S shuyi_nnue -B build/shuyi_nnue -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/shuyi_nnue -j 8
+build\shuyi_nnue\shuyi_nnue_tests.exe            :: 21 个测试
+ctest --test-dir build/shuyi_nnue --output-on-failure
 
-shuyi_nnue\build\nnue_bench.exe --random-net --depth 5 --games 6
-shuyi_nnue\build\nnue_move.exe --model w.bin --moves "e5-5 c4-3" --depth 8 --pv
+build\shuyi_nnue\nnue_bench.exe --random-net --depth 5 --games 6
+build\shuyi_nnue\nnue_move.exe --model w.bin --moves "e5-5 c4-3" --depth 8 --pv
 ```
 
 训练侧：

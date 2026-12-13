@@ -9,7 +9,7 @@ result *and* the mean milliseconds per move, so a time-equalised comparison is
 one flag away.
 
     python shuyi_nnue/python/tools/match_engines.py \
-        --a nnue --a-exe shuyi_nnue/build/shuyi_nnue_engine.exe --a-model w.bin --a-nodes 200000 \
+        --a nnue --a-exe build/shuyi_nnue/shuyi_nnue_engine.exe --a-model w.bin --a-nodes 200000 \
         --b mcts_nn --b-exe build/shuyi_engine.exe --b-model models/b4c32-s42012-d595499.bin --b-visits 512 \
         --games 20
 
