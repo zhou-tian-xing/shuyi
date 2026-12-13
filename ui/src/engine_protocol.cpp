@@ -100,20 +100,26 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
 std::vector<int> distinctSymmetricCells(const std::vector<int>& ranked,
                                         const EngineAnalysisView& view,
                                         const Position& position) {
-    // A panel row is a *move*, and the eight isometries of an empty board make
-    // eight placements the same move: they search to the same value and teach
-    // the same thing. Printing each of them filled all four rows with one move
-    // and pushed the real second choice off the panel.
+    // A panel row is a *point*, and the isometries of a symmetric position make
+    // several points the same option: a move at one of them has an equally good
+    // move at each of the others, so printing all of them filled the panel with one
+    // choice and pushed the real second one off it.
+    //
+    // The two cells fold even when their best *numbers* differ.  The number on a row
+    // is what that cell's own search preferred, and in a symmetric position the two
+    // searches are two noisy samples of the same set of moves: one may settle on a 2
+    // and its mirror on a 3 with a single visit behind it.  Requiring the same number
+    // made the fold vanish exactly where the search is noisy -- a position with two
+    // stones on the anti-diagonal listed both f1-2 and i4-3.
     const std::uint8_t mask = position.symmetryMask();
     if (mask <= 1u) return ranked;  // identity only: nothing is equivalent
     std::vector<int> unique;
     unique.reserve(ranked.size());
     for (int index : ranked) {
-        const Move move = view.cells[index].move;
+        const int cell = view.cells[index].move.cell;
         bool duplicate = false;
         for (int kept : unique) {
-            const Move other = view.cells[kept].move;
-            if (other.number == move.number && symmetricCells(other.cell, move.cell, mask)) {
+            if (symmetricCells(view.cells[kept].move.cell, cell, mask)) {
                 duplicate = true;
                 break;
             }

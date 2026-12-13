@@ -195,6 +195,35 @@ void testDistinctSymmetricCells() {
           "an asymmetric position keeps every cell");
 }
 
+// A position whose only symmetry is a diagonal mirror: two stones on the
+// anti-diagonal (h2 and f4) leave that mirror as a symmetry, and it maps f1 to i4
+// and b2 to h8.  The two cells of a pair must be one row even though the search
+// preferred a different number at each -- that is what a symmetric position looks
+// like after a few hundred visits, and requiring the same number listed both.
+void testDiagonalSymmetry() {
+    Position position;
+    check(position.play(Move(sq("h2"), 9)), "red stone on the anti-diagonal");
+    check(position.play(Move(sq("f4"), 4)), "black stone on the anti-diagonal");
+    check((position.symmetryMask() & (1u << 7)) != 0, "the anti-diagonal mirror is a symmetry");
+    check(Position::transformCell(sq("f1"), 7) == sq("i4"), "the mirror maps f1 to i4");
+    check(Position::transformCell(sq("b2"), 7) == sq("h8"), "the mirror maps b2 to h8");
+
+    EngineAnalysisView view;
+    const int cells[] = {sq("f1"), sq("i4"), sq("i1"), sq("b2"), sq("h8")};
+    const int numbers[] = {2, 3, 1, 8, 9};
+    for (int i = 0; i < 5; ++i) {
+        view.hasCell[cells[i]] = true;
+        view.cells[cells[i]].move = Move(cells[i], numbers[i]);
+        view.cells[cells[i]].hasData = true;
+        view.cells[cells[i]].visits = 100 - i * 10;
+        view.cells[cells[i]].winrate = 0.5;
+    }
+    const std::vector<int> ranked(cells, cells + 5);
+    const auto rows = distinctSymmetricCells(ranked, view, position);
+    check(rows.size() == 3, "one row per pair and one for the mirror's fixed point");
+    check(!rows.empty() && rows.front() == sq("f1"), "the pair keeps its better-ranked cell");
+}
+
 // Visits are only comparable inside one analysis run: a run is one search tree, and
 // a run that starts after the board was rebuilt begins again from zero.  Refusing a
 // smaller snapshot across runs froze the panel on 14,000 visits while the engine
@@ -246,6 +275,7 @@ int main() {
     testRankAnalysisCells();
     testRankTiedAnalysisCells();
     testDistinctSymmetricCells();
+    testDiagonalSymmetry();
     testAnalysisReplaces();
     testBrokenInput();
     testMoveTokens();
