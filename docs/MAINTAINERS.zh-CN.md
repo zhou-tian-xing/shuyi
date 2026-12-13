@@ -19,6 +19,7 @@
 ├── data/            共享测试夹具（终局见证等）
 ├── models/          少量权重与测试夹具（shuyi_resnet_v1/v2、b4c32 系列）；发布包不带权重
 ├── runs/            训练与评测输出（不入库；布局与命名见 runs/README.md）
+├── shuyi_nnue/      NNUE：模式码本求值器 + PVS α-β 搜索 + 训练/导出/对拍（一期，独立构建）
 ├── docs/            规则、架构、评测方法、计划、历次运行报告
 ├── build/           CPU 构建目录（MinGW）
 └── build-cuda/      junction → 仓库外的 CUDA 构建树（MSVC + nvcc）
@@ -32,6 +33,7 @@
 | `engine/` | `core/` | `ui/`、`tools/`、`runs/`、Win32 |
 | `ui/` | `core/` | `engine/` 的搜索、网络、CUDA——**只能**通过协议通信 |
 | `tools/` | `core/`、`engine/` 的库 | 被产品反向依赖 |
+| `shuyi_nnue/` | `core/`（只用 `Ruleset` 枚举） | `engine/` 的搜索、`ui/`；它有自己的棋盘与搜索 |
 
 `ui/` 链接 `core/` 是允许的（界面是规则与状态的权威）；`ui/` 链接 `shuyi_search` 是禁止的，
 那等于把引擎塞进界面包。CMake 里没有这个 target 可以链，别加回去。

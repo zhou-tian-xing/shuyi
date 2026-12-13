@@ -16,6 +16,8 @@ __pycache__/
 # is the document that says what the layout is and how things are named.
 runs/*
 !runs/README.md
+# The NNUE tree keeps its corpora, models and logs next to its own code.
+shuyi_nnue/runs/
 *.log
 # Scratch output of the headless UI probes
 engine_choice.txt

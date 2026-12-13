@@ -30,6 +30,10 @@ else()
 endif()
 option(SHUYI_BUILD_UI "Build the Win32 front end" ${SHUYI_UI_DEFAULT})
 option(SHUYI_BUILD_TOOLS "Build developer tools (not part of any release)" OFF)
+# The NNUE evaluator and its depth-first search (shuyi_nnue/).  It is not part of
+# the shipped engine yet -- the MCTS-NN engine is still what the UI talks to --
+# but it builds and tests with everything else so it cannot rot.
+option(SHUYI_BUILD_NNUE "Build the NNUE searcher (shuyi_nnue)" ON)
 
 enable_testing()
 
@@ -46,6 +50,9 @@ if(SHUYI_BUILD_UI)
 endif()
 if(SHUYI_BUILD_TOOLS)
     add_subdirectory(tools)
+endif()
+if(SHUYI_BUILD_NNUE)
+    add_subdirectory(shuyi_nnue)
 endif()
 
 # The training tools have no compiled code, but their arithmetic decides whether a
