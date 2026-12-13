@@ -186,6 +186,12 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--resume", default="")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="load --resume and report the held-out metrics without "
+                             "training, so checkpoints trained on different corpora can "
+                             "be compared on one corpus")
+    parser.add_argument("--val-limit", type=int, default=8192,
+                        help="positions of the validation split to score; 0 scores all")
     parser.add_argument("--min-codebook-count", type=int, default=1,
                         help="zero codebook rows that fewer than this many positions touch")
     args = parser.parse_args()
@@ -320,6 +326,30 @@ def main() -> int:
             score_mae = (out["score"] - score_target[batch].to(device)).abs().mean()
         return total, policy, value, win, top1_hit, top5_hit, score_mae
 
+    def evaluate(sample: np.ndarray) -> list[float]:
+        model.eval()
+        with torch.no_grad():
+            totals = [0.0] * 7
+            chunks = 0
+            for begin in range(0, len(sample), args.batch):
+                batch = sample[begin : begin + args.batch]
+                for i, v in enumerate(loss_and_stats(batch)):
+                    totals[i] += float(v)
+                chunks += 1
+        return [v / max(1, chunks) for v in totals]
+
+    def report(tag: str, totals: list[float]) -> None:
+        print(f"{tag}: val loss {totals[0]:.4f} policy {totals[1]:.4f} "
+              f"value {totals[2]:.4f} win {totals[3]:.4f} | top1 {totals[4]:.3f} "
+              f"top5 {totals[5]:.3f} scoreMAE {totals[6]:.2f}", flush=True)
+
+    if args.eval_only:
+        # One yardstick for every checkpoint: the same held-out games, whether
+        # or not the model was trained on this corpus.
+        sample = val_idx if args.val_limit <= 0 else val_idx[: args.val_limit]
+        report(f"eval {args.resume or 'scratch'}", evaluate(sample))
+        return 0
+
     start = time.time()
     smoothed = None
     for epoch in range(args.epochs):
@@ -353,21 +383,8 @@ def main() -> int:
                       f"lr×{lr_scale:.2f} {time.time() - start:.0f}s",
                       flush=True)
 
-        model.eval()
-        with torch.no_grad():
-            sample = val_idx[: min(8192, len(val_idx))]
-            totals = [0.0] * 7
-            chunks = 0
-            for begin in range(0, len(sample), args.batch):
-                batch = sample[begin : begin + args.batch]
-                for i, v in enumerate(loss_and_stats(batch)):
-                    totals[i] += float(v)
-                chunks += 1
-            totals = [v / max(1, chunks) for v in totals]
-        print(f"epoch {epoch}: val loss {totals[0]:.4f} policy {totals[1]:.4f} "
-              f"value {totals[2]:.4f} win {totals[3]:.4f} | top1 {totals[4]:.3f} "
-              f"top5 {totals[5]:.3f} scoreMAE {totals[6]:.2f} ({time.time() - start:.0f}s)",
-              flush=True)
+        sample = val_idx if args.val_limit <= 0 else val_idx[: args.val_limit]
+        report(f"epoch {epoch} ({time.time() - start:.0f}s)", evaluate(sample))
 
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
