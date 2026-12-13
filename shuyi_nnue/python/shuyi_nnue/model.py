@@ -49,7 +49,7 @@ def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
 class ShuyiNnue(nn.Module):
     def __init__(self, channels: int = CHANNELS, hidden1: int = HIDDEN1,
                  hidden2: int = HIDDEN2, globals_dim: int = GLOBALS, groups: int = GROUPS,
-                 context: int = CONTEXT):
+                 context: int = CONTEXT, attn: int = 0):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -57,6 +57,7 @@ class ShuyiNnue(nn.Module):
         self.globals_dim = globals_dim
         self.groups = groups
         self.context = context
+        self.attn = attn
         self.codebook = nn.Embedding(CODEBOOK_SIZE, channels)
         nn.init.normal_(self.codebook.weight, std=0.05)
 
@@ -73,6 +74,21 @@ class ShuyiNnue(nn.Module):
         self.num_ctx = nn.Parameter(torch.zeros(9, 10 * channels + globals_dim))
         nn.init.zeros_(self.mod_h.weight)
         nn.init.zeros_(self.mod_h.bias)
+
+        # Optional attention term: a per-cell query against the board key.  The
+        # modulation above shifts one shared 32-wide weight vector by a `context`
+        # wide vector, so the whole board can only steer the move scores inside a
+        # low-rank subspace.  A query/key dot product gives every cell its own
+        # `attn`-wide direction, which is the cheapest way to make the policy
+        # depend on the position instead of on one static preference table.
+        if attn:
+            self.q_cell = nn.Parameter(torch.empty(attn, channels))
+            self.q_num = nn.Parameter(torch.empty(9, attn))
+            self.k_ctx = nn.Linear(10 * channels + globals_dim, attn)
+            nn.init.normal_(self.q_cell, std=0.02)
+            nn.init.normal_(self.q_num, std=0.02)
+            nn.init.normal_(self.k_ctx.weight, std=0.02)
+            nn.init.zeros_(self.k_ctx.bias)
 
         # Value head: pooled features plus the globals.
         value_inputs = 10 * channels + globals_dim
@@ -109,6 +125,19 @@ class ShuyiNnue(nn.Module):
         reg_score = torch.einsum("bgk,k->bg", regions, self.reg_w)
         cell = cell + reg_score[:, CELL_GROUP]
 
+        # Attention term: <query(cell), key(board)>.  The modulation above shifts
+        # one shared 32-wide weight vector by a `context`-wide vector, so the whole
+        # board can only steer the cell scores inside a low-rank subspace.  A
+        # query/key dot product gives every cell its own `attn`-wide direction,
+        # which is the cheapest way to make the policy depend on the position
+        # instead of on one static preference table.  It is folded into `cell`, so
+        # it lifts that cell's numbers too.
+        key = None
+        if self.attn:
+            key = self.k_ctx(ctx)                                   # B, A
+            q = torch.einsum("bck,ak->bac", e, self.q_cell)         # B, A, 81
+            cell = cell + torch.einsum("bac,ba->bc", q, key)
+
         # Number logits: the cell's own score lifts all of its numbers; the local
         # pattern contributes a per-number differential; the globals shift each
         # number's prior; the per-cell table is the position-specific part.
@@ -117,4 +146,7 @@ class ShuyiNnue(nn.Module):
         num = num + self.num_pos.unsqueeze(0)
         num = num + (ctx @ self.num_ctx.t()).unsqueeze(1)
         num = num + cell.unsqueeze(-1)
+
+        if self.attn:
+            num = num + torch.einsum("na,ba->bn", self.q_num, key).unsqueeze(1)
         return {"score": score, "win": win, "cell": cell, "num": num}

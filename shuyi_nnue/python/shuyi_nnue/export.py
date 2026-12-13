@@ -32,7 +32,7 @@ VERSION = 2
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
-CONTEXT = 8
+CONTEXT = 8  # default modulation width; the file carries the real one in flags
 
 CODEBOOK_CLAMP = 16384
 POLICY_CLAMP = 2048
@@ -84,8 +84,11 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
     value_input = arrays.v_w1.shape[1]
     assert arrays.codebook.shape[0] == CODEBOOK_SIZE, "codebook size mismatch"
     assert value_input == 10 * channels + globals_dim, "value head input width mismatch"
-    assert arrays.mod_w.shape == (CONTEXT, channels), "modulation shape mismatch"
-    flags = 1 | (CONTEXT << 8)
+    context = int(arrays.mod_w.shape[0])
+    assert arrays.mod_w.shape == (context, channels), "modulation shape mismatch"
+    assert arrays.mod_h_w.shape == (context, value_input), "modulation input mismatch"
+    assert 1 <= context <= 64, "context width out of range"
+    flags = 1 | (context << 8)
     header = struct.pack(
         "<8sIIIIIIIIffIIQ",
         MAGIC, VERSION, channels, CODEBOOK_SIZE, 9, hidden1, hidden2, globals_dim,
@@ -136,8 +139,9 @@ def read_model(path: str | Path) -> Arrays:
         raise ValueError(f"unsupported version {version} (this build reads v{VERSION})")
     if codebook_size != CODEBOOK_SIZE or groups != 9:
         raise ValueError("codebook/group count mismatch")
-    if ((flags >> 8) & 0xFF) != CONTEXT:
-        raise ValueError("unexpected context width")
+    context = (flags >> 8) & 0xFF
+    if not 1 <= context <= 64:
+        raise ValueError(f"unsupported context width {context}")
     offset = HEADER_SIZE
 
     def take_int16(count: int) -> np.ndarray:
@@ -167,9 +171,9 @@ def read_model(path: str | Path) -> Arrays:
     num_b = take_float32(9)
     num_pos = take_float32(CELLS * 9).reshape(CELLS, 9)
     region_w = take_float32(channels)
-    mod_w = take_int16(CONTEXT * channels).reshape(CONTEXT, channels)
-    mod_h_w = take_float32(CONTEXT * value_input).reshape(CONTEXT, value_input)
-    mod_h_b = take_float32(CONTEXT)
+    mod_w = take_int16(context * channels).reshape(context, channels)
+    mod_h_w = take_float32(context * value_input).reshape(context, value_input)
+    mod_h_b = take_float32(context)
     num_ctx = take_float32(9 * value_input).reshape(9, value_input)
     v_w1 = take_float32(hidden1 * value_input).reshape(hidden1, value_input)
     v_b1 = take_float32(hidden1)

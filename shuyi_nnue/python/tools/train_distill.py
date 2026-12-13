@@ -91,15 +91,29 @@ def globals_batch(boards: np.ndarray, sides: np.ndarray, plies: np.ndarray, raw:
 
 
 def load_weights_into(model, path: str) -> None:
+    """Load a SHUYINUE file back into the torch model -- every tensor, in the
+    same units the exporter used (int16 / scale), so `--resume` continues from
+    exactly the file the engine would load."""
     arrays = export.read_model(path)
+    cells = arrays.cell_pos.reshape(-1).shape[0]
     with torch.no_grad():
         model.codebook.weight.copy_(
             torch.from_numpy(arrays.codebook.astype(np.float32) / export.FEATURE_SCALE))
         model.cell_w.copy_(torch.from_numpy(arrays.cell_w.astype(np.float32) / export.POLICY_SCALE))
         model.cell_b.copy_(torch.tensor([arrays.cell_b]))
+        model.cell_pos.copy_(torch.from_numpy(arrays.cell_pos.astype(np.float32)).reshape(-1))
         model.num_w.copy_(torch.from_numpy(arrays.num_w.astype(np.float32) / export.POLICY_SCALE))
-        model.num_b.copy_(torch.from_numpy(arrays.num_b))
-        model.num_g.copy_(torch.from_numpy(arrays.num_g))
+        model.num_b.copy_(torch.from_numpy(arrays.num_b.astype(np.float32)).reshape(-1))
+        model.num_pos.copy_(
+            torch.from_numpy(arrays.num_pos.astype(np.float32)).reshape(cells, 9))
+        model.reg_w.copy_(torch.from_numpy(arrays.region_w.astype(np.float32)).reshape(-1))
+        model.mod_w.copy_(torch.from_numpy(
+            arrays.mod_w.astype(np.float32) / export.POLICY_SCALE).reshape(model.context, -1))
+        model.mod_h.weight.copy_(
+            torch.from_numpy(arrays.mod_h_w.astype(np.float32)).reshape(model.context, -1))
+        model.mod_h.bias.copy_(torch.from_numpy(arrays.mod_h_b.astype(np.float32)).reshape(-1))
+        model.num_ctx.copy_(
+            torch.from_numpy(arrays.num_ctx.astype(np.float32)).reshape(9, -1))
         model.v1.weight.copy_(torch.from_numpy(arrays.v_w1))
         model.v1.bias.copy_(torch.from_numpy(arrays.v_b1))
         model.v2.weight.copy_(torch.from_numpy(arrays.v_w2))
@@ -121,7 +135,19 @@ def main() -> int:
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--codebook-decay", type=float, default=2e-6)
     parser.add_argument("--value-weight", type=float, default=0.05)
+    parser.add_argument("--score-field", default="score",
+                        help="corpus field holding the score target in points "
+                             "('score', or 'score_teacher' from relabel_teacher.py)")
     parser.add_argument("--win-weight", type=float, default=0.02)
+    parser.add_argument("--context", type=int, default=8,
+                        help="width of the policy head's global modulation (the "
+                             "rank of the cell-weight shift); 8 in the original model")
+    parser.add_argument("--attn", type=int, default=0,
+                        help="width of the per-move query/key term; 0 keeps the "
+                             "original head, whose board dependence low-rank")
+    parser.add_argument("--no-export", action="store_true",
+                        help="train without writing SHUYINUE files (prototypes that "
+                             "the exporter cannot represent yet)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--val-fraction", type=float, default=0.03)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -156,7 +182,8 @@ def main() -> int:
     unique_games = np.unique(games)
     rng = np.random.default_rng(args.seed)
     rng.shuffle(unique_games)
-    val_games = set(unique_games[: max(1, int(len(unique_games) * args.val_fraction))].tolist())
+    n_val_games = int(round(len(unique_games) * args.val_fraction))
+    val_games = set(unique_games[:n_val_games].tolist())
     is_val = np.isin(games, list(val_games))
     train_idx = np.nonzero(~is_val)[0]
     val_idx = np.nonzero(is_val)[0]
@@ -166,7 +193,8 @@ def main() -> int:
     indices = patterns.cross_indices(boards).astype(np.int32)
     print(f"features: {indices.nbytes / 1e6:.0f} MB of codebook indices", flush=True)
 
-    score_target = torch.from_numpy(np.clip(corpus["score"][:n_all].astype(np.float32), -40, 40))
+    score_target = torch.from_numpy(np.clip(
+        corpus[args.score_field][:n_all].astype(np.float32), -40, 40))
     win_target = torch.from_numpy(corpus["win"][:n_all].astype(np.float32))
     if sparse:
         p_idx = torch.from_numpy(corpus["policy_idx"][:n_all].astype(np.int64))
@@ -177,7 +205,7 @@ def main() -> int:
         p_idx = torch.from_numpy(np.argmax(dense_logits, axis=1).astype(np.int64))[:, None]
         p_prob = None
 
-    model = ShuyiNnue()
+    model = ShuyiNnue(context=args.context, attn=args.attn)
     if args.resume:
         load_weights_into(model, args.resume)
         print(f"resumed from {args.resume}", flush=True)
@@ -236,7 +264,7 @@ def main() -> int:
         steps = 0
         for begin in range(0, len(order), args.batch):
             batch = order[begin : begin + args.batch]
-            total, policy, value, win, _, _, _ = loss_and_stats(batch)
+            total, policy, value, win, t1, t5, mae = loss_and_stats(batch)
             lr_scale = max(0.05, 0.5 * (1.0 + math.cos(math.pi * warmed / max(1, total_steps))))
             for group, base in zip(optimiser.param_groups, (args.codebook_lr, args.lr)):
                 group["lr"] = base * lr_scale
@@ -251,7 +279,9 @@ def main() -> int:
                 print(f"  epoch {epoch} step {steps}/{steps_per_epoch}: "
                       f"loss {running / steps:.4f} (policy {float(policy):.3f} "
                       f"value {float(value):.3f} win {float(win):.4f}) "
-                      f"lr×{lr_scale:.2f} {time.time() - start:.0f}s", flush=True)
+                      f"| train top1 {float(t1):.3f} top5 {float(t5):.3f} "
+                      f"scoreMAE {float(mae):.2f} lr×{lr_scale:.2f} {time.time() - start:.0f}s",
+                      flush=True)
 
         model.eval()
         with torch.no_grad():

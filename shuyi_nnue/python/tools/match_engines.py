@@ -144,6 +144,9 @@ def main() -> int:
     parser.add_argument("--b-exe", required=True)
     parser.add_argument("--b-model", default=None)
     parser.add_argument("--b-visits", type=int, default=512)
+    parser.add_argument("--b-nodes", type=int, default=0,
+                        help="NNUE node budget for B; 0 means use --b-visits, which "
+                             "is what an mcts opponent expects")
     parser.add_argument("--games", type=int, default=20)
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--komi", type=float, default=0.5)
@@ -158,8 +161,9 @@ def main() -> int:
         a_is_red = (game % 2) == 0
         a = EngineProcess(args.a_exe, args.a, args.a_model, args.a_nodes, args.a_nodes,
                           args.time_ms, args.ruleset, args.komi, "A")
-        b = EngineProcess(args.b_exe, args.b, args.b_model, args.b_visits,
-                          args.b_visits, args.time_ms, args.ruleset, args.komi, "B")
+        b_nodes = args.b_nodes if args.b_nodes > 0 else args.b_visits
+        b = EngineProcess(args.b_exe, args.b, args.b_model, b_nodes,
+                          b_nodes, args.time_ms, args.ruleset, args.komi, "B")
         try:
             total, moves = play_game(a, b, a_is_red, args.ruleset, args.komi)
         finally:
