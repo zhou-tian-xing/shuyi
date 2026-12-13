@@ -35,7 +35,7 @@ from shuyi_nnue.board import Board  # noqa: E402
 
 class EngineProcess:
     def __init__(self, exe: str, kind: str, model: str | None, nodes: int, visits: int,
-                 time_ms: int, ruleset: str, komi: float, name: str):
+                 time_ms: int, ruleset: str, komi: float, name: str, objective: str = ""):
         self.name = name
         self.proc = subprocess.Popen(
             [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -52,6 +52,8 @@ class EngineProcess:
             self.command(f"set_visits {nodes}")
         self.command(f"set_time {time_ms}")
         self.command(f"set_a {komi}")
+        if objective:
+            self.command(f"set_objective {objective}")
 
     def send(self, line: str) -> None:
         self.proc.stdin.write(line + "\n")
@@ -144,6 +146,8 @@ def main() -> int:
     parser.add_argument("--b-exe", required=True)
     parser.add_argument("--b-model", default=None)
     parser.add_argument("--b-visits", type=int, default=512)
+    parser.add_argument("--a-objective", default="", choices=("", "score", "win"))
+    parser.add_argument("--b-objective", default="", choices=("", "score", "win"))
     parser.add_argument("--b-nodes", type=int, default=0,
                         help="NNUE node budget for B; 0 means use --b-visits, which "
                              "is what an mcts opponent expects")
@@ -160,10 +164,10 @@ def main() -> int:
     for game in range(args.games):
         a_is_red = (game % 2) == 0
         a = EngineProcess(args.a_exe, args.a, args.a_model, args.a_nodes, args.a_nodes,
-                          args.time_ms, args.ruleset, args.komi, "A")
+                          args.time_ms, args.ruleset, args.komi, "A", args.a_objective)
         b_nodes = args.b_nodes if args.b_nodes > 0 else args.b_visits
         b = EngineProcess(args.b_exe, args.b, args.b_model, b_nodes,
-                          b_nodes, args.time_ms, args.ruleset, args.komi, "B")
+                          b_nodes, args.time_ms, args.ruleset, args.komi, "B", args.b_objective)
         try:
             total, moves = play_game(a, b, a_is_red, args.ruleset, args.komi)
         finally:

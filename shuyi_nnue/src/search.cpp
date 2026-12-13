@@ -86,12 +86,30 @@ void Searcher::checkLimits() {
 
 // One network pass per internal node: it fills the value head, the policy
 // context and the 81 cell logits at once, and the frame caches all of it.
+// The leaf utility.  With objective 0 the search maximises the score head's
+// expected total, in half-points.  With objective 1 it maximises the win head's
+// probability, scaled to the same half-point range so that every pruning
+// constant keeps its meaning; a terminal win then equals +kScoreLimit, which is
+// at least any reachable probability.
+int Searcher::utility(float score, float win) const {
+    if (objective_ == 0) return clampScore(static_cast<int>(std::lround(score * 2.0f)));
+    return clampScore(static_cast<int>(std::lround((2.0f * win - 1.0f) * kScoreLimit)));
+}
+
+int Searcher::terminalValue(const Board& board) const {
+    const int total2 = board.terminalScore2(a2_);
+    if (objective_ == 0) return clampScore(total2);
+    if (total2 > 0) return kScoreLimit;
+    if (total2 < 0) return -kScoreLimit;
+    return 0;
+}
+
 int Searcher::ensureEval(Board& board, int ply) {
     PlyFrame& frame = frames_[ply];
     if (frame.hasEval) return frame.staticEval;
     buildGlobals(board, a2_, globals_);
     net_->prepare(features_, globals_, frame.node);
-    frame.staticEval = clampScore(static_cast<int>(std::lround(frame.node.score * 2.0f)));
+    frame.staticEval = utility(frame.node.score, frame.node.win);
     frame.hasEval = true;
     return frame.staticEval;
 }
@@ -100,7 +118,7 @@ int Searcher::evaluateLeaf(Board& board) {
     buildGlobals(board, a2_, globals_);
     NetOut out;
     net_->valueOnly(features_, globals_, out);
-    return clampScore(static_cast<int>(std::lround(out.score * 2.0f)));
+    return utility(out.score, out.win);
 }
 
 void Searcher::updateKillers(PlyFrame& frame, std::uint16_t move) {
@@ -228,7 +246,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
     if ((++nodes_ & 2047) == 0) checkLimits();
     if (stopped_) return 0;
 
-    if (board.gameOver()) return board.terminalScore2(a2_);
+    if (board.gameOver()) return terminalValue(board);
     if (ply >= kMaxPly - 2) depth = 0;
 
     PlyFrame& frame = frames_[ply];
@@ -286,7 +304,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
 
     const int width = exactZone ? 0 : cellWidth(depth, pvNode);
     const int count = buildMoves(board, ply, width, ttMove);
-    if (count == 0) return board.terminalScore2(a2_);
+    if (count == 0) return terminalValue(board);
 
     const int alphaOrig = alpha;
     int best = -kScoreInf;
@@ -382,6 +400,8 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
     SearchResult result;
     if (net_ == nullptr) return result;
     limits_ = limits;
+    objective_ = limits.objective;
+    result.objective = objective_;
     a2_ = static_cast<int>(std::llround(limits.aValue * 2.0));
     nodes_ = 0;
     stopped_ = false;
@@ -401,7 +421,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
     std::uint16_t moves[kMaxMoves + 2];
     const int count = board.searchMoves(moves);
     if (count == 0) {
-        result.score2 = board.gameOver() ? board.terminalScore2(a2_) : 0;
+        result.score2 = board.gameOver() ? terminalValue(board) : 0;
         return result;
     }
 
@@ -414,6 +434,8 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
         buildGlobals(board, a2_, globals_);
         NodeEval root;
         net_->prepare(features_, globals_, root);
+        result.rootScore = root.score;
+        result.rootWin = root.win;
         std::memcpy(cellLogit, root.cell, sizeof(cellLogit));
         int rootCells = limits.rootCells <= 0 ? kCells : std::min(limits.rootCells, kCells);
         // Keep the `rootCells` best cells (only cells that have a legal move).

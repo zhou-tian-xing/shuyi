@@ -111,6 +111,7 @@ private:
     int a2_ = 1;
     int visits_ = 100000;   // default node budget for a move
     int clockMs_ = 0;       // hard clock (0 = none)
+    int objective_ = 0;     // 0 = score head, 1 = win head
     bool hasModel_ = false;
     std::string modelName_;
 
@@ -131,7 +132,7 @@ void Engine::publish(const Board& board, const SearchResult& result, int elapsed
 
 std::string Engine::analysisJson(const Board& board, const SearchResult& result, int elapsedMs,
                                  const char* engineName) {
-    const double score = result.score2 * 0.5;
+    const double score = result.objective == 0 ? result.score2 * 0.5 : result.rootScore;
     std::ostringstream out;
     out.precision(4);
     out << std::fixed;
@@ -202,6 +203,7 @@ int Engine::runSearch(int nodeBudget, int clockMs, SearchResult& result) {
     limits.maxNodes = nodeBudget > 0 ? nodeBudget : 0;
     limits.maxTimeMs = clockMs > 0 ? clockMs : 0;
     limits.aValue = a2_ * 0.5;
+    limits.objective = objective_;
     result = searcher_.search(board_, limits);
     return result.elapsedMs;
 }
@@ -236,7 +238,7 @@ void Engine::handle(const std::string& line) {
     } else if (command == "list_commands") {
         reply("protocol_version name version list_commands capabilities boardsize ruleset "
               "clear_board play genmove analyze report stop set_a set_visits set_time "
-              "set_model set_engine set_backend bench quit");
+              "set_objective set_model set_engine set_backend bench quit");
     } else if (command == "capabilities") {
         reply("engine=nnue proto=2 cuda=0 backend=cpu rulesets=classic,blocking,nopass "
               "visits=1 stream=1 json=1 model=1 a_input=1");
@@ -283,6 +285,14 @@ void Engine::handle(const std::string& line) {
     } else if (command == "set_time") {
         clockMs_ = std::atoi(arg(1, "0").c_str());
         reply(std::to_string(clockMs_));
+    } else if (command == "set_objective") {
+        const std::string kind = arg(1, "score");
+        if (kind != "score" && kind != "win") {
+            fail("set_objective takes score or win");
+            return;
+        }
+        objective_ = kind == "win" ? 1 : 0;
+        reply(kind);
     } else if (command == "set_model") {
         const std::string path = arg(1, "");
         std::string error;
@@ -380,6 +390,7 @@ void Engine::handle(const std::string& line) {
             limits.maxNodes = budget > 0 ? budget : 0;
             limits.maxTimeMs = clockMs_ > 0 ? clockMs_ : 0;
             limits.aValue = a2_ * 0.5;
+            limits.objective = objective_;
             const SearchResult result = worker_searcher.search(snapshot, limits);
             emit("info " + analysisJson(snapshot, result, result.elapsedMs, "nnue"));
             busy_.store(false);

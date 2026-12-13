@@ -81,6 +81,7 @@ int main(int argc, char** argv) {
     const int cellsMax = std::atoi(argValue(argc, argv, "--cells-max", "40").c_str());
     const int movesMax = std::atoi(argValue(argc, argv, "--moves-max", "96").c_str());
     const double aValue = std::atof(argValue(argc, argv, "--a", "0.5").c_str());
+    const int objective = argValue(argc, argv, "--objective", "score") == "win" ? 1 : 0;
 
     shuyi::Ruleset ruleset = shuyi::Ruleset::NoPass;
     shuyi::parseRuleset(rulesetName, ruleset);
@@ -179,14 +180,18 @@ int main(int argc, char** argv) {
     limits.rootCells = rootCells;
     limits.cellsMax = cellsMax;
     limits.movesMax = movesMax;
+    limits.objective = objective;
     const SearchResult result = searcher.search(board, limits);
+    // With the win objective `score2` is a probability in half-point clothing, so
+    // report the root's own heads there -- points and win probability both.
+    const double points = result.objective == 0 ? result.score2 * 0.5 : result.rootScore;
     if (result.best == kMoveNone) {
-        std::printf("best none (terminal, score %.1f)\n", result.score2 * 0.5);
+        std::printf("best none (terminal, score %.1f)\n", points);
         return 0;
     }
     const double seconds = result.elapsedMs > 0 ? result.elapsedMs / 1000.0 : 1e-6;
-    std::printf("best %s  score %.1f  depth %d  nodes %lld  time %d ms  nps %.0f\n",
-                moveName(result.best).c_str(), result.score2 * 0.5, result.depth,
+    std::printf("best %s  score %.1f  win %.3f  depth %d  nodes %lld  time %d ms  nps %.0f\n",
+                moveName(result.best).c_str(), points, result.rootWin, result.depth,
                 static_cast<long long>(result.nodes), result.elapsedMs,
                 result.nodes / seconds);
     if (flag(argc, argv, "--pv") && !result.pv.empty()) {

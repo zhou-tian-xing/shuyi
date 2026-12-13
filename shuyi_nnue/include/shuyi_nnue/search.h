@@ -53,6 +53,10 @@ struct SearchLimits {
     bool policyOrder = true;
     int exactPlies = 4;
     double aValue = 0.5;
+    // 0 maximises the score head's expected total (P + A); 1 maximises the win
+    // head's probability, which is the game's actual payoff and is labelled by
+    // the 256-visit search rather than by one noisy game result.
+    int objective = 0;
 };
 
 struct RootMoveInfo {
@@ -67,6 +71,11 @@ struct RootMoveInfo {
 struct SearchResult {
     std::uint16_t best = kMoveNone;
     int score2 = 0;
+    // The root's own head outputs, so a front end can report points and a win
+    // probability whichever objective produced `score2`.
+    float rootScore = 0.0f;
+    float rootWin = 0.5f;
+    int objective = 0;
     int depth = 0;
     std::int64_t nodes = 0;
     int elapsedMs = 0;
@@ -118,6 +127,8 @@ private:
         bool hasEval = false;
     };
 
+    int utility(float score, float win) const;
+    int terminalValue(const Board& board) const;
     int negamax(Board& board, int depth, int alpha, int beta, int ply, bool pvNode);
     int evaluateLeaf(Board& board);
     void checkLimits();
@@ -131,6 +142,7 @@ private:
     TranspositionTable tt_;
     Features features_;
     SearchLimits limits_;
+    int objective_ = 0;
     int a2_ = 0;
     float globals_[kGlobals]{};
 

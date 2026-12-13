@@ -143,7 +143,10 @@ def main() -> int:
 
         _, t_win, t_score = teacher_pass(teacher, device, children)
         s_idx, s_g = student_inputs(children)
-        out = export.numpy_forward(arrays, s_idx, s_g)
+        flat = np.stack([b.flat for b in children])
+        s_contest = export.contest_from_boards(flat)
+        out = export.numpy_forward(arrays, s_idx, s_g,
+                                   s_contest if arrays.spatial else None)
         s_score = -out["score"]
         s_win = -out["win"]
         # teacher heads are from the child's side to move: negate for the parent
@@ -159,7 +162,9 @@ def main() -> int:
         # Root recall: the C++ root keeps `rootCells` best cells from the policy,
         # so a move whose cell is outside that set is never searched.
         p_idx, p_g = student_inputs([board])
-        p_cell = export.numpy_forward(arrays, p_idx, p_g)["cell"][0]
+        p_contest = export.contest_from_boards(board.flat[None, :])
+        p_cell = export.numpy_forward(arrays, p_idx, p_g,
+                                      p_contest if arrays.spatial else None)["cell"][0]
         keep = set(np.argsort(-p_cell)[: args.root_cells].tolist())
         move_cells = np.array([c for c, _ in moves])
         t1_cell = int(move_cells[t_top[0]])
