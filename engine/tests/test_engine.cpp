@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using namespace shuyi;
 
@@ -589,6 +590,66 @@ void testSymmetryReport() {
     if (b1.cell >= 0 && a2.cell >= 0) {
         CHECK(b1.visits == a2.visits);
         CHECK(std::fabs(b1.winrate - a2.winrate) < 1e-12);
+    }
+
+    // Stepping forward in the window carries the subtree into the new root, and a
+    // node the parent's search expanded as an interior node keeps only a subset of
+    // its moves -- no orbit mapping at all.  The report then has to read the images
+    // out of the position's own symmetry, or the searched point and its mirror
+    // disagree (f1 holding hundreds of visits, i4 a one-visit leftover).
+    Position parent = classicStart();
+    parent.play(Move(index(7, 1), 9));  // h2: on the anti-diagonal
+    engine->reset();
+    SearchRequest wide = request;
+    wide.visits = 400;
+    const Analysis before = engine->search(parent, wide);
+    CHECK(before.valid);
+    std::vector<Move> candidates;
+    for (const CellAnalysis& info : before.cells) {
+        if (info.visits == 0 || !parent.isLegal(info.move)) continue;
+        Position next = parent;
+        next.play(info.move);
+        if (next.symmetryMask() > 1) candidates.push_back(info.move);
+    }
+    CHECK(!candidates.empty());
+    Position child;
+    Analysis carried;
+    for (const Move& move : candidates) {
+        // Rebuild the parent's tree: a move the search only holds as a mirror image
+        // cannot be carried, and `onPlay` drops the tree instead.
+        engine->reset();
+        engine->search(parent, wide);
+        Position next = parent;
+        next.play(move);
+        // `onPlay` takes the position the move led to, exactly as `play` does.
+        engine->onPlay(next, move);
+        if (!engine->report(next).valid) continue;
+        child = next;
+        carried = engine->search(child, request);
+        break;
+    }
+    // The carry is what makes this case a case: the root below was expanded as an
+    // interior node by the parent's search.
+    CHECK(child.ply() == parent.ply() + 1);
+    CHECK(carried.valid);
+    if (carried.valid) {
+        const std::uint8_t carriedMask = child.symmetryMask();
+        int pairs = 0;
+        for (const CellAnalysis& a : carried.cells) {
+            if (!a.hasData) continue;
+            for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
+                if (((carriedMask >> symmetry) & 1u) == 0) continue;
+                const int image = Position::transformCell(a.cell, symmetry);
+                for (const CellAnalysis& b : carried.cells) {
+                    if (b.cell != image || !b.hasData) continue;
+                    ++pairs;
+                    CHECK(a.move.number == b.move.number);
+                    CHECK(a.visits == b.visits);
+                    CHECK(std::fabs(a.winrate - b.winrate) < 1e-12);
+                }
+            }
+        }
+        CHECK(pairs > 0);
     }
 }
 

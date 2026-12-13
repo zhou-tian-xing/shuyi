@@ -1390,20 +1390,57 @@ private:
 
         // One recommendation for every empty cell, even if that particular
         // (cell, number) edge was not selected for search.  Unvisited cells
-        // retain their prior and are marked hasData=false.  A cell whose move is a
-        // symmetry duplicate of a searched one reports the representative's
-        // numbers, so equivalent points show an identical result instead of zero
-        // visits and a blank mark.
+        // retain their prior and are marked hasData=false.
+        //
+        // A cell does not have to own the edge it reports.  Two moves related by a
+        // symmetry of this position lead to the same game, so the search keeps one
+        // of them; the other point has to read the representative's numbers or it
+        // shows a one-visit leftover instead -- f1 holding the 628 visits and its
+        // mirror i4 showing a 1-visit 3 is what that looked like.  The root can also
+        // hold a *subset* of its moves (a node the parent's search expanded as an
+        // interior node and `play` carried into the root position); then the
+        // representative is the only edge of its class that exists at all, and the
+        // image has to be derived from the position's symmetry, not from an edge.
+        const std::uint8_t rootSymmetry = symmetry_[root_];
+        // Symmetries compose: the line of an image cell is the representative's
+        // subtree seen through `first` and then `second`.
+        const auto composeSymmetry = [](int first, int second) {
+            for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
+                bool same = true;
+                for (int cell = 0; cell < kCells && same; ++cell) {
+                    if (Position::transformCell(Position::transformCell(cell, first), second) !=
+                        Position::transformCell(cell, symmetry)) {
+                        same = false;
+                    }
+                }
+                if (same) return symmetry;
+            }
+            return 0;
+        };
         for (int cell = 0; cell < kCells; ++cell) {
             int chosen = -1;
+            int chosenSymmetry = 0;
             for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
                 const int e = firstEdge_[root_] + i;
-                if (edges_[e].move.cell != cell) continue;
+                int image = -1;
+                if (edges_[e].move.cell == cell) {
+                    image = 0;
+                } else if (rootSymmetry > 1) {
+                    for (int s = 1; s < Position::kSymmetryCount; ++s) {
+                        if (((rootSymmetry >> s) & 1u) == 0) continue;
+                        if (Position::transformCell(edges_[e].move.cell, s) == cell) {
+                            image = s;
+                            break;
+                        }
+                    }
+                }
+                if (image < 0) continue;
                 const Edge& owner = edges_[edges_[e].representative];
                 const Edge& incumbent = chosen >= 0 ? edges_[edges_[chosen].representative] : edges_[e];
                 if (chosen < 0 || owner.visits > incumbent.visits ||
                     (owner.visits == incumbent.visits && edges_[e].prior > edges_[chosen].prior)) {
                     chosen = e;
+                    chosenSymmetry = image;
                 }
             }
             if (chosen < 0) continue;
@@ -1423,11 +1460,16 @@ private:
             if (!cellInfo.hasData) continue;
             // The line the engine expects after this move, starting with the move
             // itself.  A duplicate has no subtree of its own: the representative's
-            // was searched on the mirrored position, so `transform` maps it back.
+            // was searched on the mirrored position, so `transform` maps it back --
+            // and an image reached through the position's symmetry adds its own
+            // rotation on top of that.
             cellInfo.pv = squareName(cell) + ":" +
                           std::to_string(static_cast<int>(edge.move.number));
             if (edge.child >= 0 && !terminal_[edge.child]) {
-                const std::string rest = pvFrom(edge.child, own.transform);
+                const int line = own.transform == 0 || chosenSymmetry == 0
+                                     ? own.transform + chosenSymmetry
+                                     : composeSymmetry(own.transform, chosenSymmetry);
+                const std::string rest = pvFrom(edge.child, line);
                 if (!rest.empty()) cellInfo.pv += "," + rest;
             }
             cellInfo.visits = static_cast<int>(edge.visits);
