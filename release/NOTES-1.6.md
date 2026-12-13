@@ -103,8 +103,8 @@ Wilson 下界——棋盘标记、选点列表、走势曲线三处终于印的�
   `shuyi-1.6-engine-cuda.zip`（CUDA 12 运行时：`cudart64_12.dll`、`cublas64_12.dll`、
   `cublasLt64_12.dll`）、`shuyi-1.6-engine-onnx.zip`（ONNX 引擎，无模型、无 Runtime）、
   `shuyi-1.6-source.zip`。
-- 界面包这次更大（权重 35 MB，合计约 39 MB）：新主干比 1.5 的 11 MB 大了三倍。引擎包仍不含
-  权重——换权重只是换 `models/` 里那个文件。
+- 界面包这次更大（权重 35 MB，解压后约 39 MB，zip 本身 29 MB）：新主干比 1.5 的 11 MB
+  大了三倍。引擎包仍不含权重——换权重只是换 `models/` 里那个文件。
 - 每个包的 `BUILD.txt` 记着 tag、commit、打包时间和每个文件的 sha256。界面只通过文本协议和
   引擎通信；这一版的引擎报 `report=1`，`cells[].pv` 用于悬停预览。
 
