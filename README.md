@@ -107,8 +107,8 @@ tools\build_cuda.bat
 出安装包（界面包 + 三个引擎包 + 源码包）：
 
 ```bash
-python release/build_packages.py --version 1.5 --tag v1.5 \
-    --model runs/training/tf2-b4c128nbt-nopass-20261204/gen_018/models/tf2-b4c128nbt-s721707-d12131068.bin
+python release/build_packages.py --version 1.6 --tag v1.6 \
+    --model runs/training/tf2-b12c336nbt2-nopass-20261208/gen_019/models/tf2-b12c336nbt2-s1181419-d22463501.bin
 ```
 
 `--model` 把权重放进界面包的 `models/`（发布时的最强模型随界面包走），引擎包从不带权重。
@@ -118,7 +118,7 @@ ONNX 引擎（`numerith_onnx/`）单独构建、单独打包，包内不含模�
 ```bash
 cmake -S numerith_onnx -B numerith_onnx/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build numerith_onnx/build -j 8
-python release/build_packages.py --version 1.5 --tag v1.5 --no-ui --no-engine-cpu \
+python release/build_packages.py --version 1.6 --tag v1.6 --no-ui --no-engine-cpu \
     --engine-onnx numerith_onnx/build/numerith_onnx_engine.exe
 ```
 

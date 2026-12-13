@@ -459,8 +459,8 @@ def resolve(path: Path | None) -> Path | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.5", help="version string in names and READMEs")
-    parser.add_argument("--tag", default="v1.5", help="git tag the sources come from")
+    parser.add_argument("--version", default="1.6", help="version string in names and READMEs")
+    parser.add_argument("--tag", default="v1.6", help="git tag the sources come from")
     parser.add_argument("--ui", type=Path, default=Path("build/shuyi.exe"))
     parser.add_argument("--engine-cpu", type=Path, default=Path("build/shuyi_engine.exe"))
     parser.add_argument("--engine-cuda", type=Path, default=None,
