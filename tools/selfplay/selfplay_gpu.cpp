@@ -707,11 +707,16 @@ bool play(Node& node, Move mv, Ruleset ruleset) {
     return true;
 }
 
-// Exact margin of a finished game, side-to-move perspective: the backup flips
-// it per ply like the win probability.
+// The network predicts raw margin for the mover. Search uses total margin
+// for the mover, with komi credited to Red.
+double totalMarginFromMover(double rawMargin, int side, double komi) {
+    return rawMargin + (side == 0 ? komi : -komi);
+}
+
 double terminalMargin(const Node& node, double komi) {
-    const double total = static_cast<double>(node.raw) + komi;
-    return node.side == 0 ? total : -total;
+    const double moverRaw = node.side == 0 ? static_cast<double>(node.raw)
+                                            : -static_cast<double>(node.raw);
+    return totalMarginFromMover(moverRaw, node.side, komi);
 }
 
 double terminalValue(const Node& node, double komi) {
@@ -1408,7 +1413,7 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
             leafMargin = terminalMargin(state, o.komi);
         } else {
             leafValue = s.values[i];
-            leafMargin = s.scores[i];
+            leafMargin = totalMarginFromMover(s.scores[i], state.side, o.komi);
             if (refreshRoots || tree.edgeCount[leaf] == 0) {
                 expand(g, o, leaf, s.logits.data() + static_cast<std::size_t>(i) * kNnPolicy,
                        refreshRoots);
@@ -1851,6 +1856,13 @@ double rootVisits(const Search& s) {
 int runSearchCheck() {
     Options o;
     o.ruleset = g_ruleset = Ruleset::NoPass;
+    if (totalMarginFromMover(4.0, 0, 0.5) != 4.5 ||
+        totalMarginFromMover(4.0, 1, 0.5) != 3.5 ||
+        totalMarginFromMover(-4.0, 0, -0.5) != -4.5 ||
+        totalMarginFromMover(-4.0, 1, -0.5) != -3.5) {
+        std::cerr << "searchcheck: mover-relative komi conversion failed\n";
+        return 1;
+    }
     o.refreshReusedRoot = true;
     o.noise = 0.35;
     std::array<float, kNnPolicy> logits{};
