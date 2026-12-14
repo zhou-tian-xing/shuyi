@@ -349,9 +349,17 @@ std::uint64_t g_hoverOwnershipKey = 0;
 int g_hoverOwnershipCell = -1;
 std::string g_hoverOwnershipId;
 // When the pointer arrived on this cell: a sweep across the marks must not send a
-// request per cell it passes over.
+// request per cell it passes over.  The timer below fires when it has rested that
+// long, and then once every `kHoverPollMs` until the answer is read: the answer is
+// one forward (about 7 ms on the GPU), so waiting for the 100 ms analysis tick to
+// pick it up would be most of what a hover costs.
 ULONGLONG g_hoverOwnershipAt = 0;
-constexpr ULONGLONG kHoverOwnershipDelayMs = 150;
+ULONGLONG g_hoverOwnershipSentAt = 0;
+constexpr ULONGLONG kHoverOwnershipDelayMs = 60;
+constexpr UINT_PTR kHoverTimer = 2;
+constexpr UINT kHoverPollMs = 15;
+// An engine that never answers must not leave the window repainting every 15 ms.
+constexpr ULONGLONG kHoverOwnershipTimeoutMs = 1000;
 Ruleset g_ruleset = kDefaultRuleset;
 // A record given on the command line is loaded once the window exists.  Loading it
 // before the message loop runs would be undone by the queued reset.
@@ -423,6 +431,7 @@ void requestAnalysisSnapshot();
 void setOwnershipMode(OwnershipMode mode);
 void syncOwnershipMenu();
 void pumpHoverOwnership();
+void pumpHoverReply();
 const CellAnalysisView* hoveredMark();
 void playAnalysisChoice();
 void humanGamePlayBest();
@@ -4165,6 +4174,9 @@ void pumpHoverOwnership() {
         g_hoverOwnershipValid = false;
         g_hoverOwnershipId.clear();
         g_hoverOwnershipAt = GetTickCount64();
+        // Rest first, then send: this timer is the whole hover clock, so the
+        // pointer is not asked to wait for the analysis tick to come round.
+        SetTimer(g_hwnd, kHoverTimer, static_cast<UINT>(kHoverOwnershipDelayMs), nullptr);
         return;
     }
     if (g_hoverOwnershipValid || !g_hoverOwnershipId.empty()) return;
@@ -4178,6 +4190,37 @@ void pumpHoverOwnership() {
         return;
     }
     g_hoverOwnershipId = id;
+    g_hoverOwnershipSentAt = GetTickCount64();
+    SetTimer(g_hwnd, kHoverTimer, kHoverPollMs, nullptr);
+}
+
+// The other half of the hover clock: look for the answer often enough that the map
+// appears when the engine produced it rather than when the next analysis tick runs.
+// `pumpHoverOwnership` sends the request itself on the first tick; after that this
+// waits for the reply and stops the clock once there is nothing left to wait for.
+void pumpHoverReply() {
+    pumpHoverOwnership();
+    if (g_hoverOwnershipId.empty()) {
+        // Nothing in flight.  The settle may have just been restarted for a new
+        // cell: keep ticking for it, otherwise this clock has no work left.
+        const ULONGLONG waited = GetTickCount64() - g_hoverOwnershipAt;
+        if (hoveredMark() && waited < kHoverOwnershipDelayMs) {
+            SetTimer(g_hwnd, kHoverTimer, static_cast<UINT>(kHoverOwnershipDelayMs - waited),
+                     nullptr);
+        } else {
+            KillTimer(g_hwnd, kHoverTimer);
+        }
+        return;
+    }
+    if (GetTickCount64() - g_hoverOwnershipSentAt > kHoverOwnershipTimeoutMs) {
+        // The engine never answered: stop repainting for an answer that is not
+        // coming.  A later mouse move asks again.
+        g_hoverOwnershipId.clear();
+        KillTimer(g_hwnd, kHoverTimer);
+        return;
+    }
+    drainEngineLines();
+    refresh();
 }
 
 void selectNumber(int number) {
@@ -5821,10 +5864,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_TIMER:
+        if (wParam == kHoverTimer) {
+            pumpHoverReply();
+            return 0;
+        }
         if (wParam == 1) {
             drainEngineLines();
-            // A hovered mark's map is asked for from here, not from the mouse
-            // message: the pointer has to rest on a mark for a moment first.
+            // A hovered mark's map is asked for from here too: the hover timer only
+            // runs once the pointer has landed on a mark, and an engine that was
+            // busy when it landed sends the question the next time it is idle.
             pumpHoverOwnership();
             // A side with a time budget asked for a search the engine will not end
             // by itself (an analysis has no clock), so the deadline turns into the
@@ -5888,6 +5936,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_MOUSEMOVE: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         updateHover(point);
+        // The hover clock starts with the move itself: landing on a mark is the
+        // moment the settle delay is measured from, and the 100 ms analysis tick can
+        // be that late.
+        pumpHoverOwnership();
         TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&track);
         return 0;
@@ -5896,6 +5948,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_MOUSELEAVE:
         if (g_hoverCell != -1) {
             g_hoverCell = -1;
+            // The question was about a cell the pointer has left: drop the answer in
+            // flight and stop the hover clock.
+            g_hoverOwnershipId.clear();
+            g_hoverOwnershipValid = false;
+            KillTimer(hwnd, kHoverTimer);
             refresh();
         }
         return 0;
