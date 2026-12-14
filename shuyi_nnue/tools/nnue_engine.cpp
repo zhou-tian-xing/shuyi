@@ -204,6 +204,7 @@ int Engine::runSearch(int nodeBudget, int clockMs, SearchResult& result) {
     limits.maxTimeMs = clockMs > 0 ? clockMs : 0;
     limits.aValue = a2_ * 0.5;
     limits.objective = objective_;
+    applyLimitOverrides(limits);
     result = searcher_.search(board_, limits);
     return result.elapsedMs;
 }
@@ -391,6 +392,7 @@ void Engine::handle(const std::string& line) {
             limits.maxTimeMs = clockMs_ > 0 ? clockMs_ : 0;
             limits.aValue = a2_ * 0.5;
             limits.objective = objective_;
+            applyLimitOverrides(limits);
             const SearchResult result = worker_searcher.search(snapshot, limits);
             emit("info " + analysisJson(snapshot, result, result.elapsedMs, "nnue"));
             busy_.store(false);

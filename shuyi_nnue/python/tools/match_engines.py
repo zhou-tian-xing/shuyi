@@ -179,8 +179,14 @@ def main() -> int:
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--komi", type=float, default=0.5)
     parser.add_argument("--time-ms", type=int, default=0)
+    parser.add_argument("--a-time-ms", type=int, default=-1,
+                        help="clock for A; -1 uses --time-ms")
+    parser.add_argument("--b-time-ms", type=int, default=-1,
+                        help="clock for B; -1 uses --time-ms")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
+    a_time = args.a_time_ms if args.a_time_ms >= 0 else args.time_ms
+    b_time = args.b_time_ms if args.b_time_ms >= 0 else args.time_ms
 
     results = []
     scores = []
@@ -189,11 +195,11 @@ def main() -> int:
     for game in range(args.games):
         a_is_red = (game % 2) == 0
         a = EngineProcess(args.a_exe, args.a, args.a_model, args.a_nodes, args.a_nodes,
-                          args.time_ms, args.ruleset, args.komi, "A", args.a_objective,
+                          a_time, args.ruleset, args.komi, "A", args.a_objective,
                           args.a_mode)
         b_nodes = args.b_nodes if args.b_nodes > 0 else args.b_visits
         b = EngineProcess(args.b_exe, args.b, args.b_model, b_nodes,
-                          b_nodes, args.time_ms, args.ruleset, args.komi, "B", args.b_objective,
+                          b_nodes, b_time, args.ruleset, args.komi, "B", args.b_objective,
                           args.b_mode)
         try:
             opening: list[tuple[int, int]] = []

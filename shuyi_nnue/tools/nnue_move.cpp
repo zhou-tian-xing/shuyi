@@ -181,6 +181,7 @@ int main(int argc, char** argv) {
     limits.cellsMax = cellsMax;
     limits.movesMax = movesMax;
     limits.objective = objective;
+    applyLimitOverrides(limits);
     const SearchResult result = searcher.search(board, limits);
     // With the win objective `score2` is a probability in half-point clothing, so
     // report the root's own heads there -- points and win probability both.

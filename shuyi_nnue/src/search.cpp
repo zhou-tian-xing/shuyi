@@ -2,11 +2,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
 namespace shuyi::nnue {
 namespace {
+
+// One env-var override, used by the tuning sweeps without recompiling.
+void readLimit(int& field, const char* name) {
+    const char* text = std::getenv(name);
+    if (!text || !*text) return;
+    char* end = nullptr;
+    const long value = std::strtol(text, &end, 10);
+    if (end && *end == '\0') field = static_cast<int>(value);
+}
 
 inline int clampScore(int v) {
     if (v > kScoreLimit) return kScoreLimit;
@@ -56,6 +66,17 @@ void Searcher::setHashMb(std::size_t megabytes) {
 void Searcher::clear() {
     tt_.clear();
     std::fill(history_.begin(), history_.end(), 0);
+}
+
+void applyLimitOverrides(SearchLimits& limits) {
+    readLimit(limits.cellsBase, "SHUYI_NNUE_CELLS_BASE");
+    readLimit(limits.cellsPerDepth, "SHUYI_NNUE_CELLS_PER_DEPTH");
+    readLimit(limits.cellsMax, "SHUYI_NNUE_CELLS_MAX");
+    readLimit(limits.movesBase, "SHUYI_NNUE_MOVES_BASE");
+    readLimit(limits.movesPerDepth, "SHUYI_NNUE_MOVES_PER_DEPTH");
+    readLimit(limits.movesMax, "SHUYI_NNUE_MOVES_MAX");
+    readLimit(limits.rootCells, "SHUYI_NNUE_ROOT_CELLS");
+    readLimit(limits.exactPlies, "SHUYI_NNUE_EXACT_PLIES");
 }
 
 int Searcher::cellWidth(int depth, bool pvNode) const {
@@ -542,7 +563,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
         if (depth >= limits.maxDepth) break;
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_).count();
-        if (timeLimitMs_ > 0 && elapsed * 2 >= timeLimitMs_) break;  // no time for +1 ply
+        if (timeLimitMs_ > 0 && elapsed * 10 >= timeLimitMs_ * 9) break;
         if (nodeLimit_ != 0 && nodes_ > nodeLimit_ / 2) break;
     }
 

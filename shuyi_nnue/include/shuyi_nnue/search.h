@@ -59,6 +59,12 @@ struct SearchLimits {
     int objective = 0;
 };
 
+// Environment overrides for tuning runs: SHUYI_NNUE_CELLS_BASE,
+// SHUYI_NNUE_CELLS_PER_DEPTH, SHUYI_NNUE_CELLS_MAX, SHUYI_NNUE_MOVES_BASE,
+// SHUYI_NNUE_MOVES_PER_DEPTH, SHUYI_NNUE_MOVES_MAX, SHUYI_NNUE_ROOT_CELLS,
+// SHUYI_NNUE_EXACT_PLIES.  Unset or unparsable variables leave the field alone.
+void applyLimitOverrides(SearchLimits& limits);
+
 struct RootMoveInfo {
     std::uint16_t move = kMoveNone;
     int score2 = 0;
