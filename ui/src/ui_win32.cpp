@@ -2134,13 +2134,14 @@ bool startEngineProcess() {
     // the board overlays and the menu availability, not the search.
     g_engineSearchOnly =
         failure.empty() && capabilities.find("display=search") != std::string::npos;
-    if (g_engineSearchOnly) {
-        if (g_ownership != OwnershipMode::Off) {
-            g_ownership = OwnershipMode::Off;
-            saveSettings();
-        }
-        syncOwnershipMenu();
+    if (g_engineSearchOnly && g_ownership == OwnershipMode::Predicted) {
+        // A depth-first search publishes no per-cell control map.  Current
+        // ownership is the board's own and stays available; predicted ownership
+        // has nothing behind it.
+        g_ownership = OwnershipMode::Off;
+        saveSettings();
     }
+    if (g_engineSearchOnly) syncOwnershipMenu();
     if (failure.empty() && g_engineChoice == EngineChoice::MctsNn &&
         capabilities.find("model=1") == std::string::npos) {
         failure = L"引擎没有加载到模型：\n" + widen(g_nnModelPath);
@@ -3350,9 +3351,10 @@ void drawNextMoves(HDC dc, const Layout& layout) {
 
 // The traditional engine's only board mark: the best move.  A depth-first
 // search does not report a value for every cell, so drawing a field of numbers
-// would be drawing data that does not exist.  The mark is deliberately one
-// shape with the piece's number in it -- no win rate, no visit count, no second
-// number to compare.
+// would be drawing data that does not exist.  The mark is a stone-sized outline
+// of the same rounded square drawStone() paints, with a blue interior so it is
+// not mistaken for the record's next-move outline; the border is the colour of
+// the side to move, so the colour says which piece would be played.
 void drawSearchBest(HDC dc, const Layout& layout, const EngineAnalysisView& analysis) {
     if (!analysis.valid || !analysis.best.valid() || isPass(analysis.best)) return;
     if (!g_position.isLegal(analysis.best)) return;
@@ -3360,9 +3362,11 @@ void drawSearchBest(HDC dc, const Layout& layout, const EngineAnalysisView& anal
     const RECT& board = layout.board;
     const int cx = board.left + xOf(analysis.best.cell) * cell + cell / 2;
     const int cy = board.top + (8 - yOf(analysis.best.cell)) * cell + cell / 2;
-    const int radius = static_cast<int>(cell * 0.42);
-    const RECT mark{cx - radius, cy - radius, cx + radius, cy + radius};
-    roundRect(dc, mark, std::max(2, radius / 4), mixColor(kBoard, kCyan, 0.30), kCyan,
+    const int radius = static_cast<int>(cell * 0.37);
+    const int corner = std::max(2, radius / 4);
+    const COLORREF ink = g_position.sideToMove() == Player::Red ? kRed : kBlack;
+    const RECT body{cx - radius, cy - radius, cx + radius, cy + radius};
+    roundRect(dc, body, corner, mixColor(kBoard, kCyan, 0.60), ink,
               std::max(2, scale(2)));
     drawTextAt(dc, std::to_wstring(analysis.best.number), cx - radius, cy - radius, radius * 2,
                radius * 2, g_fontPiece, RGB(20, 30, 38));
@@ -3387,8 +3391,18 @@ const CellAnalysisView* hoveredMark() {
 
 // The line the engine expects after the move under the cursor -- the main line, the
 // one the panel would put first at every step.  It replaces the marks while it is
-// shown: once the question is "and then what", the numbers are the clutter.
+// shown: once the question is "and then what", the numbers are the clutter.  The
+// traditional engine has exactly one mark, so hovering that marker previews the
+// published `pv`; there is no per-cell line to look up.
 const std::vector<Move>* hoveredLine() {
+    if (searchDisplay() && showsAnalysisNow()) {
+        const auto& analysis = currentAnalysis();
+        if (analysis.valid && analysis.best.valid() && !isPass(analysis.best) &&
+            g_hoverCell == analysis.best.cell && !analysis.pvLine.empty()) {
+            return &analysis.pvLine;
+        }
+        return nullptr;
+    }
     const CellAnalysisView* mark = hoveredMark();
     if (!mark) return nullptr;
     return mark->line.empty() ? nullptr : &mark->line;
@@ -3397,7 +3411,8 @@ const std::vector<Move>* hoveredLine() {
 // The forecast, drawn over the board rather than played into the position: the move
 // under the cursor first, then its replies, each one fainter than the last.  Every
 // stone says which move of the line it is, in the top-right corner, so "how far does
-// this go" is answered by the line itself and nothing else has to be drawn.
+// this go" is answered by the line itself and nothing else has to be drawn.  The
+// search-only line is the same: its first step is the move that was hovered.
 void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line) {
     const int cell = layout.cell;
     const RECT& board = layout.board;
@@ -3438,7 +3453,11 @@ void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line
 // A game against the engine keeps it off for the same reason the marks are: it is
 // advice.
 void drawOwnershipWash(HDC dc, const Layout& layout) {
-    if (g_ownership == OwnershipMode::Off || !showsAnalysisNow() || searchDisplay()) return;
+    if (g_ownership == OwnershipMode::Off || !showsAnalysisNow()) return;
+    // Predicted is a map the engine computes per cell; a traditional search has
+    // none.  The menu disables it, and a setting carried over from an MCTS engine
+    // must not make the board claim a prediction that does not exist.
+    if (g_ownership == OwnershipMode::Predicted && searchDisplay()) return;
     const EngineAnalysisView* predicted = nullptr;
     const std::array<float, kCells>* hovered = nullptr;
     if (g_ownership == OwnershipMode::Predicted) {
@@ -3563,9 +3582,9 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
         drawPreviewLine(dc, layout, *preview);
     } else {
         drawNextMoves(dc, layout);
-    }
-    if (searchDisplay() && showsAnalysisNow()) {
-        drawSearchBest(dc, layout, currentAnalysis());
+        if (searchDisplay() && showsAnalysisNow()) {
+            drawSearchBest(dc, layout, currentAnalysis());
+        }
     }
 }
 
@@ -4503,9 +4522,23 @@ void setAValue(double value) {
 // engine computes the predicted map only while that mode is on (it is one more
 // network forward per position), so the switch is also what tells it to pay.
 void setOwnershipMode(OwnershipMode mode) {
-    // A search-only engine has no per-cell map to show; inventing the board's own
-    // current control would be a different number from the one the engine publishes.
-    if (searchDisplay()) return;
+    // A search-only engine has no per-cell prediction to show.  Its `Current`
+    // mode is not the engine's map at all -- it is the position's own score, which
+    // the window can compute -- so it stays available; only `Predicted` needs a
+    // map the traditional engine never publishes.
+    if (searchDisplay()) {
+        if (mode == OwnershipMode::Predicted) {
+            g_engineMessage = L"传统引擎没有预测 ownership；可显示当前 ownership 或关闭";
+            refresh();
+            return;
+        }
+        if (g_ownership == mode) return;
+        g_ownership = mode;
+        saveSettings();
+        syncOwnershipMenu();
+        refresh();
+        return;
+    }
     if (mode == OwnershipMode::Predicted && g_engineChoice != EngineChoice::Off && g_engineReady &&
         !g_engineOwnership) {
         // An engine or a model without the head: saying so is the whole answer.
@@ -4543,10 +4576,13 @@ void setOwnershipMode(OwnershipMode mode) {
 
 void syncOwnershipMenu() {
     if (!g_analyseMenu) return;
-    const UINT enabled = searchDisplay() ? MF_GRAYED : MF_ENABLED;
-    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_OFF, MF_BYCOMMAND | enabled);
-    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_CURRENT, MF_BYCOMMAND | enabled);
-    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_PREDICTED, MF_BYCOMMAND | enabled);
+    const bool search = searchDisplay();
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_OFF, MF_BYCOMMAND | MF_ENABLED);
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_CURRENT, MF_BYCOMMAND | MF_ENABLED);
+    // Predicted needs a per-cell map.  A traditional search never sends one, so
+    // the item stays visible but greyed instead of pretending to be a choice.
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_PREDICTED,
+                   MF_BYCOMMAND | (search ? MF_GRAYED : MF_ENABLED));
     int id = ID_OWNERSHIP_OFF;
     if (g_ownership == OwnershipMode::Current) id = ID_OWNERSHIP_CURRENT;
     else if (g_ownership == OwnershipMode::Predicted) id = ID_OWNERSHIP_PREDICTED;
@@ -6104,6 +6140,11 @@ void showGuide() {
             L"搜索量（节点）、搜索层数、分值、用时；没有胜率、没有目差、没有每个点的价值，"
             L"也没有候选列表。左侧面板因此只画这几项，棋盘只标最优点，棋谱行不画评估色块，"
             L"也不画走势图。\n";
+    text += L"· 最优点是一个和棋子同形状、同大小的圆角方框，内部蓝色、边框是下一手的颜色；"
+            L"框里的数字是下一手要落的数字。鼠标停在最优点上，棋盘会按主变从第 1 手开始"
+            L"依次画出后续，右上角的黄色数字是步序（第 1 手也有）。\n";
+    text += L"· 分析 → ownership 里，传统引擎可以 不显示 或 显示当前 ownership（当前局面自己"
+            L"算出的归属）；预测 ownership 需要网络的逐格地图，传统引擎没有，所以这一项是灰的。\n";
     text += L"· 这里的“搜索量”是节点数：分析量填 512 就是这次搜索最多约 512 个节点；"
             L"时间预算到点由窗口发 stop。它不保存搜索树（capabilities 里的 stateless=1），"
             L"所以自动分析不能靠“继续同一棵树”来扩展一个点，每个点都是一次独立搜索。\n";

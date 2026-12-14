@@ -439,6 +439,9 @@ void testSaveSearchOnlyAnalysis() {
           "the search-only analysis keeps its engine and depth");
     check(back.pv == "b2:5,c3:4" && back.best == moveAt("b2-5"),
           "the line and best move keep the search panel populated");
+    check(back.pvLine.size() == 2 && back.pvLine[0] == moveAt("b2-5") &&
+              back.pvLine[1] == moveAt("c3-4"),
+          "the loaded line is available to the hover preview");
 }
 
 } // namespace

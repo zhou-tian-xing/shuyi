@@ -350,6 +350,9 @@ void testSearchOnlyAnalysis() {
     check(view.depth == 4, "search depth");
     check(view.hasScore && view.averageScore == 1.636, "search score");
     check(view.pv == "b2:9,f4:1,g3:2,d3:1", "principal variation");
+    check(view.pvLine.size() == 4 && view.pvLine[0] == view.best &&
+              view.pvLine[1] == Move(sq("f4"), 1),
+          "principal variation is parsed for the hover preview");
     check(view.candidates.empty(), "no invented candidate rows");
     check(rankAnalysisCells(view, Position{}).empty(), "no invented board cells");
 }

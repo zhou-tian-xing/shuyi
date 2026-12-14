@@ -638,6 +638,21 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
             view.turn = value;
         } else if (key == "pv") {
             view.pv = value;
+            // The board preview needs moves, not the text form.  A record is the
+            // only way a search-only analysis survives its engine, so the line
+            // has to be rebuilt here as well as in the protocol parser.
+            view.pvLine.clear();
+            std::size_t start = 0;
+            while (start <= value.size()) {
+                const std::size_t comma = value.find(',', start);
+                const std::string token =
+                    value.substr(start, comma == std::string::npos ? std::string::npos
+                                                                  : comma - start);
+                const Move move = parseMoveToken(token);
+                if (move.valid()) view.pvLine.push_back(move);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
         }
         // An unknown key is skipped: a newer writer may add fields.
     }

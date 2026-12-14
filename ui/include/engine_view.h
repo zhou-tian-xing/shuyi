@@ -60,6 +60,10 @@ struct EngineAnalysisView {
     double averageScore = 0.0;
     long long elapsedMs = 0;
     std::string pv;
+    // The same principal variation as moves, best move first.  `pv` is the
+    // engine's spelling kept for the record; `pvLine` is what the board draws
+    // when the best point is under the cursor.
+    std::vector<Move> pvLine;
     std::vector<AnalysisCandidateView> candidates;
     std::array<CellAnalysisView, kCells> cells{};
     std::array<bool, kCells> hasCell{};

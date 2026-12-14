@@ -204,6 +204,8 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
             if (!step.isString()) continue;
             if (!view.pv.empty()) view.pv += ",";
             view.pv += step.asString();
+            const Move move = parseMoveToken(step.asString());
+            if (move.valid()) view.pvLine.push_back(move);
         }
     }
 
