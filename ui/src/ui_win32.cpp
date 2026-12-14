@@ -3653,7 +3653,10 @@ bool chartNodeAt(POINT point, int* node) {
 // through the node on screen, and on to the end of the game.  Only at the node on
 // screen is the first alternative drawn dashed as well, because that is the fork
 // the user is looking at; a fork further along is not, it just follows the trunk.
-void drawChart(HDC dc, const RECT& box) {
+// `scoreOnly` is for the traditional engine: it has a score but no win rate, so
+// the chart keeps the score curve and drops the win-rate band instead of drawing
+// a flat 50% line that would be invented data.
+void drawChart(HDC dc, const RECT& box, bool scoreOnly = false) {
     if (box.bottom - box.top < scale(60)) return;
     const int node = g_record.current();
     const int width = box.right - box.left;
@@ -3722,11 +3725,16 @@ void drawChart(HDC dc, const RECT& box) {
 
     // The win-rate band.  There is no alpha on a GDI bitmap, so "half transparent"
     // is a colour mixed towards the panel: two faint lines at 100% and 0% so a curve
-    // near the edge reads as "one side is winning", not as a clipped line.
-    const COLORREF band = mixColor(kPanelDeep, kCyan, 0.40);
-    line(dc, plotLeft, plotTop, plotRight, plotTop, band);
-    line(dc, plotLeft, plotBottom, plotRight, plotBottom, band);
-    line(dc, plotLeft, yWin(0.5), plotRight, yWin(0.5), RGB(58, 66, 80));
+    // near the edge reads as "one side is winning", not as a clipped line.  A
+    // score-only chart has no win-rate axis at all; its zero line is drawn below.
+    if (!scoreOnly) {
+        const COLORREF band = mixColor(kPanelDeep, kCyan, 0.40);
+        line(dc, plotLeft, plotTop, plotRight, plotTop, band);
+        line(dc, plotLeft, plotBottom, plotRight, plotBottom, band);
+        line(dc, plotLeft, yWin(0.5), plotRight, yWin(0.5), RGB(58, 66, 80));
+    } else {
+        line(dc, plotLeft, yScore(0.0), plotRight, yScore(0.0), RGB(58, 66, 80));
+    }
 
     // Score labels, +step, -step, ... up to the range.  Every one also gets a faint
     // rule, so a point's margin can be read off the chart instead of guessed.
@@ -3778,9 +3786,11 @@ void drawChart(HDC dc, const RECT& box) {
                 // GDI only draws a dashed style on a one-pixel pen: a thicker one
                 // is solid whatever the style says.
                 const int penWidth = dashed ? 1 : 2;
-                line(dc, xAt(firstColumn + previous), yWin(redWinRate(before, depthBefore)),
-                     xAt(firstColumn + static_cast<int>(i)), yWin(redWinRate(view, depthNow)),
-                     winColour, penWidth, dashed);
+                if (!scoreOnly) {
+                    line(dc, xAt(firstColumn + previous), yWin(redWinRate(before, depthBefore)),
+                         xAt(firstColumn + static_cast<int>(i)), yWin(redWinRate(view, depthNow)),
+                         winColour, penWidth, dashed);
+                }
                 if (before.hasScore && view.hasScore) {
                     line(dc, xAt(firstColumn + previous), yScore(redScore(before, depthBefore)),
                          xAt(firstColumn + static_cast<int>(i)), yScore(redScore(view, depthNow)),
@@ -3801,8 +3811,10 @@ void drawChart(HDC dc, const RECT& box) {
             const int dot = here ? scale(4) : (dim ? scale(2) : scale(3));
             const int cx = xAt(firstColumn + static_cast<int>(i));
             const int depth = g_record.depth(nodes[i]);
-            filledCircle(dc, cx, yWin(redWinRate(view, depth)), dot,
-                         dim ? mixColor(kPanelDeep, kCyan, 0.6) : kCyan);
+            if (!scoreOnly) {
+                filledCircle(dc, cx, yWin(redWinRate(view, depth)), dot,
+                             dim ? mixColor(kPanelDeep, kCyan, 0.6) : kCyan);
+            }
             if (view.hasScore) {
                 filledCircle(dc, cx, yScore(redScore(view, depth)), dot,
                              dim ? mixColor(kPanelDeep, kGold, 0.6) : kGold);
@@ -3828,8 +3840,8 @@ Outcome reviewOutcome() {
 }
 
 // The traditional engine's whole answer, written as the engine reports it.  A
-// win rate, a margin, five candidate rows or a curve over the game are MCTS
-// outputs; this search has none of them, so the panel has none of them either.
+// win rate, a margin or five candidate rows are MCTS outputs; this search has none
+// of them.  Its trend chart plots the score it does publish, never a win rate.
 std::wstring searchPvText(const EngineAnalysisView& view) {
     if (view.pv.empty()) return L"--";
     std::wstring text;
@@ -3901,6 +3913,24 @@ void drawSearchPanel(HDC dc, const Layout& layout) {
     y += scale(32);
 
     const bool have = analysis.valid;
+    // The same red/black split the MCTS panel has, but its position comes from the
+    // score, not a win rate.  [-5, 5] is the useful range of a position value:
+    // +5 fills the bar red, -5 fills it black, 0 is the midpoint.  A traditional
+    // search publishes no win rate, so this is the only honest way to place it.
+    double redPart = 0.5;
+    if (have && analysis.hasScore) {
+        const double redScore = side == Player::Red ? analysis.averageScore
+                                                    : -analysis.averageScore;
+        redPart = std::clamp((redScore + 5.0) / 10.0, 0.0, 1.0);
+    }
+    RECT split{x, y, x + width, y + scale(10)};
+    roundRect(dc, split, scale(5), RGB(20, 22, 27));
+    RECT redSplit = split;
+    redSplit.right = split.left + static_cast<int>(
+                                      std::lround((split.right - split.left) * redPart));
+    if (redSplit.right > redSplit.left) roundRect(dc, redSplit, scale(5), kRed);
+    y += scale(10) + scale(14);
+
     drawTextAt(dc, L"最优着法", x, y, width, scale(18), g_fontSmall, kMuted,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     y += scale(22);
@@ -3959,6 +3989,15 @@ void drawSearchPanel(HDC dc, const Layout& layout) {
         if (shown == L"V4E") shown = L"V4-E";
         drawTextAt(dc, L"模式 " + shown, x, y, width, scale(18), g_fontSmall,
                    kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += scale(26);
+
+    // Search-only chart: a score curve, no win-rate curve.  It is the same record
+    // trunk the MCTS chart follows, so stepping through the game keeps the same
+    // "where am I" line and a click still jumps to that move.
+    const int chartBottom = box.bottom - scale(12);
+    if (chartBottom - y >= scale(80)) {
+        drawChart(dc, RECT{x, y, x + width, chartBottom}, true);
     }
 }
 
@@ -6138,8 +6177,9 @@ void showGuide() {
             L"按 1 - clamp((手数-14)/8, 0, 1) 递减。J 是严格高低数字阵型的协同分。\n";
     text += L"· 这是一个深度优先的 alpha-beta 搜索，不是 MCTS。它只发布：最优点、主变、"
             L"搜索量（节点）、搜索层数、分值、用时；没有胜率、没有目差、没有每个点的价值，"
-            L"也没有候选列表。左侧面板因此只画这几项，棋盘只标最优点，棋谱行不画评估色块，"
-            L"也不画走势图。\n";
+            L"也没有候选列表。左侧面板因此只画这几项；棋盘只标最优点，棋谱行不画评估色块。"
+            L"面板底部仍有分值横条和走势图：横条把分值 [-5,5] 映射到红黑比例，走势图画的是"
+            L"每一手的分值，不是胜率。\n";
     text += L"· 最优点是一个和棋子同形状、同大小的圆角方框，内部蓝色、边框是下一手的颜色；"
             L"框里的数字是下一手要落的数字。鼠标停在最优点上，棋盘会按主变从第 1 手开始"
             L"依次画出后续，右上角的黄色数字是步序（第 1 手也有）。\n";

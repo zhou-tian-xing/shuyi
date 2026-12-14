@@ -534,11 +534,11 @@ ctest --test-dir build/shuyi_prob --output-on-failure
 
 没有 `winrate`、`moves`、`cells`、`ownership`。`capabilities` 的
 `display=search` 是给前端的硬信号：主 UI 据此显示“最优着法 / 主变 / 搜索量 /
-层数 / 分值”的搜索面板，不画胜率、目差、候选列表、预测 ownership 或走势图；
-棋盘只标最优点。当前 ownership 是局面自己算的，不是引擎字段，所以仍然可选；
-预测 ownership 需要网络的逐格地图，传统引擎没有。棋谱的 `#node` 行同时保存
-`engine` / `mode` / `turn` / `pv` / `depth`，传统引擎的分析不写 `wr`，重新打开时
-仍按搜索面板显示。
+层数 / 分值”的搜索面板，不画胜率、目差、候选列表或预测 ownership；棋盘只标最优点。
+它仍然画分值横条（[-5,5] 映射到红黑比例）和分值走势图（只画 score 曲线）；
+当前 ownership 是局面自己算的，不是引擎字段，所以仍然可选；预测 ownership 需要网络的
+逐格地图，传统引擎没有。棋谱的 `#node` 行同时保存 `engine` / `mode` / `turn` / `pv` /
+`depth`，传统引擎的分析不写 `wr`，重新打开时仍按搜索面板显示。
 
 这不是把 MCTS 面板“藏起来”：面板里根本没有那些数字，画出来就是前端自己造的。
 
