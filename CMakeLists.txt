@@ -34,6 +34,10 @@ option(SHUYI_BUILD_TOOLS "Build developer tools (not part of any release)" OFF)
 # the shipped engine yet -- the MCTS-NN engine is still what the UI talks to --
 # but it builds and tests with everything else so it cannot rot.
 option(SHUYI_BUILD_NNUE "Build the NNUE searcher (shuyi_nnue)" ON)
+# The probability-territory engine and its tools.  It is a separate binary and
+# does not link the MCTS engine or the NNUE evaluator; prob_match optionally
+# compiles the policy network's CPU forward pass to play against its raw policy.
+option(SHUYI_BUILD_PROB "Build the probability-territory engine (shuyi_prob)" ON)
 
 enable_testing()
 
@@ -53,6 +57,9 @@ if(SHUYI_BUILD_TOOLS)
 endif()
 if(SHUYI_BUILD_NNUE)
     add_subdirectory(shuyi_nnue)
+endif()
+if(SHUYI_BUILD_PROB)
+    add_subdirectory(shuyi_prob)
 endif()
 
 # The training tools have no compiled code, but their arithmetic decides whether a
