@@ -27,7 +27,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from .patterns import CELLS, CELL_GROUP, CODEBOOK_SIZE
+from .patterns import (ARM_MULTISETS, CELLS, CELL_GROUP, CODEBOOK_SIZE, STATES,
+                       arm_multiset_table)
 
 CHANNELS = 32
 HIDDEN1 = 64
@@ -47,11 +48,57 @@ def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
     return g
 
 
+class CrossMapping(nn.Module):
+    """The pattern codebook as a tiny shared-parameter network, not a table.
+
+    Rapfi (arXiv:2503.13178 §3.3) trains the pattern features with a small
+    convolution whose weights are shared across every occurrence and exports
+    the finished network as the codebook; an embedding of 177k rows leaves the
+    rare rows without a gradient and overfits the common ones.  Here the shared
+    parameters are an embedding per slot state plus an MLP over (centre state,
+    sum of arm states), permutation-invariant because the pattern index keeps
+    the arms as a sorted multiset.  `table()` evaluates it on all 177,100
+    patterns, which is exactly what the existing SHUYINUE v2 export stores.
+    """
+
+    def __init__(self, channels: int, state_dim: int = 16, hidden: int = 64):
+        super().__init__()
+        self.channels = channels
+        self.state_dim = state_dim
+        self.register_buffer("arm_table", torch.from_numpy(arm_multiset_table()).long(),
+                             persistent=False)
+        self.arm_emb = nn.Embedding(STATES, state_dim)
+        self.centre_emb = nn.Embedding(STATES, state_dim)
+        self.h1 = nn.Linear(2 * state_dim, hidden)
+        self.h2 = nn.Linear(hidden, channels)
+        nn.init.normal_(self.arm_emb.weight, std=0.5)
+        nn.init.normal_(self.centre_emb.weight, std=0.5)
+        nn.init.normal_(self.h1.weight, std=0.5 / (2 * state_dim) ** 0.5)
+        nn.init.zeros_(self.h1.bias)
+        nn.init.normal_(self.h2.weight, std=0.15 / hidden ** 0.5)
+        nn.init.zeros_(self.h2.bias)
+
+    def lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        indices = indices.long()
+        centre = indices // ARM_MULTISETS
+        arms = self.arm_table[indices % ARM_MULTISETS]
+        h = torch.cat([self.arm_emb(arms).sum(dim=-2), self.centre_emb(centre)], dim=-1)
+        return self.h2(torch.relu(self.h1(h)))
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.lookup(indices)
+
+    def table(self) -> torch.Tensor:
+        index = torch.arange(CODEBOOK_SIZE, device=self.arm_table.device)
+        return self.lookup(index)
+
+
 class ShuyiNnue(nn.Module):
     def __init__(self, channels: int = CHANNELS, hidden1: int = HIDDEN1,
                  hidden2: int = HIDDEN2, globals_dim: int = GLOBALS, groups: int = GROUPS,
                  context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0,
-                 spatial: bool = False):
+                 spatial: bool = False, codebook: str = "table",
+                 codebook_state: int = 16, codebook_hidden: int = 64):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -63,11 +110,15 @@ class ShuyiNnue(nn.Module):
         self.cell_mlp = cell_mlp
         self.cell_id_dim = cell_id
         self.spatial = spatial
+        self.codebook_mode = codebook
         # v4 feeds rows, columns and the number ledger after the pooled blocks.
         self.value_inputs = (28 * channels + CONTEST + globals_dim if spatial
                              else 10 * channels + globals_dim)
-        self.codebook = nn.Embedding(CODEBOOK_SIZE, channels)
-        nn.init.normal_(self.codebook.weight, std=0.05)
+        if codebook == "mapping":
+            self.codebook = CrossMapping(channels, codebook_state, codebook_hidden)
+        else:
+            self.codebook = nn.Embedding(CODEBOOK_SIZE, channels)
+            nn.init.normal_(self.codebook.weight, std=0.05)
 
         # Policy head.
         self.cell_w = nn.Parameter(torch.zeros(channels))

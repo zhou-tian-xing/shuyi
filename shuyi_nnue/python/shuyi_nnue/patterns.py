@@ -116,3 +116,22 @@ def cross_cells(cell: int) -> list[int]:
 
 def cross_index(board: np.ndarray, cell: int) -> int:
     return int(cross_indices(np.asarray(board, dtype=np.int8)[None, :])[0, cell])
+
+
+def arm_multiset_table() -> np.ndarray:
+    """Inverse of the arm rank: table[rank] is the sorted four-slot multiset.
+
+    The pattern index keeps only the multiset, so a network that produces the
+    codebook from the raw pattern (`CrossMapping` in model.py) needs to decode
+    an index back into the five slots before it can embed them.
+    """
+    table = np.zeros((ARM_MULTISETS, ARMS), dtype=np.int32)
+    for a in range(STATES):
+        for b in range(a, STATES):
+            for c in range(b, STATES):
+                for d in range(c, STATES):
+                    rank = int(BINOM[a, 1] + BINOM[b + 1, 2] + BINOM[c + 2, 3]
+                               + BINOM[d + 3, 4])
+                    table[rank] = (a, b, c, d)
+    return table
+

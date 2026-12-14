@@ -70,6 +70,16 @@ def test_cross_cells() -> None:
     assert len(patterns.cross_cells(4)) == 4
 
 
+def test_arm_multiset_table_inverts_rank() -> None:
+    table = patterns.arm_multiset_table()
+    assert table.shape == (patterns.ARM_MULTISETS, patterns.ARMS)
+    for rank in range(patterns.ARM_MULTISETS):
+        arms = sorted(int(v) for v in table[rank])
+        assert list(table[rank]) == arms
+        rebuilt = int(sum(patterns.BINOM[arms[k] + k, k + 1] for k in range(4)))
+        assert rebuilt == rank
+
+
 def test_center_and_arm_encoding() -> None:
     # A red 9 at the centre and nothing else: the centre's own cross is
     # (red 9, 4 empty arms).

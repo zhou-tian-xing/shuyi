@@ -109,8 +109,12 @@ def load_weights_into(model, path: str) -> None:
     arrays = export.read_model(path)
     cells = arrays.cell_pos.reshape(-1).shape[0]
     with torch.no_grad():
-        model.codebook.weight.copy_(
-            torch.from_numpy(arrays.codebook.astype(np.float32) / export.FEATURE_SCALE))
+        if hasattr(model.codebook, "weight"):
+            model.codebook.weight.copy_(
+                torch.from_numpy(arrays.codebook.astype(np.float32) / export.FEATURE_SCALE))
+        else:
+            raise SystemExit("a mapping codebook cannot be resumed from a table; "
+                             "train it from scratch")
         model.cell_w.copy_(torch.from_numpy(arrays.cell_w.astype(np.float32) / export.POLICY_SCALE))
         model.cell_b.copy_(torch.tensor([arrays.cell_b]))
         model.cell_pos.copy_(torch.from_numpy(arrays.cell_pos.astype(np.float32)).reshape(-1))
@@ -177,6 +181,14 @@ def main() -> int:
     parser.add_argument("--spatial", type=int, default=1, choices=(0, 1),
                         help="1 feeds rows, columns and the number ledger to the "
                              "value head (format v4); 0 keeps the v2/v3 pooled input")
+    parser.add_argument("--codebook", choices=("table", "mapping"), default="table",
+                        help="'table' is the free 177,100-row embedding; 'mapping' "
+                             "grows a tiny shared-parameter network over the cross "
+                             "and exports its table (Rapfi §3.3)")
+    parser.add_argument("--codebook-state", type=int, default=16,
+                        help="mapping codebook: width of the per-state embedding")
+    parser.add_argument("--codebook-hidden", type=int, default=64,
+                        help="mapping codebook: hidden width of the MLP")
     parser.add_argument("--no-export", action="store_true",
                         help="train without writing SHUYINUE files (prototypes that "
                              "the exporter cannot represent yet)")
@@ -264,20 +276,30 @@ def main() -> int:
 
     model = ShuyiNnue(context=args.context, attn=args.attn,
                       cell_mlp=args.cell_mlp, cell_id=args.cell_id,
-                      spatial=bool(args.spatial))
+                      spatial=bool(args.spatial), codebook=args.codebook,
+                      codebook_state=args.codebook_state,
+                      codebook_hidden=args.codebook_hidden)
     if args.resume:
         load_weights_into(model, args.resume)
         print(f"resumed from {args.resume}", flush=True)
     model = model.to(device)
 
-    optimiser = torch.optim.AdamW(
-        [
-            {"params": [model.codebook.weight], "lr": args.codebook_lr,
-             "weight_decay": args.codebook_decay},
-            {"params": [p for name, p in model.named_parameters() if name != "codebook.weight"],
-             "lr": args.lr, "weight_decay": args.weight_decay},
-        ]
-    )
+    if args.codebook == "mapping":
+        # The mapping network is small: it takes the ordinary learning rate and
+        # decay, and the codebook rate would be far too hot for it.
+        optimiser = torch.optim.AdamW(
+            [{"params": list(model.parameters()), "lr": args.lr,
+              "weight_decay": args.weight_decay}]
+        )
+    else:
+        optimiser = torch.optim.AdamW(
+            [
+                {"params": [model.codebook.weight], "lr": args.codebook_lr,
+                 "weight_decay": args.codebook_decay},
+                {"params": [p for name, p in model.named_parameters() if name != "codebook.weight"],
+                 "lr": args.lr, "weight_decay": args.weight_decay},
+            ]
+        )
     steps_per_epoch = max(1, math.ceil(len(train_idx) / args.batch))
     total_steps = steps_per_epoch * args.epochs
     warmed = 0
@@ -361,7 +383,9 @@ def main() -> int:
             batch = order[begin : begin + args.batch]
             total, policy, value, win, t1, t5, mae = loss_and_stats(batch)
             lr_scale = max(0.05, 0.5 * (1.0 + math.cos(math.pi * warmed / max(1, total_steps))))
-            for group, base in zip(optimiser.param_groups, (args.codebook_lr, args.lr)):
+            bases = ((args.lr,) if args.codebook == "mapping"
+                     else (args.codebook_lr, args.lr))
+            for group, base in zip(optimiser.param_groups, bases):
                 group["lr"] = base * lr_scale
             optimiser.zero_grad(set_to_none=True)
             total.backward()

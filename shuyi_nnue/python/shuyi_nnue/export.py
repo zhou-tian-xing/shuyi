@@ -340,8 +340,12 @@ def arrays_from_torch(model) -> Arrays:
         def f32(t):
             return t.detach().cpu().numpy().astype(np.float32)
 
+        # A `CrossMapping` codebook has no `weight`; materialise its 177,100-row
+        # table, which is the only thing the file format stores.
+        codebook = (model.codebook.weight if hasattr(model.codebook, "weight")
+                    else model.codebook.table())
         return Arrays(
-            codebook=quantize_codebook(model.codebook.weight.detach().cpu().numpy()),
+            codebook=quantize_codebook(codebook.detach().cpu().numpy()),
             cell_w=quantize_policy(model.cell_w.detach().cpu().numpy()),
             cell_b=float(model.cell_b.detach().cpu()),
             cell_pos=f32(model.cell_pos).reshape(-1),
