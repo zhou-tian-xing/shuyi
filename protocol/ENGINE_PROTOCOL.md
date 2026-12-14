@@ -222,9 +222,14 @@ it is looking at without flipping signs. They are sent only after `set_hover`, o
 while `set_ownership` is on, and only when the engine has an answer: a child that
 is finished or solvable is answered by the solver, a child the search has already
 reached by that node's own map -- the board and the pointer then agree -- and a
-move that was never searched by the network's head. `hover` names the move the map
-belongs to, because the pointer may have moved on by the time the analysis is
-published; a front end must compare it with the mark it is drawing.
+move that was never searched by the network's head. A move the search never
+searched itself is still answered when it is the mirror image of one it did: a
+symmetry of the position makes the two the same game, so the search keeps one of
+them and the map is the kept node's, rotated back onto this board -- the same rule
+`cells` uses, which is why every mark the board draws answers a hover. `hover`
+names the move the map belongs to, because the pointer may have moved on by the
+time the analysis is published; a front end must compare it with the mark it is
+drawing.
 
 The engine puts the map in whatever it publishes next: every `info` line during a
 search, and the answer to `report`. An idle engine publishes nothing by itself, so

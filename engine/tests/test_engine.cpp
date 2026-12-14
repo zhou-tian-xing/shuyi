@@ -645,6 +645,77 @@ void testHoverOwnershipUsesTheTree() {
 }
 
 
+// Every mark the board draws answers a hover, including the ones whose own edge the
+// search never opened.  A mark and its mirror image are the same game, so the search
+// keeps one edge per symmetry class and the board derives the other cell from it; the
+// map under the pointer has to be derived the same way.  Reading only the edge the
+// mark itself owns left every mirrored mark with no map at all while a search was
+// running -- and the empty board is nothing but mirrored marks -- so the pointer
+// stopped working exactly where it was used most.
+void testHoverOwnershipOfMirroredMarks() {
+    Position position;   // the empty board: the whole symmetry group
+    position.setRuleset(Ruleset::NoPass);
+    EngineOptions options = optionsFor(64);
+    options.nnOverride = fieldOwnershipHook();
+    options.reportOwnership = true;
+    options.mctsRootWidth = 8;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    SearchRequest first;
+    first.visits = 400;
+    const Analysis analysis = engine->search(position, first);
+    CHECK(analysis.valid);
+    CHECK(analysis.cells.size() >= 4);
+
+    // Two marks in one symmetry class: one owns the edge the search spent its
+    // visits on, the other is drawn from that edge.  Hovering has to answer for both.
+    int pair[2] = {-1, -1};
+    for (const CellAnalysis& a : analysis.cells) {
+        for (const CellAnalysis& b : analysis.cells) {
+            if (b.cell <= a.cell || a.move.number != b.move.number) continue;
+            for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
+                if (Position::transformCell(a.move.cell, symmetry) == b.move.cell) {
+                    pair[0] = a.cell;
+                    pair[1] = b.cell;
+                    break;
+                }
+            }
+            if (pair[0] >= 0) break;
+        }
+        if (pair[0] >= 0) break;
+    }
+    CHECK(pair[0] >= 0);
+    CHECK(pair[1] >= 0);
+
+    for (const int cell : pair) {
+        Move move{};
+        for (const CellAnalysis& mark : analysis.cells) {
+            if (mark.cell == cell) move = mark.move;
+        }
+        CHECK(move.valid());
+        engine->setHoveredMove(move);
+        // A stream update, not a report: `snapshot` may not afford the network, so a
+        // map here can only have come from the tree.
+        SearchRequest extend;
+        extend.visits = 900;
+        extend.reportIntervalMs = 1;
+        Analysis streamed;
+        extend.onUpdate = [&streamed](const Analysis& update) { streamed = update; };
+        engine->search(position, extend);
+        CHECK(streamed.hasHoverOwnership);
+        CHECK(streamed.hoverMove == move);
+        // And it is the node the search built, not a fresh guess of the same
+        // position: the hook's own map is what an unanswered hover would fall back to.
+        Position child = position;
+        CHECK(child.play(move));
+        const std::array<float, kCells> oneShot = ownershipField(child);
+        double away = 0.0;
+        for (int index = 0; index < kCells; ++index) {
+            away += std::fabs(streamed.hoverOwnership[index] - oneShot[index]);
+        }
+        CHECK(away > 0.5);
+    }
+}
+
 // A solved position has no tree, but the hover preview still has to show what
 // happens next -- the network path publishes one line per cell and this is the same
 // promise.  Every line must start with its own move and every move in it must be a
@@ -1506,6 +1577,7 @@ int runEngineTests() {    testEngineKinds();
     testTreeOwnershipFrame();
     testTreeOwnershipSingleEdge();
     testHoverOwnershipUsesTheTree();
+    testHoverOwnershipOfMirroredMarks();
     testExactEndgamePublished();
     testSymmetryReport();
     testVisitBudget();

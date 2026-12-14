@@ -275,16 +275,33 @@ public:
             }
         }
         if (!nodesEmpty() && rootValid_ && rootKey_ == position.key()) {
-            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-                const Edge& edge = edges_[firstEdge_[root_] + i];
-                if (edge.child < 0 || edge.visits == 0 || !(edge.move == move)) continue;
-                // The search already answered this question: use the child's own
-                // map rather than a fresh guess, so a mark the board draws and the
-                // hover over it cannot tell two different stories.
-                std::array<float, kCells> map{};
-                expectedOwnership(edge.child, child, map);
-                for (int cell = 0; cell < kCells; ++cell) out[cell] = -map[cell];
-                return true;
+            // The move under the pointer does not have to own the edge the search
+            // spent its visits on: the board draws that move from the edge of its
+            // mirror image (see the cell loop in `snapshot`), so the hover has to
+            // read the same edge, or pointing at the drawn mark answers nothing at
+            // all -- which is what every mark of a symmetric position used to do.
+            int image = 0;
+            const int chosen = rootEdgeForCell(move.cell, move.number, &image);
+            if (chosen >= 0) {
+                const Edge& own = edges_[chosen];
+                const Edge& owner = edges_[own.representative];
+                if (owner.child >= 0 && owner.visits > 0) {
+                    Position ownerChild = position;
+                    if (ownerChild.play(owner.move)) {
+                        std::array<float, kCells> map{};
+                        expectedOwnership(owner.child, ownerChild, map);
+                        const int line =
+                            own.transform == 0 || image == 0
+                                ? own.transform + image
+                                : composeSymmetry(own.transform, image);
+                        for (int cell = 0; cell < kCells; ++cell) {
+                            const int onto =
+                                line == 0 ? cell : Position::transformCell(cell, line);
+                            out[onto] = -map[cell];
+                        }
+                        return true;
+                    }
+                }
             }
         }
         if (!allowCostly) return false;
@@ -293,6 +310,59 @@ public:
         if (!options_.nnOverride->ownership(child, options_.aValue, map)) return false;
         for (int cell = 0; cell < kCells; ++cell) out[cell] = -map[cell];
         return true;
+    }
+
+    // The root edge that answers for `cell`, and the symmetry that carries its
+    // representative's frame onto this board.  A node does not have to own the edge
+    // it reports -- a move and its mirror image lead to the same game, so the
+    // search keeps one of them and the other cell is derived from it.  `number` 0
+    // accepts any piece number.  Returns the edge index, or -1 when nothing in the
+    // tree maps onto the cell.
+    int rootEdgeForCell(int cell, int number, int* image) const {
+        const std::uint8_t rootSymmetry = symmetry_[root_];
+        int chosen = -1;
+        int chosenImage = 0;
+        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+            const int e = firstEdge_[root_] + i;
+            if (number != 0 && edges_[e].move.number != number) continue;
+            int found = -1;
+            if (edges_[e].move.cell == cell) {
+                found = 0;
+            } else if (rootSymmetry > 1) {
+                for (int s = 1; s < Position::kSymmetryCount; ++s) {
+                    if (((rootSymmetry >> s) & 1u) == 0) continue;
+                    if (Position::transformCell(edges_[e].move.cell, s) == cell) {
+                        found = s;
+                        break;
+                    }
+                }
+            }
+            if (found < 0) continue;
+            const Edge& owner = edges_[edges_[e].representative];
+            const Edge& incumbent = chosen >= 0 ? edges_[edges_[chosen].representative] : edges_[e];
+            if (chosen < 0 || owner.visits > incumbent.visits ||
+                (owner.visits == incumbent.visits && edges_[e].prior > edges_[chosen].prior)) {
+                chosen = e;
+                chosenImage = found;
+            }
+        }
+        if (chosen >= 0 && image) *image = chosenImage;
+        return chosen;
+    }
+
+    // The rotation that is `first` followed by `second`.
+    int composeSymmetry(int first, int second) const {
+        for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
+            bool same = true;
+            for (int cell = 0; cell < kCells && same; ++cell) {
+                if (Position::transformCell(Position::transformCell(cell, first), second) !=
+                    Position::transformCell(cell, symmetry)) {
+                    same = false;
+                }
+            }
+            if (same) return symmetry;
+        }
+        return 0;
     }
 
     // Publish that map with an analysis.  A stale answer is always cleared first:
@@ -1758,48 +1828,10 @@ private:
         // interior node and `play` carried into the root position); then the
         // representative is the only edge of its class that exists at all, and the
         // image has to be derived from the position's symmetry, not from an edge.
-        const std::uint8_t rootSymmetry = symmetry_[root_];
-        // Symmetries compose: the line of an image cell is the representative's
-        // subtree seen through `first` and then `second`.
-        const auto composeSymmetry = [](int first, int second) {
-            for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
-                bool same = true;
-                for (int cell = 0; cell < kCells && same; ++cell) {
-                    if (Position::transformCell(Position::transformCell(cell, first), second) !=
-                        Position::transformCell(cell, symmetry)) {
-                        same = false;
-                    }
-                }
-                if (same) return symmetry;
-            }
-            return 0;
-        };
+        // `rootEdgeForCell` is that rule, and the hovered map reads it too.
         for (int cell = 0; cell < kCells; ++cell) {
-            int chosen = -1;
             int chosenSymmetry = 0;
-            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-                const int e = firstEdge_[root_] + i;
-                int image = -1;
-                if (edges_[e].move.cell == cell) {
-                    image = 0;
-                } else if (rootSymmetry > 1) {
-                    for (int s = 1; s < Position::kSymmetryCount; ++s) {
-                        if (((rootSymmetry >> s) & 1u) == 0) continue;
-                        if (Position::transformCell(edges_[e].move.cell, s) == cell) {
-                            image = s;
-                            break;
-                        }
-                    }
-                }
-                if (image < 0) continue;
-                const Edge& owner = edges_[edges_[e].representative];
-                const Edge& incumbent = chosen >= 0 ? edges_[edges_[chosen].representative] : edges_[e];
-                if (chosen < 0 || owner.visits > incumbent.visits ||
-                    (owner.visits == incumbent.visits && edges_[e].prior > edges_[chosen].prior)) {
-                    chosen = e;
-                    chosenSymmetry = image;
-                }
-            }
+            const int chosen = rootEdgeForCell(cell, 0, &chosenSymmetry);
             if (chosen < 0) continue;
             const Edge& own = edges_[chosen];
             const Edge& edge = edges_[own.representative];
