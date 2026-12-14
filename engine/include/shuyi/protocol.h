@@ -58,7 +58,7 @@ private:
     void cmdBench(const std::string& args);
     void cmdCapabilities();
     // `analyze` on a finished game: the result is exact from the rules alone.
-    void respondTerminal(const std::string& turn, Player side);
+    void respondTerminal(const std::string& turn);
 
     Position position_;
     EngineOptions options_;

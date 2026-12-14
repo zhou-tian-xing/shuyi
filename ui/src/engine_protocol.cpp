@@ -196,7 +196,11 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
                                                         : view.averageScore + 0.5);
     view.elapsedMs = static_cast<long long>(std::llround(doubleOf(root, "elapsed_ms")));
     view.best = parseMoveToken(stringOf(root, "best"));
-    view.valid = view.best.valid() || view.kind == "random";
+    // A finished position has an answer and no move: the result is decided, so the
+    // engine publishes `proven` and the margin but no `best`.  That is still an
+    // analysis -- the last position of a game is the one a reader steps onto -- and
+    // treating it as "nothing" is why the final board showed no numbers and no map.
+    view.valid = view.best.valid() || view.kind == "random" || (view.proven && view.hasScore);
 
     const JsonValue* pv = root.find("pv");
     if (pv && pv->isArray()) {

@@ -87,4 +87,31 @@ std::unique_ptr<Engine> makeEngine(EngineKind kind, const EngineOptions& options
     return nullptr;
 }
 
+Analysis finishedAnalysis(const Position& position, double aValue) {
+    Analysis done;
+    done.valid = true;
+    done.proven = true;
+    done.hasScore = true;
+    const double total = position.finalScore(aValue);                       // Red-positive
+    const double mine = position.sideToMove() == Player::Red ? total : -total;  // side to move
+    done.averageScore = mine;
+    done.score = static_cast<int>(std::lround(mine));
+    const Outcome outcome = position.outcome(aValue);
+    if (outcome == Outcome::Draw) {
+        done.winrate = 0.5;
+    } else {
+        const bool redWon = outcome == Outcome::RedWin;
+        done.winrate = (redWon == (position.sideToMove() == Player::Red)) ? 1.0 : 0.0;
+    }
+    // The game is over: the board says who owns what, in the frame the map is
+    // published in (from the side to move).
+    const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
+    for (int cell = 0; cell < kCells; ++cell) {
+        done.ownership[static_cast<std::size_t>(cell)] =
+            static_cast<float>(position.scoreCell(cell)) * sign;
+    }
+    done.hasOwnership = true;
+    return done;
+}
+
 } // namespace shuyi

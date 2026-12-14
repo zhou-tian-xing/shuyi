@@ -300,4 +300,12 @@ public:
 
 std::unique_ptr<Engine> makeEngine(EngineKind kind, const EngineOptions& options);
 
+// The exact answer for a finished game: the result is decided, the margin is final,
+// and who owns each cell is the board itself -- no tree, no network, nothing to
+// search.  Every game ends here, so this is the last position a front end shows; it
+// used to be built by hand in two places, and the map was the part both forgot.
+// The map is filled whenever the board can produce it: a caller that publishes
+// ownership only sometimes (see `Engine::setReportOwnership`) clears it.
+Analysis finishedAnalysis(const Position& position, double aValue);
+
 } // namespace shuyi

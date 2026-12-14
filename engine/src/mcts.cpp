@@ -483,6 +483,16 @@ public:
     }
 
     Analysis report(const Position& position) override {
+        // A finished game has no tree to read and nothing left to search: the
+        // answer is the board, and it has to come out like any other analysis --
+        // this is the last position of every game, and it used to publish nothing
+        // at all, so the board lost its numbers and its map exactly at the end.
+        if (position.gameOver()) {
+            Analysis done = finishedAnalysis(position, options_.aValue);
+            done.kind = kind();
+            if (!reportOwnership_) done.hasOwnership = false;
+            return done;
+        }
         // The tree answers only for the position it is rooted at: after a rebuild
         // (`clear_board`, a jump across the record) it holds nothing about this one.
         if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) {
@@ -533,7 +543,9 @@ public:
             // value.  Returning without publishing left the last ply of every
             // game with no numbers at all, which is also why a match tool that
             // reads the final margin had to special-case it.
-            Analysis done = snapshot(position);
+            Analysis done = finishedAnalysis(position, options_.aValue);
+            done.kind = kind();
+            if (!reportOwnership_) done.hasOwnership = false;
             if (request.onUpdate) request.onUpdate(done);
             return done;
         }

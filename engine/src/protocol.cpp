@@ -687,7 +687,7 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
         // what a front end asks about when it shows the final score.  Only
         // `genmove` keeps the refusal -- there is no move left to give.
         if (playMode) return respond(false, "game is over");
-        return respondTerminal(sideName(player), player);
+        return respondTerminal(sideName(player));
     }
 
     // Visits: a machine-independent budget.  `visits 0` means "no budget" for an
@@ -794,23 +794,14 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
     });
 }
 
-void ProtocolSession::respondTerminal(const std::string& turn, Player side) {
-    Analysis done;
+void ProtocolSession::respondTerminal(const std::string& turn) {
+    // A finished game has no tree and nothing left to search: the result is final
+    // and the board is the map.  Both come from one place -- building this by hand
+    // here is how the last position of a game ended up with a score but no
+    // ownership.
+    Analysis done = finishedAnalysis(position_, options_.aValue);
     if (engine_) done.kind = engine_->kind();
-    done.valid = true;
-    done.proven = true;
-    done.hasScore = true;
-    const double total = position_.finalScore(options_.aValue);   // Red-positive
-    const double mine = side == Player::Red ? total : -total;     // side to move
-    done.averageScore = mine;
-    done.score = static_cast<int>(std::lround(mine));
-    const Outcome outcome = position_.outcome(options_.aValue);
-    if (outcome == Outcome::Draw) {
-        done.winrate = 0.5;
-    } else {
-        const bool redWon = outcome == Outcome::RedWin;
-        done.winrate = (redWon == (side == Player::Red)) ? 1.0 : 0.0;
-    }
+    if (!options_.reportOwnership) done.hasOwnership = false;
     std::string line;
     if (!id_.empty()) line += id_ + " ";
     line += "info ";

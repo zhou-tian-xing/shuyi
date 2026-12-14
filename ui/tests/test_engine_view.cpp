@@ -357,6 +357,22 @@ void testSearchOnlyAnalysis() {
     check(rankAnalysisCells(view, Position{}).empty(), "no invented board cells");
 }
 
+// The last position of every game: decided, no move to recommend, and still an
+// analysis -- it is what the board draws the final map from.  Reading it as "no
+// analysis" is why the finished position used to show no ownership at all.
+void testFinishedPosition() {
+    const char* payload =
+        R"({"engine":"mcts_nn","turn":"black","backend":"cuda","visits":0,"nodes":0,)"
+        R"("depth":0,"proven":true,"has_score":true,"score":-1.0,"winrate":0.0,)"
+        R"("elapsed_ms":0,"ownership":[1.0,-1.0,0.0]})";
+    EngineAnalysisView view;
+    std::string error;
+    check(parseAnalysis(payload, view, &error), "a finished position parses");
+    check(!view.best.valid(), "there is no move to play");
+    check(view.proven && view.hasScore && view.score == -1, "the result is the analysis");
+    check(view.valid, "a decided position still answers for the board");
+}
+
 void testBrokenInput() {    EngineAnalysisView view;
     std::string error;
     check(!parseAnalysis("{\"engine\":", view, &error), "truncated JSON must fail");
@@ -387,6 +403,7 @@ int main() {
     testOwnership();
     testHoverOwnership();
     testSearchOnlyAnalysis();
+    testFinishedPosition();
     testBrokenInput();
     testMoveTokens();
     if (failures == 0) std::printf("engine view tests passed\n");

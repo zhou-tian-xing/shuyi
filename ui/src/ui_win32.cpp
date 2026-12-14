@@ -662,6 +662,15 @@ EngineAnalysisView terminalView() {
     view.winrate = redToMove ? redRate : 1.0 - redRate;
     view.hasScore = true;
     view.averageScore = redToMove ? redScore : -redScore;
+    // Who owns each cell at the end is the board itself, in the frame the map is
+    // published in (from the side to move), so the last position of a game shows its
+    // numbers and its map without asking the engine -- it has nothing to search.
+    const float sign = redToMove ? 1.0f : -1.0f;
+    for (int cell = 0; cell < kCells; ++cell) {
+        view.ownership[static_cast<std::size_t>(cell)] =
+            static_cast<float>(g_position.scoreCell(cell)) * sign;
+    }
+    view.hasOwnership = true;
     return view;
 }
 
