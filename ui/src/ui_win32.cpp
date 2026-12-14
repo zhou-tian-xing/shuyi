@@ -24,6 +24,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <imm.h>
 #include <shellapi.h>
 
 #include "discovery.h"
@@ -322,6 +323,10 @@ AutoRun g_auto;
 
 bool g_analysisOn = false;
 bool g_analysisFinished = false;
+// A stop was sent and its final `info` has not arrived yet.  The search is no
+// longer "on" (another Space may start a new one), but the engine's last numbers
+// are exactly what the user stopped for, so they must still be accepted.
+bool g_analysisStopping = false;
 // A search whose numbers are being stored but not shown: the position the user
 // is thinking about during a game.  It is the engine's own tree continued, so it
 // costs the game nothing but the idle time -- and it is why the finished game has
@@ -685,6 +690,7 @@ void recordResultIfOver() {
 void clearAnalysisState() {
     g_analysisOn = false;
     g_analysisFinished = false;
+    g_analysisStopping = false;
     g_silentAnalysis = false;
     g_snapshot = false;
     g_analysisNode = -1;
@@ -1093,6 +1099,12 @@ void startEngineAnalysis(int visits) {
     g_snapshot = false;
     g_analysisOn = true;
     g_analysisFinished = false;
+    g_analysisStopping = false;
+    // A new `analyze` restarts the node count even though the engine keeps its
+    // transposition table.  Without a new run id the first snapshots of the
+    // restart are "smaller than the cached ones" and are thrown away, so Space
+    // looked dead until the new search passed the old node total.
+    ++g_analysisRun;
     g_analysisNode = g_record.current();
     // Tag the command: the engine echoes the id on every `info` line, so the
     // window can tell this search's numbers from whatever the previous one was
@@ -1168,6 +1180,7 @@ void startSilentAnalysis() {
 
 void stopEngineAnalysis() {
     g_analysisOn = false;
+    g_analysisStopping = true;
     sendEngineStopIfRunning();
     g_engineMessage = g_analysisFinished ? L"已达访问上限" : L"已暂停";
     refresh();
@@ -1248,6 +1261,7 @@ void autoAnalysisStep() {
     g_analysisId = std::to_string(++g_commandId);
     g_analysisOn = true;
     g_analysisFinished = false;
+    g_analysisStopping = false;
     g_silentAnalysis = false;
     g_snapshot = false;
     g_auto.stopPending = false;
@@ -1288,7 +1302,10 @@ void stopAutoAnalysis() {
     g_auto.stopPending = false;
     // The run owns the search it started: leaving it going would be the same trick
     // this mode exists to avoid -- work nobody asked for.
-    if (g_analysisOn) sendEngineStopIfRunning();
+    if (g_analysisOn) {
+        sendEngineStopIfRunning();
+        g_analysisStopping = true;
+    }
     g_analysisOn = false;
     g_analysisFinished = false;
     g_engineMessage = L"自动分析已停止";
@@ -2689,7 +2706,8 @@ void handleEngineLine(int slot, const std::string& raw) {
         // line from the previous one is a number about another position.  A game's
         // silent analysis writes too -- its numbers are kept, just not drawn.
         const std::string& running = g_enginePending ? g_pendingReplyId : g_analysisId;
-        if ((g_analysisOn || g_enginePending || g_silentAnalysis || g_snapshot) &&
+        if ((g_analysisOn || g_analysisStopping || g_enginePending || g_silentAnalysis ||
+             g_snapshot) &&
             g_analysisNode >= 0 && commandId == running) {
             applyEngineAnalysis(g_analysisNode, line.substr(5), commandId);
             // Who is thinking is the one thing the panel cannot read off the
@@ -2723,6 +2741,7 @@ void handleEngineLine(int slot, const std::string& raw) {
         // (g_analysisId is cleared when the position moves): ignore it, or it would
         // pause -- or "finish" -- the search that replaced it.
         if (g_analysisId.empty() || commandId != g_analysisId) return;
+        g_analysisStopping = false;
         if (g_snapshot) {
             // A snapshot request has said what it had to say; the pause it was made
             // from stays a pause.
@@ -2770,6 +2789,12 @@ void handleEngineLine(int slot, const std::string& raw) {
         if (g_auto.active && g_auto.stopPending && commandId == g_analysisId) {
             g_auto.stopPending = false;
             autoAnalysisAdvance();
+        }
+        // The stop sent by Space: its final `info` has already been accepted
+        // (that is why this reply exists), so this only ends the draining state.
+        if (g_analysisStopping && commandId == g_analysisId) {
+            g_analysisStopping = false;
+            refresh();
         }
         return;
     }
@@ -3875,6 +3900,17 @@ void drawSearchPanel(HDC dc, const Layout& layout) {
 
     drawTextAt(dc, L"搜索", x, y, width, scale(18), g_fontSmall, kMuted,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // The numbers alone cannot say whether they are still growing: an unlimited
+    // search that has been stopped and one that is running look identical until
+    // the next snapshot arrives.  One word, on the heading's own line.
+    std::wstring searchState;
+    if (g_analysisOn || g_analysisStopping) searchState = L"搜索中";
+    else if (g_analysisFinished) searchState = L"已达上限";
+    else if (have) searchState = L"已暂停";
+    if (!searchState.empty()) {
+        drawTextAt(dc, searchState, x, y, width, scale(18), g_fontSmall, kMuted,
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
     y += scale(20);
     std::wstring effort = L"--";
     if (have) {
@@ -6330,7 +6366,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 sendEngine("stop");
             }
             if ((g_engineChoice != EngineChoice::Off || aiGameRunning() || g_auto.active) &&
-                (g_analysisOn || g_enginePending)) {
+                (g_analysisOn || g_analysisStopping || g_enginePending)) {
                 refresh();
             }
         }
@@ -6758,6 +6794,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
 
     ShowWindow(g_hwnd, showCommand);
     UpdateWindow(g_hwnd);
+    // The main window has no text field, and Space is its analysis switch.  An
+    // input method that is left associated with it can eat the key before
+    // WM_KEYDOWN, so detach the IME here; the dialogs keep their own, where the
+    // edit boxes do want it.
+    ImmAssociateContext(g_hwnd, nullptr);
+    SetForegroundWindow(g_hwnd);
+    SetFocus(g_hwnd);
     PostMessageW(g_hwnd, WM_APP_RESET, 0, 0);
     g_pendingOpen = openPath;
 

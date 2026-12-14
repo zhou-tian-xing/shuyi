@@ -40,7 +40,7 @@ add_executable(shuyi
     src/discovery.cpp
 )
 target_include_directories(shuyi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(shuyi PRIVATE shuyi_core comctl32 gdi32 user32 shell32)
+target_link_libraries(shuyi PRIVATE shuyi_core comctl32 gdi32 user32 shell32 imm32)
 if(MSVC)
     target_compile_options(shuyi PRIVATE /W4)
 else()
