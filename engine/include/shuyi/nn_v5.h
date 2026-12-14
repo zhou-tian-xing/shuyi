@@ -94,6 +94,11 @@ struct NbtftWeights {
     // 1 = mean pooling only (format 6), 5 = the mean/max/min/std/policy-weighted
     // head that format 5 wrote.  Both are readable; only 1 is written now.
     int valuePools = 1;
+    bool wideHeads = false;
+    int policyWidth() const { return wideHeads ? 128 : 64; }
+    int poolChannels() const { return wideHeads ? 256 : 128; }
+    int hiddenWidth() const { return wideHeads ? 512 : 128; }
+    std::vector<float> scoreFc1W, scoreFc1B;
     std::vector<float> valZnScale, valZnBias;   // empty unless valuePools == 5
     std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
     // The per-cell ownership head.  Empty when the file has none; `hasOwnership`
@@ -236,6 +241,8 @@ private:
     // five-pool one had.  Reading both formats is what keeps the leaderboard's
     // older models playable after the head changed.
     int valuePools_ = 1;
+    bool wideHeads_ = false;
+    std::vector<float> scoreFc1W_, scoreFc1B_;
     std::vector<float> valueZnScale_, valueZnBias_;
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;

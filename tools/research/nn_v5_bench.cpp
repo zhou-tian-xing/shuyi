@@ -241,8 +241,7 @@ int main(int argc, char** argv) {
         // z isolates the value head: if the MLP alone disagrees, the pools are
         // innocent; if only z disagrees, the MLP is.  The four mass-free pools
         // are recomputed here on the CPU so a mismatch names the block.
-        {
-            const shuyi::NbtftWeights w = cpu.weights();
+        if (const shuyi::NbtftWeights w = cpu.weights(); !w.wideHeads) {
             const int vc = 128;
             const int pools = w.valuePools;   // 6 = mean only, 5 = the old head
             const int width = pools * vc + globals;

@@ -23,6 +23,31 @@ def small():
     return arch.NbtftNet(channels=32, mid=16, trunk=("nbt", "tf", "nbt"), heads=4)
 
 
+def test_wide_heads_round_trip_and_warm_start(tmp_path):
+    net = arch.NbtftNet(channels=512, mid=256, trunk=arch.WIDE_TRUNK,
+                       input_planes=40, wide_heads=True).eval()
+    assert net.trunk.count("nbt2") == 12
+    assert [i for i, block in enumerate(net.trunk, 1) if block == "tf"] == [5, 10, 14]
+    assert net.policy_head.cell.out_channels == 128
+    assert net.value_head.fc1.in_features == net.value_head.score_fc1.in_features == 792
+    assert net.value_head.fc1.out_features == net.value_head.score_fc1.out_features == 512
+    assert 25_200_000 <= sum(p.numel() for p in net.parameters()) < 25_300_000
+    x, g = torch.randn(1, 40, 9, 9), torch.randn(1, 24)
+    expected = net(x, g)
+    assert [tuple(t.shape) for t in expected] == [(1, 729), (1,), (1,), (1, 3, 9, 9)]
+    sum(t.square().mean() for t in expected).backward()
+    for name, p in net.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all() and torch.any(p.grad != 0), name
+    model = tmp_path / "wide.bin"
+    arch.save_v5(net, model)
+    warmed = arch.NbtftNet(channels=512, mid=256, trunk=arch.WIDE_TRUNK,
+                          input_planes=40, wide_heads=True)
+    with torch.no_grad():
+        for loaded in (arch.load_v5(model), arch.load_v5(model, warmed)):
+            for a, b in zip(loaded(x, g), expected):
+                torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+
 def test_production_shape_costs_what_was_budgeted():
     net = arch.NbtftNet()
     params = sum(p.numel() for p in net.parameters())

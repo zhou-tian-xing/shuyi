@@ -45,6 +45,10 @@ HEADS = 8
 # uses a 32-channel policy head on a 96-channel trunk and a 96-wide value outlet
 # (3 pools of 32); we were at 32 on a 256-channel trunk and 312 wide, i.e. a
 # 12% policy funnel where Go has 33%.  The external 18.6M model is wider still.
+WIDE_TRUNK = ("nbt2",) * 4 + ("tf",) + ("nbt2",) * 4 + ("tf",) + ("nbt2",) * 3 + ("tf", "nbt2")
+WIDE_CHANNELS, WIDE_MID = 512, 256
+WIDE_POLICY, WIDE_POOL, WIDE_HIDDEN = 128, 256, 512
+
 POLICY_CHANNELS = 64
 VALUE_CHANNELS = 128
 VALUE_HIDDEN = 128
@@ -205,13 +209,13 @@ class PolicyHead(nn.Module):
     non-linearity is the interaction.
     """
 
-    def __init__(self, channels, globals_=GLOBALS):
+    def __init__(self, channels, globals_=GLOBALS, width=POLICY_CHANNELS):
         super().__init__()
         self.bn = nn.BatchNorm2d(channels)
-        self.cell = nn.Conv2d(channels, POLICY_CHANNELS, 1, bias=True)
-        self.glob_in = nn.Linear(globals_, POLICY_CHANNELS)
-        self.mix = nn.BatchNorm2d(POLICY_CHANNELS)
-        self.cell_out = nn.Conv2d(POLICY_CHANNELS, DIGITS, 1, bias=True)
+        self.cell = nn.Conv2d(channels, width, 1, bias=True)
+        self.glob_in = nn.Linear(globals_, width)
+        self.mix = nn.BatchNorm2d(width)
+        self.cell_out = nn.Conv2d(width, DIGITS, 1, bias=True)
         self.digit_bias = nn.Linear(globals_, DIGITS)
 
     def forward(self, h, global_features):
@@ -259,6 +263,25 @@ class ValueHead(nn.Module):
         return torch.sigmoid(self.out(z)).squeeze(1), torch.tanh(self.score(z)).squeeze(1)
 
 
+class WideValueHead(nn.Module):
+    def __init__(self, channels, globals_):
+        super().__init__()
+        self.bn = nn.BatchNorm2d(channels)
+        self.conv = nn.Conv2d(channels, WIDE_POOL, 1)
+        width = channels + WIDE_POOL + globals_
+        self.fc1 = nn.Linear(width, WIDE_HIDDEN)
+        self.out = nn.Linear(WIDE_HIDDEN, 1)
+        self.score_fc1 = nn.Linear(width, WIDE_HIDDEN)
+        self.score = nn.Linear(WIDE_HIDDEN, 1)
+
+    def forward(self, h, global_features):
+        h = F.mish(self.bn(h))
+        projected = F.mish(self.conv(h))
+        z = torch.cat((h.mean(dim=(2, 3)), projected.mean(dim=(2, 3)), global_features), dim=1)
+        return (torch.sigmoid(self.out(F.mish(self.fc1(z)))).squeeze(1),
+                torch.tanh(self.score(F.mish(self.score_fc1(z)))).squeeze(1))
+
+
 class OwnershipHead(nn.Module):
     """Predicts each cell's terminal scoring control in the mover's frame."""
 
@@ -277,7 +300,7 @@ class NbtftNet(nn.Module):
     """NBT/attention trunk with policy, value, score, and final-board outputs."""
 
     def __init__(self, channels=CHANNELS, mid=MID, trunk=TRUNK, heads=HEADS,
-                 input_planes=PLANES, globals_=GLOBALS, ownership_classes=OWN_CLASSES):
+                 input_planes=PLANES, globals_=GLOBALS, ownership_classes=OWN_CLASSES, wide_heads=False):
         super().__init__()
         self.channels = int(channels)
         self.mid = int(mid)
@@ -303,8 +326,9 @@ class NbtftNet(nn.Module):
             else:
                 raise ValueError(f"unknown block kind {kind!r}")
         self.blocks = nn.ModuleList(blocks)
-        self.policy_head = PolicyHead(channels, globals_)
-        self.value_head = ValueHead(channels, globals_)
+        self.wide_heads = wide_heads
+        self.policy_head = PolicyHead(channels, globals_, WIDE_POLICY if wide_heads else POLICY_CHANNELS)
+        self.value_head = WideValueHead(channels, globals_) if wide_heads else ValueHead(channels, globals_)
         self.ownership_head = OwnershipHead(channels, ownership_classes)
 
     def trunk_features(self, x, global_features):
@@ -401,11 +425,15 @@ def macs_per_eval(model):
 #
 #   magic[8] "SHUYINN5"
 #   u32 version, input_planes, globals, channels, mid, blocks, attention
+#   Version 7 fixes the policy/pool/hidden widths at 128/256/512; its
+#   pooled vector is [trunk mean, Mish(projection) mean, globals].
 #   u32 kind_bits   two bits per block, low block first: 0 = nbt, 2 = attention
 #   u32 flags       bit 0 = score head, bits 8..15 = stem kernel size
 #   u8  ruleset, u8 feature_version, u16 heads
 #
-# then the tensors, in the order `v5_tensors` yields them.  Every convolution is
+# Then the tensors, in the order `v5_tensors` yields them. Version 7 adds
+# score_fc1 weight and bias immediately before the scalar score projection.
+# Every convolution is
 # stored as PyTorch does it (out, in, ky, kx, row-major) and every Linear as
 # (out, in), so the reader can copy floats and never transposes anything.  The
 # stem kernel size is in the header because it changes the first tensor's length
@@ -418,6 +446,7 @@ def macs_per_eval(model):
 # the attention blocks are written raw because nothing can fold them.
 HEADER_SIZE = 48
 VERSION = 6
+WIDE_VERSION = 7
 KIND_NBT = 0
 # Nested bottleneck: same four convolution tensors as KIND_NBT (so the file
 # layout and the reader are unchanged), but the forward pass keeps the bottleneck
@@ -515,6 +544,9 @@ def v5_tensors(model):
     yield "value.fc1.bias", _flat(value.fc1.bias)
     yield "value.out", _flat(value.out.weight)
     yield "value.out.bias", _flat(value.out.bias)
+    if model.wide_heads:
+        yield "value.score_fc1", _flat(value.score_fc1.weight)
+        yield "value.score_fc1.bias", _flat(value.score_fc1.bias)
     yield "value.score", _flat(value.score.weight)
     yield "value.score.bias", _flat(value.score.bias)
     own = model.ownership_head
@@ -554,7 +586,7 @@ def save_v5(model, path, ruleset=2):
     planes = model.stem_conv.in_channels
     features = CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION
     header = b"SHUYINN5" + struct.pack(
-        "<IIIIIIII", VERSION, planes, model.stem_global.in_features, model.channels, model.mid,
+        "<IIIIIIII", WIDE_VERSION if model.wide_heads else VERSION, planes, model.stem_global.in_features, model.channels, model.mid,
         blocks, attention, kinds)
     header += struct.pack("<I", flags)
     # The u16 is the head count, not reserved: it decides the size of the
@@ -585,7 +617,7 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if version not in (VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
+    if version not in (WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != (CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
@@ -594,10 +626,13 @@ def load_v5(path, model=None):
     kinds_list = [_KIND_NAMES.get(code, "nbt") for code in codes]
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
-                        input_planes=planes, globals_=globals_, ownership_classes=classes)
+                        input_planes=planes, globals_=globals_, ownership_classes=classes,
+                        wide_heads=version == WIDE_VERSION)
     if (model.channels, model.mid, model.heads, model.trunk, model.stem_global.in_features) != (
             channels, mid, heads, tuple(kinds_list), globals_):
         raise ValueError("model and warm-start trunk or global features differ")
+    if model.wide_heads != (version == WIDE_VERSION):
+        raise ValueError("model and warm-start head layouts differ")
     offset = [HEADER_SIZE]
 
     def take(count):
@@ -691,6 +726,9 @@ def load_v5(path, model=None):
             put(value.fc1.bias)
         put(value.out.weight)
         put(value.out.bias)
+        if model.wide_heads:
+            put(value.score_fc1.weight)
+            put(value.score_fc1.bias)
         put(value.score.weight)
         put(value.score.bias)
         own = model.ownership_head

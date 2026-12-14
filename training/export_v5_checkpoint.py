@@ -42,11 +42,16 @@ def main(argv=None):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     trunk = tuple(args.trunk.split(","))
     weights = checkpoint["model"]
+    wide_heads = "value_head.score_fc1.weight" in weights
+    if wide_heads:
+        args.channels, args.mid, args.heads = arch_nbtft.WIDE_CHANNELS, arch_nbtft.WIDE_MID, 8
+        trunk = arch_nbtft.WIDE_TRUNK
     model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
                                 heads=args.heads,
                                 input_planes=weights["stem_conv.weight"].shape[1],
                                 globals_=weights["stem_global.weight"].shape[1],
-                                ownership_classes=weights["ownership_head.conv.bias"].numel())
+                                ownership_classes=weights["ownership_head.conv.bias"].numel(),
+                                wide_heads=wide_heads)
     model.load_state_dict(weights)
     model.eval()
     params = sum(p.numel() for p in model.parameters())

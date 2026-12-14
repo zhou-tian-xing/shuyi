@@ -712,7 +712,7 @@ def build_model(args, globals_width):
         trunk = tuple(args.trunk.split(",")) if args.trunk else arch_nbtft.TRUNK
         model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
                                     heads=args.heads_nbt, input_planes=args.input_planes,
-                                    globals_=globals_width)
+                                    globals_=globals_width, wide_heads=args.wide_heads)
         model.use_score_head = True
         return model
     model = ResNet(args.channels, args.blocks, args.input_planes, ruleset_code, globals_width)
@@ -871,6 +871,9 @@ def main(argv=None):
     parser.add_argument("--max-steps", type=int, default=0,
                         help="cap optimizer batches and the learning-rate schedule; 0 uses all epochs")
     parser.add_argument("--batch", type=int, default=512)
+    parser.add_argument("--micro-batch", type=int, default=0,
+                        help="Split each optimizer batch into smaller forward/backward passes")
+    parser.add_argument("--wide-heads", action="store_true", help="Train the 512/256, 15-block NBT/TF architecture")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--min-lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -941,6 +944,14 @@ def main(argv=None):
                         help="export the checkpoint with the lowest val_loss; requires --checkpoint")
     parser.add_argument("--log-every", type=int, default=50)
     args = parser.parse_args(argv)
+    if args.batch < 1 or not 0 <= args.micro_batch <= args.batch:
+        parser.error("--batch must be positive and --micro-batch must be in [0, batch]")
+    if args.wide_heads:
+        if args.arch != "nbtft" or args.input_planes != 40 or not args.a_cond:
+            parser.error("--wide-heads requires --arch nbtft --input-planes 40 --a-cond")
+        args.channels, args.mid, args.heads_nbt = arch_nbtft.WIDE_CHANNELS, arch_nbtft.WIDE_MID, 8
+        args.trunk = ",".join(arch_nbtft.WIDE_TRUNK)
+        args.blocks = len(arch_nbtft.WIDE_TRUNK)
     if args.input_planes == arch_nbtft.CONTROL_PLANES and args.arch != "nbtft":
         parser.error("40 input planes require --arch nbtft")
 
@@ -1180,63 +1191,68 @@ def main(argv=None):
         for start in range(0, len(order), args.batch):
             if global_step >= total_steps:
                 break
-            idx = order[start : start + args.batch]
+            batch_indices = order[start : start + args.batch]
             profiling = args.profile_steps > 0 and global_step < args.profile_steps
             if profiling:
                 t_data0 = time.perf_counter()
-            bx = input_batch(x, idx, device)
-            bg = g[idx].to(device, non_blocking=True)
-            bp = policy[idx].to(device, non_blocking=True)
-            bv = value[idx].to(device, non_blocking=True)
-            bm = legal[idx].to(device, non_blocking=True)
-            bo = ownership[idx].to(device, dtype=torch.long, non_blocking=True) if ownership is not None else None
-            if args.augment:
-                bx, bp, bm, bo = augment_batch(bx, bp, bm, ownership=bo)
-            if args.label_smoothing > 0:
-                # Uniform smoothing only over legal moves.
-                count = bm.sum(dim=1, keepdim=True).clamp(min=1)
-                eps = args.label_smoothing
-                bp = (1.0 - eps) * bp + eps * bm.float() / count
-
             lr = lr_at(global_step, total_steps, args.lr, args.min_lr, warmup_steps)
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            if profiling:
-                torch.cuda.synchronize()
-                t_data1 = time.perf_counter()
-
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                outputs = model(bx, bg)
-                logits, pred_value = outputs[0], outputs[1]
-                masked = logits.masked_fill(~bm, -1e4)
-                logp = F.log_softmax(masked, dim=1)
-                policy_loss = -(bp * logp).sum(dim=1).mean()
-                value_loss = F.mse_loss(pred_value, bv)
-                score_loss = ownership_loss = None
-                loss = policy_loss + args.value_weight * value_loss
-                if score is not None and len(outputs) >= 3:
-                    bs = score[idx].to(device, non_blocking=True)
-                    score_loss = F.smooth_l1_loss(outputs[2], bs)
-                    loss = loss + args.score_weight * score_loss
-                if bo is not None and len(outputs) >= 4:
-                    own_logits = outputs[3].flatten(2)
-                    ownership_loss = F.cross_entropy(own_logits, bo)
-                    loss = loss + args.ownership_weight * ownership_loss
-
             optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
+            step_seen = seen
+            batch_loss = 0.0
+            micro_batch = args.micro_batch or args.batch
+            for idx in batch_indices.split(micro_batch):
+                bx = input_batch(x, idx, device)
+                bg = g[idx].to(device, non_blocking=True)
+                bp = policy[idx].to(device, non_blocking=True)
+                bv = value[idx].to(device, non_blocking=True)
+                bm = legal[idx].to(device, non_blocking=True)
+                bo = ownership[idx].to(device, dtype=torch.long, non_blocking=True) if ownership is not None else None
+                if args.augment:
+                    bx, bp, bm, bo = augment_batch(bx, bp, bm, ownership=bo)
+                if args.label_smoothing > 0:
+                    # Uniform smoothing only over legal moves.
+                    count = bm.sum(dim=1, keepdim=True).clamp(min=1)
+                    eps = args.label_smoothing
+                    bp = (1.0 - eps) * bp + eps * bm.float() / count
+
+                if profiling and seen == step_seen:
+                    torch.cuda.synchronize()
+                    t_data1 = time.perf_counter()
+
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    outputs = model(bx, bg)
+                    logits, pred_value = outputs[0], outputs[1]
+                    masked = logits.masked_fill(~bm, -1e4)
+                    logp = F.log_softmax(masked, dim=1)
+                    policy_loss = -(bp * logp).sum(dim=1).mean()
+                    value_loss = F.mse_loss(pred_value, bv)
+                    score_loss = ownership_loss = None
+                    loss = policy_loss + args.value_weight * value_loss
+                    if score is not None and len(outputs) >= 3:
+                        bs = score[idx].to(device, non_blocking=True)
+                        score_loss = F.smooth_l1_loss(outputs[2], bs)
+                        loss = loss + args.score_weight * score_loss
+                    if bo is not None and len(outputs) >= 4:
+                        own_logits = outputs[3].flatten(2)
+                        ownership_loss = F.cross_entropy(own_logits, bo)
+                        loss = loss + args.ownership_weight * ownership_loss
+
+                scaler.scale(loss * (len(idx) / len(batch_indices))).backward()
+                batch_loss += float(loss.detach()) * len(idx)
+                with torch.no_grad():
+                    for index, component in enumerate((policy_loss, value_loss, score_loss, ownership_loss)):
+                        if component is not None:
+                            head_losses[index].add_(component.detach(), alpha=len(idx))
+                seen += len(idx)
             if args.grad_clip > 0:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
 
-            total_loss += float(loss.item()) * len(idx)
-            with torch.no_grad():
-                for index, component in enumerate((policy_loss, value_loss, score_loss, ownership_loss)):
-                    if component is not None:
-                        head_losses[index].add_(component.detach(), alpha=len(idx))
-            seen += len(idx)
+            total_loss += batch_loss
             global_step += 1
             if profiling:
                 torch.cuda.synchronize()
@@ -1246,7 +1262,7 @@ def main(argv=None):
             if args.log_every and (start // args.batch) % args.log_every == 0:
                 print(
                     f"epoch {epoch + 1}/{args.epochs} step {start // args.batch}/"
-                    f"{steps_per_epoch} lr={lr:.2e} loss={float(loss.item()):.4f}",
+                    f"{steps_per_epoch} lr={lr:.2e} loss={batch_loss / len(batch_indices):.4f}",
                     flush=True,
                 )
 
@@ -1259,7 +1275,7 @@ def main(argv=None):
             legal,
             val_idx,
             device,
-            args.batch,
+            args.micro_batch or args.batch,
             args.value_weight,
             score=score,
             ownership=ownership,
@@ -1357,7 +1373,7 @@ def main(argv=None):
         "epochs": int(args.epochs),
         "steps": global_step,
         "channels": int(args.channels),
-        "blocks": int(args.blocks),
+        "blocks": len(model.blocks) if args.arch == "nbtft" else int(args.blocks),
         "input_planes": int(args.input_planes),
         "globals": int(globals_width),
         "a_cond": bool(args.a_cond),

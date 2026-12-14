@@ -62,6 +62,8 @@ TRUNK="${TRUNK:-nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf,nbt2,nbt2,nbt2,tf}"
 # TARGET_STEPS 设了以后 EPOCHS 由它反推，保证各条臂步数一样，只有数据量在变。
 PREV_SHARDS="${PREV_SHARDS:-}"
 TARGET_STEPS="${TARGET_STEPS:-}"
+train_batch=512
+micro_batch=512
 
 DIR="$RUN/$GEN"
 LOG="$RUN/oneway.log"
@@ -70,6 +72,24 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 selfplay_args=()
 arena_args=()
 input_planes=37
+wide_args=()
+init_args=(--init-model "$MODEL" --freeze-bn)
+wide_prefix=
+if [[ -s "$RUN/wide_arch_from" ]]; then
+    read -r wide_from < "$RUN/wide_arch_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$wide_from" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${wide_from#gen_} )); then
+        wide_args=(--wide-heads)
+        wide_prefix=tf3-b15c512nbt2
+        micro_batch="${WIDE_MICRO_BATCH:-128}"
+        if (( 10#${GEN#gen_} == 10#${wide_from#gen_} )); then
+            # Reuse the b12c336 cold-start schedule on teacher-generated data.
+            init_args=()
+            LR="${WIDE_COLD_LR:-1e-3}"
+            MIN_LR="${WIDE_COLD_MIN_LR:-1e-5}"
+        fi
+    fi
+fi
 if [[ -s "$RUN/control_planes_from" ]]; then
     read -r first_gen < "$RUN/control_planes_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
@@ -85,6 +105,7 @@ if [[ -s "$RUN/search_refresh_from" ]]; then
         arena_args=(--no-reuse --noise 0)
     fi
 fi
+if [[ -n "$wide_prefix" ]]; then input_planes=40; fi
 if [[ -s "$RUN/selfplay_extras_from" ]]; then
     read -r first_gen < "$RUN/selfplay_extras_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
@@ -158,11 +179,12 @@ parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 
 new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
 if [ -z "$new_model" ]; then
-    log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR, planes=$input_planes"
+    log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR, planes=$input_planes, model=${wide_prefix:-nbtft}, batch=$train_batch, micro_batch=$micro_batch"
     if ! python training/train_model.py \
-        --data $SHARDS --init-model "$MODEL" --freeze-bn \
+        --data $SHARDS "${init_args[@]}" "${wide_args[@]}" \
         --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
-        --input-planes "$input_planes" --ruleset nopass --epochs "$EPOCHS" --batch 512 \
+        --input-planes "$input_planes" --ruleset nopass --epochs "$EPOCHS" \
+        --batch "$train_batch" --micro-batch "$micro_batch" \
         --lr "$LR" --min-lr "$MIN_LR" --value-weight 1.0 --score-weight 0.5 \
         --ownership-weight 0.1 --val 0.05 --seed "$(date +%s)" --device cuda \
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
@@ -174,6 +196,7 @@ if [ -z "$new_model" ]; then
     per=$(grep -o 'step [0-9]*/[0-9]*' "$DIR/train.log" | head -1 | sed 's|.*/||')
     samples=$(head -1 "$DIR/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
     prev_s=$(parse_s "$MODEL"); prev_d=$(parse_d "$MODEL"); prefix=$(parse_prefix "$MODEL")
+    if [[ -n "$wide_prefix" ]]; then prefix="$wide_prefix"; fi
     [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$GEN cannot derive s/d"; exit 1; }
     new_s=$((10#$prev_s + EPOCHS * per))
     new_d=$((10#$prev_d + samples))

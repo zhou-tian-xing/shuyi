@@ -26,6 +26,7 @@ constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
 // KataGo's mean pool.  Both layouts are read: a 5 runs the head it was trained
 // with (the buffers below keep its pools), and only 6 is written.
 constexpr std::uint32_t kVersionMeanPool = 6;
+constexpr std::uint32_t kVersionWideHeads = 7;
 constexpr std::uint32_t kVersionFivePool = 5;
 // Pools in the five-pool head: mean, max, min, std, policy-weighted mean.
 constexpr int kValuePoolsFive = 5;
@@ -189,11 +190,11 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "truncated header: " + path;
         return false;
     }
-    if (version != kVersionMeanPool && version != kVersionFivePool) {
+    if (version != kVersionWideHeads && version != kVersionMeanPool &&
+        version != kVersionFivePool) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
-    valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
     // A distinct feature version keeps older engines from silently zeroing planes 37–39.
     if (features != (planes == kControlInputPlanes ? 2 : kFeatureVersion)) {
         if (error) *error = "unsupported feature layout " + std::to_string(features);
@@ -219,6 +220,10 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     }
 
     clear();
+    valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
+    wideHeads_ = version == kVersionWideHeads;
+    scoreFc1W_.clear();
+    scoreFc1B_.clear();
     channels_ = static_cast<int>(channels);
     mid_ = static_cast<int>(mid);
     inputPlanes_ = static_cast<int>(planes);
@@ -303,10 +308,10 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
             readFloats(block.relBias, static_cast<std::size_t>(heads_) * kRelWidth * kRelWidth);
         }
     }
-    const int P = kPolicyChannelsV5;
-    const int V = kValueChannelsV5;
-    const int H = kValueHiddenV5;
-    const int poolWidth = valuePools_ * V + globals_;
+    const int P = wideHeads_ ? 128 : kPolicyChannelsV5;
+    const int V = wideHeads_ ? 256 : kValueChannelsV5;
+    const int H = wideHeads_ ? 512 : kValueHiddenV5;
+    const int poolWidth = (wideHeads_ ? C : 0) + valuePools_ * V + globals_;
     readFloats(policyScale_, C);
     readFloats(policyBias_, C);
     readFloats(policyCellW_, static_cast<std::size_t>(P) * C);
@@ -331,6 +336,10 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(valueFc1B_, H);
     readFloats(valueOutW_, H);
     readFloats(valueOutB_, 1);
+    if (wideHeads_) {
+        readFloats(scoreFc1W_, static_cast<std::size_t>(H) * poolWidth);
+        readFloats(scoreFc1B_, H);
+    }
     readFloats(valueScoreW_, H);
     readFloats(valueScoreB_, 1);
     if (flags & kFlagOwnership) {
@@ -399,6 +408,9 @@ NbtftWeights NbtftNet::weights() const {
     out.valScale = valueScale_; out.valBias = valueBias_;
     out.valConvW = valueConvW_; out.valConvB = valueConvB_;
     out.valuePools = valuePools_;
+    out.wideHeads = wideHeads_;
+    out.scoreFc1W = scoreFc1W_;
+    out.scoreFc1B = scoreFc1B_;
     out.valZnScale = valueZnScale_; out.valZnBias = valueZnBias_;
     out.valFc1W = valueFc1W_; out.valFc1B = valueFc1B_;
     out.valOutW = valueOutW_; out.valOutB = valueOutB_;
@@ -622,7 +634,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
         const float scale = policyScale_[c], bias = policyBias_[c];
         for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
     }
-    constexpr int kPolicyChannels = kPolicyChannelsV5;
+    const int kPolicyChannels = wideHeads_ ? 128 : kPolicyChannelsV5;
     std::vector<float> cell(static_cast<std::size_t>(kPolicyChannels) * kPlane);
     conv1x1(s.b.data(), C, kPolicyChannels, policyCellW_.data(), policyCellB_.data(), cell.data());
     for (int i = 0; i < kPolicyChannels * kPlane; ++i) cell[i] = mish(cell[i]);
@@ -661,7 +673,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     }
 
     // ---- value head --------------------------------------------------------
-    constexpr int kValueChannels = kValueChannelsV5;
+    const int kValueChannels = wideHeads_ ? 256 : kValueChannelsV5;
     s.valueMap.resize(static_cast<std::size_t>(kValueChannels) * kPlane);
     for (int c = 0; c < C; ++c) {
         const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
@@ -678,14 +690,22 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     // answers "what is the sharpest corner of this board", so the search
     // averaged children whose corners disagreed instead of children whose
     // positions did.
-    const int zn = valuePools_ * kValueChannels + globals_;
-    std::array<float, kValuePoolsFive * kValueChannelsV5 + kResGlobalFeatures> z{};
+    const int direct = wideHeads_ ? C : 0;
+    const int globalOffset = direct + valuePools_ * kValueChannels;
+    const int zn = globalOffset + globals_;
+    std::array<float, kMaxChannelsV5 + 256 + kResGlobalFeatures> z{};
+    for (int c = 0; c < direct; ++c) {
+        const float* row = s.b.data() + static_cast<std::size_t>(c) * kPlane;
+        float sum = 0.0f;
+        for (int i = 0; i < kPlane; ++i) sum += row[i];
+        z[c] = sum / static_cast<float>(kPlane);
+    }
     if (valuePools_ == 1) {
         for (int oc = 0; oc < kValueChannels; ++oc) {
             const float* row = s.valueMap.data() + static_cast<std::size_t>(oc) * kPlane;
             float sum = 0.0f;
-            for (int i = 0; i < kPlane; ++i) sum += row[i];
-            z[oc] = sum / static_cast<float>(kPlane);
+            for (int i = 0; i < kPlane; ++i) sum += wideHeads_ ? mish(row[i]) : row[i];
+            z[direct + oc] = sum / static_cast<float>(kPlane);
         }
     } else {
         // Format 5: the head this model was trained with.  Reproduced exactly so
@@ -726,23 +746,28 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
             z[4 * kValueChannels + oc] = acc;
         }
     }
-    for (int g = 0; g < globals_; ++g) z[valuePools_ * kValueChannels + g] = globals[g];
+    for (int g = 0; g < globals_; ++g) z[globalOffset + g] = globals[g];
     if (valuePools_ > 1) {
         // The folded affine covered the whole width, globals included; applying
         // it to the pools only would move every format-5 model's value.
         for (int i = 0; i < zn; ++i) z[i] = z[i] * valueZnScale_[i] + valueZnBias_[i];
     }
-    std::array<float, kValueHiddenV5> hidden{};
-    for (int h = 0; h < kValueHiddenV5; ++h) {
-        float sum = valueFc1B_[h];
-        for (int i = 0; i < zn; ++i) sum += valueFc1W_[static_cast<std::size_t>(h) * zn + i] * z[i];
-        hidden[h] = mish(sum);
-    }
     float v = valueOutB_[0];
     float sc = valueScoreB_[0];
-    for (int h = 0; h < kValueHiddenV5; ++h) {
-        v += valueOutW_[h] * hidden[h];
-        sc += valueScoreW_[h] * hidden[h];
+    const int hiddenWidth = wideHeads_ ? 512 : kValueHiddenV5;
+    for (int h = 0; h < hiddenWidth; ++h) {
+        const auto offset = static_cast<std::size_t>(h) * zn;
+        float sum = valueFc1B_[h];
+        for (int i = 0; i < zn; ++i) sum += valueFc1W_[offset + i] * z[i];
+        const float hidden = mish(sum);
+        v += valueOutW_[h] * hidden;
+        if (wideHeads_) {
+            float scoreSum = scoreFc1B_[h];
+            for (int i = 0; i < zn; ++i) scoreSum += scoreFc1W_[offset + i] * z[i];
+            sc += valueScoreW_[h] * mish(scoreSum);
+        } else {
+            sc += valueScoreW_[h] * hidden;
+        }
     }
     out.value = 1.0f / (1.0f + std::exp(-v));
     out.expectedScore = std::tanh(sc) * kScoreScale;

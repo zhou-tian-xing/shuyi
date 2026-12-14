@@ -30,9 +30,6 @@ namespace shuyi {
 namespace {
 
 constexpr int kBlock = 256;
-constexpr int kPolicyChannels = 64;
-constexpr int kValueChannels = 128;
-constexpr int kValueHidden = 128;
 constexpr float kScoreScale = 30.0f;
 constexpr int kMaxChannels = 512;
 
@@ -444,14 +441,35 @@ __global__ void poolKernel(const float* __restrict__ v, const float* __restrict_
     }
 }
 
+// Format 7 pools the full activated trunk and its nonlinear projection.
+__global__ void dualPoolKernel(const float* trunk, const float* projected, const float* globals,
+                               float* z, int batch, int channels, int projectedWidth, int g) {
+    const int b = blockIdx.x;
+    const int width = channels + projectedWidth + g;
+    float* row = z + static_cast<long long>(b) * width;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        if (c >= channels + projectedWidth) {
+            row[c] = globals[(c - channels - projectedWidth) * batch + b];
+        } else {
+            const bool direct = c < channels;
+            const int channel = direct ? c : c - channels;
+            const float* source = (direct ? trunk : projected) +
+                                  (static_cast<long long>(channel) * batch + b) * kCells;
+            float sum = 0.0f;
+            for (int i = 0; i < kCells; ++i) sum += source[i];
+            row[c] = sum / kCells;
+        }
+    }
+}
+
 // hidden [H][batch] -> value / score.  One block per position, H threads.
 __global__ void valueOutKernel(const float* __restrict__ hidden, const float* __restrict__ wOut,
                                float bOut, const float* __restrict__ wScore, float bScore,
                                float* __restrict__ value, float* __restrict__ score,
-                               int batch) {
+                               int batch, const float* scoreHidden) {
     const int b = blockIdx.x;
     const int h = threadIdx.x;
-    __shared__ float scratch[128];
+    extern __shared__ float scratch[];
     const float hv = hidden[static_cast<long long>(h) * batch + b];
     __syncthreads();
     scratch[h] = hv * wOut[h];
@@ -462,7 +480,7 @@ __global__ void valueOutKernel(const float* __restrict__ hidden, const float* __
     }
     const float v = scratch[0];
     __syncthreads();
-    scratch[h] = hv * wScore[h];
+    scratch[h] = (scoreHidden ? scoreHidden[static_cast<long long>(h) * batch + b] : hv) * wScore[h];
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (h < stride) scratch[h] += scratch[h + stride];
@@ -552,6 +570,7 @@ struct CudaNbtftNet::Impl {
     float *dValScale = nullptr, *dValBias = nullptr, *dValConvW = nullptr, *dValConvB = nullptr;
     float *dValZnScale = nullptr, *dValZnBias = nullptr;
     float *dValFc1W = nullptr, *dValFc1B = nullptr;
+    float *dScoreFc1W = nullptr, *dScoreFc1B = nullptr;
     float *dValOutW = nullptr, *dValOutB = nullptr, *dValScoreW = nullptr, *dValScoreB = nullptr;
     // Ownership head (3 classes stored in kOwnFileRows rows).
     float *dOwnScale = nullptr, *dOwnBias = nullptr, *dOwnW = nullptr, *dOwnB = nullptr;
@@ -569,7 +588,9 @@ struct CudaNbtftNet::Impl {
     float *dTok = nullptr, *dTok2 = nullptr, *dQ = nullptr, *dK = nullptr, *dV = nullptr;
     float *dQh = nullptr, *dKh = nullptr, *dVh = nullptr, *dScores = nullptr, *dAtt = nullptr;
     float *dPerCell = nullptr, *dMass = nullptr, *dValueMap = nullptr;
-    float *dZ = nullptr, *dHidden = nullptr;
+    float *dZ = nullptr, *dHidden = nullptr, *dScoreHidden = nullptr;
+    int valueWidth() const { return (w.wideHeads ? channels : 0) + w.valuePools * w.poolChannels() + globals; }
+    void runValueMlp();
     float *dLogits = nullptr, *dValue = nullptr, *dScore = nullptr;
     float *hLogits = nullptr, *hValue = nullptr, *hScore = nullptr;
     std::vector<float> hGlobalsT, hDigit;
@@ -691,6 +712,9 @@ void CudaNbtftNet::Impl::release() {
     pushUnique(seen, dValueMap);
     pushUnique(seen, dZ);
     pushUnique(seen, dHidden);
+    pushUnique(seen, dScoreHidden);
+    pushUnique(seen, dScoreFc1W);
+    pushUnique(seen, dScoreFc1B);
     pushUnique(seen, dLogits);
     pushUnique(seen, dValue);
     pushUnique(seen, dScore);
@@ -731,7 +755,7 @@ bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
     std::vector<void*> old;
     float* scratch[] = {dIn, dGlobalsT, dProj, dA, dB, dC, dD, dWide, dCol, dTok, dTok2,
                         dQ, dK, dV, dQh, dKh, dVh, dScores, dAtt, dPerCell, dMass,
-                        dValueMap, dZ, dHidden, dLogits, dValue, dScore, dMid, dOwnCell,
+                        dValueMap, dZ, dHidden, dScoreHidden, dLogits, dValue, dScore, dMid, dOwnCell,
                         dOwnValue};
     for (float* p : scratch) {
         if (p) old.push_back(p);
@@ -739,7 +763,7 @@ bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
     for (void* p : old) cudaFree(p);
     dIn = dGlobalsT = dProj = dA = dB = dC = dD = dWide = dCol = nullptr;
     dTok = dTok2 = dQ = dK = dV = dQh = dKh = dVh = dScores = dAtt = nullptr;
-    dPerCell = dMass = dValueMap = dZ = dHidden = dLogits = dValue = dScore = nullptr;
+    dPerCell = dMass = dValueMap = dZ = dHidden = dScoreHidden = dLogits = dValue = dScore = nullptr;
     dMid = nullptr;
     dOwnCell = dOwnValue = nullptr;
     delete[] hLogits;
@@ -773,10 +797,10 @@ bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
               alloc(&dAtt, nc) &&
               alloc(&dScores, static_cast<long long>(batch) * heads * kCells * kCells) &&
               alloc(&dPerCell, 9 * n) && alloc(&dMass, n) &&
-              alloc(&dValueMap, static_cast<long long>(kValueChannels) * n) &&
-              alloc(&dZ, static_cast<long long>(batch) *
-                           (w.valuePools * kValueChannels + globals)) &&
-              alloc(&dHidden, static_cast<long long>(batch) * kValueHidden) &&
+              alloc(&dValueMap, static_cast<long long>(w.poolChannels()) * n) &&
+              alloc(&dZ, static_cast<long long>(batch) * valueWidth()) &&
+              alloc(&dHidden, static_cast<long long>(batch) * w.hiddenWidth()) &&
+              (!w.wideHeads || alloc(&dScoreHidden, static_cast<long long>(batch) * w.hiddenWidth())) &&
               alloc(&dLogits, static_cast<long long>(batch) * 729) &&
               alloc(&dValue, batch) && alloc(&dScore, batch) &&
               alloc(&dOwnCell, static_cast<long long>(kOwnFileRows) * n) &&
@@ -1091,6 +1115,8 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
     upload(d.dValConvB, d.w.valConvB, "upload dValConvB");
     upload(d.dValFc1W, d.w.valFc1W, "upload dValFc1W");
     upload(d.dValFc1B, d.w.valFc1B, "upload dValFc1B");
+    upload(d.dScoreFc1W, d.w.scoreFc1W, "upload dScoreFc1W");
+    upload(d.dScoreFc1B, d.w.scoreFc1B, "upload dScoreFc1B");
     upload(d.dValOutW, d.w.valOutW, "upload dValOutW");
     upload(d.dValOutB, d.w.valOutB, "upload dValOutB");
     upload(d.dValScoreW, d.w.valScoreW, "upload dValScoreW");
@@ -1174,19 +1200,20 @@ bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     copyAsync(d.dTok, d.dA, static_cast<std::size_t>(C) * cells * sizeof(float),
                     cudaMemcpyDeviceToDevice, d.stream);
 
+    const int policyWidth = d.w.policyWidth();
     // ---- policy head -------------------------------------------------------
     affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) / kBlock),
                        kBlock, 0, d.stream>>>(d.dA, d.dPolScale, d.dPolBias, C, cells);
-    d.conv(d.dA, C, kPolicyChannels, 1, d.dPolCellW, d.dPolCellB, d.dTok2, 1);
-    addProjFromGlobalsKernel<<<static_cast<int>(((static_cast<long long>(kPolicyChannels) * batch) +
+    d.conv(d.dA, C, policyWidth, 1, d.dPolCellW, d.dPolCellB, d.dTok2, 1);
+    addProjFromGlobalsKernel<<<static_cast<int>(((static_cast<long long>(policyWidth) * batch) +
                                                  kBlock - 1) / kBlock),
                                kBlock, 0, d.stream>>>(d.dTok2, d.dPolGlobW, d.dPolGlobB,
-                                                      d.dGlobalsT, kPolicyChannels, d.globals,
+                                                      d.dGlobalsT, policyWidth, d.globals,
                                                       batch, cells);
-    affineMishKernel<<<static_cast<int>((static_cast<long long>(kPolicyChannels) * cells +
+    affineMishKernel<<<static_cast<int>((static_cast<long long>(policyWidth) * cells +
                                          kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
-        d.dTok2, d.dPolMixScale, d.dPolMixBias, kPolicyChannels, cells);
-    d.conv(d.dTok2, kPolicyChannels, 9, 1, d.dPolOutW, d.dPolOutB, d.dPerCell, 0);
+        d.dTok2, d.dPolMixScale, d.dPolMixBias, policyWidth, cells);
+    d.conv(d.dTok2, policyWidth, 9, 1, d.dPolOutW, d.dPolOutB, d.dPerCell, 0);
     d.hDigit.resize(static_cast<std::size_t>(batch) * 9);
     for (int b = 0; b < batch; ++b) {
         for (int digit = 0; digit < 9; ++digit) {
@@ -1211,32 +1238,22 @@ bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
                     cudaMemcpyDeviceToDevice, d.stream);
     affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) / kBlock),
                        kBlock, 0, d.stream>>>(d.dA, d.dValScale, d.dValBias, C, cells);
-    d.conv(d.dA, C, kValueChannels, 1, d.dValConvW, d.dValConvB, d.dValueMap, 0);
-    const int pools = d.w.valuePools;
-    if (pools > 1) {
-        cellMassKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
-            d.dPerCell, d.dMass, cells);
-        softmaxCellsKernel<<<batch, 128, 0, d.stream>>>(d.dMass, batch);
+    const int poolChannels = d.w.poolChannels();
+    d.conv(d.dA, C, poolChannels, 1, d.dValConvW, d.dValConvB, d.dValueMap, d.w.wideHeads);
+    if (d.w.wideHeads) {
+        dualPoolKernel<<<batch, kBlock, 0, d.stream>>>(d.dA, d.dValueMap, d.dGlobalsT, d.dZ,
+                                                      batch, C, poolChannels, d.globals);
+    } else {
+        const int pools = d.w.valuePools;
+        if (pools > 1) {
+            cellMassKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
+                d.dPerCell, d.dMass, cells);
+            softmaxCellsKernel<<<batch, 128, 0, d.stream>>>(d.dMass, batch);
+        }
+        poolKernel<<<batch, 128, 0, d.stream>>>(d.dValueMap, d.dMass, d.dGlobalsT, d.dValZnScale,
+                                                d.dValZnBias, d.dZ, batch, poolChannels, d.globals, pools);
     }
-    poolKernel<<<batch, 128, 0, d.stream>>>(d.dValueMap, d.dMass, d.dGlobalsT, d.dValZnScale,
-                                            d.dValZnBias, d.dZ, batch, kValueChannels, d.globals,
-                                            pools);
-    const int width = pools * kValueChannels + d.globals;
-    // C[batch][hidden] = Z^T W^T: written the other way round the result is
-    // column-major hidden-first, which the per-feature bias and the output
-    // reduction would then read transposed.
-    {
-        const float one = 1.0f, zero = 0.0f;
-        checkBlas(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one,
-                             d.dZ, width, d.dValFc1W, width, &zero, d.dHidden, batch),
-                  "value head cublasSgemm");
-    }
-    biasFeatureKernel<<<static_cast<int>((static_cast<long long>(kValueHidden) * batch +
-                                          kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
-        d.dHidden, d.dValFc1B, batch, kValueHidden, 1);
-    valueOutKernel<<<batch, kValueHidden, 0, d.stream>>>(d.dHidden, d.dValOutW, d.w.valOutB[0],
-                                                         d.dValScoreW, d.w.valScoreB[0], d.dValue,
-                                                         d.dScore, batch);
+    d.runValueMlp();
 
     // ---- ownership head ----------------------------------------------------
     // Also on the saved trunk, so the map arrives with the value instead of for a
@@ -1313,10 +1330,26 @@ void CudaNbtftNet::zOutput(const float* x, const float* globals, int batch, floa
     if (!evaluate(x, globals, batch, logits.data(), value.data(), score.data(), nullptr, &error)) {
         throw std::runtime_error(error);
     }
-    const int width = impl_->w.valuePools * kValueChannels + impl_->globals;
+    const int width = impl_->valueWidth();
     copyAsync(out, impl_->dZ, static_cast<std::size_t>(batch) * width * sizeof(float),
                     cudaMemcpyDeviceToHost, impl_->stream);
     finishForward(impl_->stream);
+}
+
+void CudaNbtftNet::Impl::runValueMlp() {
+    const int width = valueWidth();
+    const int hiddenWidth = w.hiddenWidth();
+    const auto project = [&](const float* weights, const float* bias, float* hidden) {
+        gemm(batch, hiddenWidth, width, dZ, width, weights, width, hidden, batch);
+        const int elements = batch * hiddenWidth;
+        biasFeatureKernel<<<(elements + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+            hidden, bias, batch, hiddenWidth, 1);
+    };
+    project(dValFc1W, dValFc1B, dHidden);
+    if (w.wideHeads) project(dScoreFc1W, dScoreFc1B, dScoreHidden);
+    valueOutKernel<<<batch, hiddenWidth, hiddenWidth * sizeof(float), stream>>>(
+        dHidden, dValOutW, w.valOutB[0], dValScoreW, w.valScoreB[0],
+        dValue, dScore, batch, dScoreHidden);
 }
 
 void CudaNbtftNet::mlpOnly(const float* z, int batch, float* valueOut, float* scoreOut) {
@@ -1324,19 +1357,10 @@ void CudaNbtftNet::mlpOnly(const float* z, int batch, float* valueOut, float* sc
     if (!d.ready || batch <= 0) return;
     std::string error;
     if (!d.allocateFor(batch, &error)) return;
-    const int width = d.w.valuePools * kValueChannels + d.globals;
+    const int width = d.valueWidth();
     copyAsync(d.dZ, z, static_cast<std::size_t>(batch) * width * sizeof(float),
-                    cudaMemcpyHostToDevice, d.stream);
-    const float one = 1.0f, zero = 0.0f;
-    checkBlas(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one,
-                         d.dZ, width, d.dValFc1W, width, &zero, d.dHidden, batch),
-              "value MLP cublasSgemm");
-    biasFeatureKernel<<<static_cast<int>((static_cast<long long>(kValueHidden) * batch +
-                                          kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
-        d.dHidden, d.dValFc1B, batch, kValueHidden, 1);
-    valueOutKernel<<<batch, kValueHidden, 0, d.stream>>>(d.dHidden, d.dValOutW, d.w.valOutB[0],
-                                                         d.dValScoreW, d.w.valScoreB[0], d.dValue,
-                                                         d.dScore, batch);
+              cudaMemcpyHostToDevice, d.stream);
+    d.runValueMlp();
     copyAsync(valueOut, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
     copyAsync(scoreOut, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
