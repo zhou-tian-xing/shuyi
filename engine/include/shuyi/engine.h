@@ -224,6 +224,14 @@ struct Analysis {
     // (`Engine::setReportOwnership`) and the model carries the head.
     std::array<float, kCells> ownership{};
     bool hasOwnership = false;
+    // The same map for the position after the move the front end last set with
+    // `Engine::setHoveredMove`, in *this* position's frame: +1 means the side to
+    // move here ends up controlling the cell.  `hoverMove` is the move it answers
+    // for, so a front end that has since moved the pointer can tell.  Empty when
+    // nothing is hovered or nothing can be said about that move.
+    Move hoverMove{};
+    std::array<float, kCells> hoverOwnership{};
+    bool hasHoverOwnership = false;
 };
 
 struct SearchRequest {
@@ -280,12 +288,12 @@ public:
     // Off by default, because it costs one extra network forward per reported
     // position and most front ends never draw it.
     virtual void setReportOwnership(bool) {}
-    // Per-cell ownership of the position after `move`, in the frame of the
-    // position it is played from: +1 the side to move here is expected to control
-    // the cell at the end, -1 its opponent.  This is what a front end draws while
-    // a candidate is under the pointer -- "who owns what if I play this" -- so it
-    // must not touch the search tree.  False when this engine cannot say.
-    virtual bool ownershipAfter(const Position&, Move, std::array<float, kCells>&) { return false; }
+    // The move a front end has under the pointer.  Every analysis published after
+    // this carries that move's map, so the board can paint "who owns what if I
+    // play this" without asking a question of its own -- one that a running search
+    // would have to be stopped for.  An invalid move means "nothing is hovered".
+    // A front end sets it as the pointer moves; nothing is computed here.
+    virtual void setHoveredMove(Move) {}
 
     Move genmove(const Position& position, const SearchRequest& request);
 };

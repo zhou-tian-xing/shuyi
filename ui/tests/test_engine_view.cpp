@@ -286,26 +286,50 @@ void testOwnership() {
     check(std::fabs(board.ownership[sq("b2")]) < 1e-6, "a neutral cell is zero");
 }
 
-// `ownership_after` answers with the map alone.  It is read by a different entry
-// point than the analysis, so it gets its own check: the window must not paint a
-// hovered board from a reply it could not read whole.
-void testOwnershipReply() {
-    std::string json = "{\"ownership\":[";
-    for (int index = 0; index < kCells; ++index) {
-        if (index) json += ",";
-        json += index == sq("e5") ? "0.75" : (index == sq("a1") ? "-0.5" : "0");
-    }
-    json += "]}";
-    std::array<float, kCells> map{};
-    check(parseOwnershipReply(json, map), "81 numbers are a board");
-    check(std::fabs(map[sq("e5")] - 0.75f) < 1e-6, "the reply arrives per cell");
-    check(std::fabs(map[sq("a1")] + 0.5f) < 1e-6, "the sign is kept");
+// The hovered move's map rides on the analysis, so it is read by the same entry
+// point and has the same rule: a partial board is refused, and a map that names no
+// move is not a map -- the window would not know which prediction it is holding.
+void testHoverOwnership() {
+    auto array = [] {
+        std::string out = "[";
+        for (int index = 0; index < kCells; ++index) {
+            if (index) out += ",";
+            out += index == sq("e5") ? "0.75" : (index == sq("a1") ? "-0.5" : "0");
+        }
+        out += "]";
+        return out;
+    };
+    const std::string map = array();
+    EngineAnalysisView view;
+    std::string error;
+    const std::string good =
+        "{\"engine\":\"mcts_nn\",\"best\":\"e5:3\",\"turn\":\"red\",\"hover\":\"e5:3\""
+        ",\"hover_ownership\":" + map + "}";
+    check(parseAnalysis(good, view, &error), "a hovered map parses");
+    check(view.hasHoverOwnership, "81 numbers are a board");
+    check(view.hoverMove.cell == sq("e5") && view.hoverMove.number == 3, "the move it answers for");
+    check(std::fabs(view.hoverOwnership[sq("e5")] - 0.75f) < 1e-6, "the map arrives per cell");
+    check(std::fabs(view.hoverOwnership[sq("a1")] + 0.5f) < 1e-6, "the sign is kept");
 
-    std::array<float, kCells> other{};
-    check(!parseOwnershipReply("{\"ownership\":[0.1,0.2]}", other), "a partial array is refused");
-    check(!parseOwnershipReply("{}", other), "a reply without the field is refused");
-    check(!parseOwnershipReply("{\"ownership\":\"x\"}", other), "a non-array is refused");
-    check(!parseOwnershipReply("not json", other), "a broken reply is refused");
+    EngineAnalysisView without_move;
+    check(parseAnalysis("{\"engine\":\"mcts_nn\",\"best\":\"e5:3\",\"turn\":\"red\""
+                        ",\"hover_ownership\":" + map + "}",
+                        without_move, &error),
+          "a map with no move still parses");
+    check(!without_move.hasHoverOwnership, "but it is not used: nothing names the move");
+
+    EngineAnalysisView partial;
+    check(parseAnalysis("{\"engine\":\"mcts_nn\",\"best\":\"e5:3\",\"turn\":\"red\""
+                        ",\"hover\":\"e5:3\",\"hover_ownership\":[0.1,0.2]}",
+                        partial, &error),
+          "a partial array still parses as an analysis");
+    check(!partial.hasHoverOwnership, "a partial array is refused");
+
+    EngineAnalysisView plain;
+    check(parseAnalysis("{\"engine\":\"mcts_nn\",\"best\":\"e5:3\",\"turn\":\"red\"}", plain,
+                        &error),
+          "an analysis without a hover parses");
+    check(!plain.hasHoverOwnership, "and carries no map");
 }
 
 void testBrokenInput() {    EngineAnalysisView view;
@@ -336,7 +360,7 @@ int main() {
     testDiagonalSymmetry();
     testAnalysisReplaces();
     testOwnership();
-    testOwnershipReply();
+    testHoverOwnership();
     testBrokenInput();
     testMoveTokens();
     if (failures == 0) std::printf("engine view tests passed\n");

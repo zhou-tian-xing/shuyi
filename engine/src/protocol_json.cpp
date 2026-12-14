@@ -115,6 +115,15 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
         out << ",\"ownership\":" << ownershipJson(analysis.ownership);
     }
 
+    // The same map for the move under the front end's pointer (`set_hover`),
+    // published with every analysis so the board can paint "and if I play this"
+    // without asking a question that would have to stop the search.  `hover` names
+    // the move, so a front end that moved the pointer meanwhile can tell.
+    if (analysis.hasHoverOwnership && analysis.hoverMove.valid()) {
+        out << ",\"hover\":" << quoted(moveText(analysis.hoverMove));
+        out << ",\"hover_ownership\":" << ownershipJson(analysis.hoverOwnership);
+    }
+
     out << ",\"moves\":[";
     for (std::size_t i = 0; i < analysis.candidates.size(); ++i) {
         const AnalysisCandidate& candidate = analysis.candidates[i];

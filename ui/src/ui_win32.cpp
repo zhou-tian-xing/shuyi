@@ -340,22 +340,21 @@ bool g_engineOwnership = false;
 enum class OwnershipMode { Off, Current, Predicted };
 OwnershipMode g_ownership = OwnershipMode::Off;
 // The predicted map of the position after the hovered mark's move: what the board
-// would say if that move were played.  Asked of the engine while the pointer rests
-// on a mark with a prediction drawn -- the reply costs a forward and stops a
-// running search, so it is asked once per cell and kept until the position moves.
+// would say if that move were played.  The engine publishes it with every analysis
+// once it knows which move the pointer is on, so nothing is asked for here except
+// the pointer position itself -- and while a search runs that map arrives with the
+// stream the window already receives.
 std::array<float, kCells> g_hoverOwnership{};
 bool g_hoverOwnershipValid = false;
 std::uint64_t g_hoverOwnershipKey = 0;
 int g_hoverOwnershipCell = -1;
-std::string g_hoverOwnershipId;
-// When the pointer arrived on this cell: a sweep across the marks must not send a
-// request per cell it passes over.  The timer below fires when it has rested that
-// long, and then once every `kHoverPollMs` until the answer is read: the answer is
-// one forward (about 7 ms on the GPU), so waiting for the 100 ms analysis tick to
-// pick it up would be most of what a hover costs.
-ULONGLONG g_hoverOwnershipAt = 0;
-ULONGLONG g_hoverOwnershipSentAt = 0;
-constexpr ULONGLONG kHoverOwnershipDelayMs = 60;
+// The move the engine has been told about (`set_hover`), so a reply for a cell the
+// pointer has left is not sent again and a move that has not changed is not either.
+Move g_hoverAsked{};
+// An idle engine publishes nothing by itself: after `set_hover` the window asks for
+// one `report`, whose answer carries the map.  A running search needs neither.
+std::string g_hoverReportId;
+ULONGLONG g_hoverReportAt = 0;
 constexpr UINT_PTR kHoverTimer = 2;
 constexpr UINT kHoverPollMs = 15;
 // An engine that never answers must not leave the window repainting every 15 ms.
@@ -432,6 +431,7 @@ void setOwnershipMode(OwnershipMode mode);
 void syncOwnershipMenu();
 void pumpHoverOwnership();
 void pumpHoverReply();
+void noteHoverOwnership(const EngineAnalysisView& view);
 const CellAnalysisView* hoveredMark();
 void playAnalysisChoice();
 void humanGamePlayBest();
@@ -973,6 +973,9 @@ void applyEngineAnalysis(int node, const std::string& payload, const std::string
         g_engineMessage = L"引擎分析数据无法解析：" + widen(error);
         return;
     }
+    // Whatever produced this analysis -- a search update or a `report` -- if it
+    // answers for the cell under the pointer, the board can paint it.
+    noteHoverOwnership(view);
     noteSnapshotRate(commandId, view);
     // A snapshot is not a search: it must not claim to be analysing a position the
     // user paused.  An automatic run keeps its own "自动分析 k/n" line instead of
@@ -1993,9 +1996,11 @@ bool startEngineProcess() {
         return false;
     }
     // The preference outlives the process: re-arm it on the new one.  A hovered
-    // candidate's map was computed by the model that just went away.
+    // candidate's map was computed by the model that just went away, and the new
+    // engine has not been told which move the pointer is on.
     g_hoverOwnershipValid = false;
-    g_hoverOwnershipId.clear();
+    g_hoverReportId.clear();
+    g_hoverAsked = Move{};
     g_hoverOwnershipCell = -1;
     if (g_engineOwnership && g_ownership == OwnershipMode::Predicted) {
         std::string reply;
@@ -2494,6 +2499,14 @@ void handleEngineLine(int slot, const std::string& raw) {
         }
     }
     if (line.rfind("info ", 0) == 0) {
+        if (!commandId.empty() && commandId == g_hoverReportId) {
+            // One report asked for by a hover: its map is the news, and the
+            // analysis already on screen describes this same position.
+            EngineAnalysisView view;
+            std::string error;
+            if (parseAnalysis(line.substr(5), view, &error)) noteHoverOwnership(view);
+            return;
+        }
         // Only the search that is running now may write to the node on screen: a
         // line from the previous one is a number about another position.  A game's
         // silent analysis writes too -- its numbers are kept, just not drawn.
@@ -2584,10 +2597,11 @@ void handleEngineLine(int slot, const std::string& raw) {
     }
     if (!line.empty() && line[0] == '?') {
         // A refused hover is the answer itself: the cell keeps the position's map
-        // and the command is not asked again.  It is not an error to show -- the
+        // and the request is not repeated.  It is not an error to show -- the
         // pointer drifting over a mark must not paint the status line red.
-        if (!commandId.empty() && commandId == g_hoverOwnershipId) {
-            g_hoverOwnershipId.clear();
+        if (!commandId.empty() && commandId == g_hoverReportId) {
+            g_hoverReportId.clear();
+            KillTimer(g_hwnd, kHoverTimer);
             return;
         }
         // A refusal about a command the window has already replaced is not news: a
@@ -2622,17 +2636,10 @@ void handleEngineLine(int slot, const std::string& raw) {
     }
     if (line.rfind("= ", 0) != 0) return;
     const std::string payload = line.substr(2);
-    // The map of a hovered candidate is the one reply that is a JSON object; every
-    // other `=` answer is a word or a move.
-    if (!payload.empty() && payload[0] == '{') {
-        if (commandId.empty() || commandId != g_hoverOwnershipId) return;
-        g_hoverOwnershipId.clear();
-        std::array<float, kCells> map{};
-        if (parseOwnershipReply(payload, map) && g_hoverOwnershipKey == g_position.key()) {
-            g_hoverOwnership = map;
-            g_hoverOwnershipValid = true;
-            refresh();
-        }
+    // The hover report's numbers arrived on its `info` line; this is its receipt.
+    if (!commandId.empty() && commandId == g_hoverReportId) {
+        g_hoverReportId.clear();
+        KillTimer(g_hwnd, kHoverTimer);
         return;
     }
     if (!g_enginePending) return;
@@ -4133,6 +4140,14 @@ void setOwnershipMode(OwnershipMode mode) {
     g_ownership = mode;
     saveSettings();
     if (wants != wasWanted && g_engineChoice != EngineChoice::Off && g_engineReady) {
+        // A hovered move is only news while the map is drawn.  Switching off also
+        // tells the engine to stop answering for it; switching on re-asks on the
+        // next pointer move.
+        g_hoverAsked = Move{};
+        g_hoverOwnershipValid = false;
+        g_hoverReportId.clear();
+        KillTimer(g_hwnd, kHoverTimer);
+        if (!wants) sendEngine("set_hover none");
         sendEngine(wants ? "set_ownership 1" : "set_ownership 0");
         // The numbers on screen were computed before the switch, so they carry no
         // map.  A running search delivers one in its next snapshot; a paused or
@@ -4154,73 +4169,74 @@ void syncOwnershipMenu() {
     CheckMenuRadioItem(g_analyseMenu, ID_OWNERSHIP_OFF, ID_OWNERSHIP_PREDICTED, id, MF_BYCOMMAND);
 }
 
-// Asks the engine for the map of the position after the hovered mark's move.  One
-// request per cell, only when the pointer has settled on a mark the board draws and
-// only while the engine is idle: the command stops a search in flight, and a move
-// the mouse passes over is not a question worth stalling an analysis for.  Off in
-// every other mode -- the current map has no future to ask about.
+// The map of a hovered mark, taken from whichever analysis answers for it.  The
+// engine publishes it next to the position's own map whenever it knows which move
+// the pointer is on, so both the stream and a one-off `report` land here.
+void noteHoverOwnership(const EngineAnalysisView& view) {
+    if (g_ownership != OwnershipMode::Predicted) return;
+    if (!view.hasHoverOwnership || !view.hoverMove.valid()) return;
+    // The pointer may have moved on while this analysis was being produced: a map
+    // for another cell would be a prediction of a move nobody is pointing at.
+    if (view.hoverMove.cell != g_hoverCell) return;
+    g_hoverOwnership = view.hoverOwnership;
+    g_hoverOwnershipKey = g_position.key();
+    g_hoverOwnershipCell = view.hoverMove.cell;
+    g_hoverOwnershipValid = true;
+    refresh();
+}
+
+// Tells the engine which move the pointer is on.  Nothing is computed here: the map
+// comes back with the next analysis -- with the stream while a search runs, and
+// from one `report` when the engine is idle, because an idle engine publishes
+// nothing by itself.  That is why a hover works during an analysis instead of
+// having to stop one.
 void pumpHoverOwnership() {
     if (g_ownership != OwnershipMode::Predicted) return;
     if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
+    const CellAnalysisView* mark = hoveredMark();
+    const Move move = (mark && mark->move.valid()) ? mark->move : Move{};
+    if (move == g_hoverAsked) return;
+    // Another cell, another position, or off the marks: the cached map is not about
+    // it, and the engine has to be told before its next analysis can answer.
+    g_hoverAsked = move;
+    g_hoverOwnershipValid = false;
+    g_hoverOwnershipKey = g_position.key();
+    g_hoverOwnershipCell = move.valid() ? move.cell : -1;
+    sendEngine(move.valid() ? "set_hover " + squareName(move.cell) + " " +
+                                  std::to_string(static_cast<int>(move.number))
+                            : std::string("set_hover none"));
+    refresh();
+    // A running search answers on its own; an idle engine has to be asked.
     if (g_enginePending || g_silentAnalysis || g_auto.active || g_snapshot) return;
     if (g_analysisOn && !g_analysisFinished) return;
-    const CellAnalysisView* mark = hoveredMark();
-    if (!mark || !mark->move.valid()) return;
-    const std::uint64_t key = g_position.key();
-    if (key != g_hoverOwnershipKey || mark->move.cell != g_hoverOwnershipCell) {
-        // Another cell or another position: the cached map is not about it.
-        g_hoverOwnershipKey = key;
-        g_hoverOwnershipCell = mark->move.cell;
-        g_hoverOwnershipValid = false;
-        g_hoverOwnershipId.clear();
-        g_hoverOwnershipAt = GetTickCount64();
-        // Rest first, then send: this timer is the whole hover clock, so the
-        // pointer is not asked to wait for the analysis tick to come round.
-        SetTimer(g_hwnd, kHoverTimer, static_cast<UINT>(kHoverOwnershipDelayMs), nullptr);
-        return;
-    }
-    if (g_hoverOwnershipValid || !g_hoverOwnershipId.empty()) return;
-    if (GetTickCount64() - g_hoverOwnershipAt < kHoverOwnershipDelayMs) return;
-    const Move move = mark->move;
+    if (!move.valid() || g_position.gameOver()) return;
     const std::string id = std::to_string(++g_commandId);
-    g_commandLabels[id] = "ownership_after";
-    if (!sendEngine(id + " ownership_after " + squareName(move.cell) + " " +
-                    std::to_string(static_cast<int>(move.number)))) {
+    g_commandLabels[id] = "hover";
+    if (!sendEngine(id + " report")) {
         g_commandLabels.erase(id);
         return;
     }
-    g_hoverOwnershipId = id;
-    g_hoverOwnershipSentAt = GetTickCount64();
+    g_hoverReportId = id;
+    g_hoverReportAt = GetTickCount64();
+    // The answer to a report is one more analysis object on `info`; a 15 ms clock
+    // finds it instead of leaving it for the 100 ms analysis tick.
     SetTimer(g_hwnd, kHoverTimer, kHoverPollMs, nullptr);
 }
 
-// The other half of the hover clock: look for the answer often enough that the map
-// appears when the engine produced it rather than when the next analysis tick runs.
-// `pumpHoverOwnership` sends the request itself on the first tick; after that this
-// waits for the reply and stops the clock once there is nothing left to wait for.
+// Reads the answer the hover report is waiting for.
 void pumpHoverReply() {
-    pumpHoverOwnership();
-    if (g_hoverOwnershipId.empty()) {
-        // Nothing in flight.  The settle may have just been restarted for a new
-        // cell: keep ticking for it, otherwise this clock has no work left.
-        const ULONGLONG waited = GetTickCount64() - g_hoverOwnershipAt;
-        if (hoveredMark() && waited < kHoverOwnershipDelayMs) {
-            SetTimer(g_hwnd, kHoverTimer, static_cast<UINT>(kHoverOwnershipDelayMs - waited),
-                     nullptr);
-        } else {
-            KillTimer(g_hwnd, kHoverTimer);
-        }
+    if (g_hoverReportId.empty()) {
+        KillTimer(g_hwnd, kHoverTimer);
         return;
     }
-    if (GetTickCount64() - g_hoverOwnershipSentAt > kHoverOwnershipTimeoutMs) {
-        // The engine never answered: stop repainting for an answer that is not
-        // coming.  A later mouse move asks again.
-        g_hoverOwnershipId.clear();
+    if (GetTickCount64() - g_hoverReportAt > kHoverOwnershipTimeoutMs) {
+        // The engine never answered: stop repainting for a map that is not coming.
+        // The next pointer move asks again.
+        g_hoverReportId.clear();
         KillTimer(g_hwnd, kHoverTimer);
         return;
     }
     drainEngineLines();
-    refresh();
 }
 
 void selectNumber(int number) {
@@ -5712,8 +5728,9 @@ void showGuide() {
             L"局面已经求解出来（最后几手被算完）时，预测不是网络估的，而是最优着法一路走到底的等概率"
             L"平均——同样最优的点可能不止一个，终局棋盘也就不止一张。\n";
     text += L"· 鼠标停在棋盘上的分析标记上（有数字的那些点）时，预测换成「落这一手之后」的归属："
-            L"搜索已经搜过这一手就直接读那个节点的图，没搜过才让引擎单独算一次那一手之后的局面，"
-            L"两种情况都不改搜索树。只有标记上有，也只在你停稳之后问一次。"
+            L"窗口只把指针在哪一手告诉引擎，图跟着分析一起回来——搜索过程中就是下一条分析，引擎空闲时"
+            L"再要一次快照（几毫秒），所以分析进行中悬停照样有。引擎那边求解得动就交给求解器，"
+            L"搜索里有这个子节点就直接读它，都没有才问网络。"
             L"同时照旧画出那一手往后的主变：网络局面读的是搜索树里的线，求解局面由解自己走出一条"
             L"最优线（先下这一手——哪怕它是坏棋——之后双方都走最优），一直走到终局。\n";
     text += L"· 三项的选中状态存在 shuyi-ui.ini 里；模型没有这个头时选“预测”会提示。\n";
@@ -5948,11 +5965,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_MOUSELEAVE:
         if (g_hoverCell != -1) {
             g_hoverCell = -1;
-            // The question was about a cell the pointer has left: drop the answer in
-            // flight and stop the hover clock.
-            g_hoverOwnershipId.clear();
+            // The pointer is off the board: drop the map and tell the engine that
+            // nothing is hovered, so its next analysis carries no stale one.
             g_hoverOwnershipValid = false;
             KillTimer(hwnd, kHoverTimer);
+            g_hoverReportId.clear();
+            pumpHoverOwnership();
             refresh();
         }
         return 0;

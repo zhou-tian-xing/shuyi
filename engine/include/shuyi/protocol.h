@@ -83,6 +83,10 @@ private:
     // show a komi control that does nothing.
     bool aInput_ = false;
     std::string id_;                // id of the command being handled
+    // The move the front end has under the pointer, remembered across engine
+    // rebuilds (`set_model`, `ruleset`): the pointer has not moved, so the answer
+    // has to keep arriving for it.
+    Move hovered_{};
     bool quit_ = false;
 };
 

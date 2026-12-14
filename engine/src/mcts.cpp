@@ -227,27 +227,39 @@ public:
         ownershipValid_ = false;
     }
 
+    // The move a front end has under the pointer, written by the protocol thread
+    // and read by the search thread while it publishes.  Packed into one atomic so
+    // the two threads never share a struct: nothing here computes anything.
+    void setHoveredMove(Move move) override {
+        hovered_.store(packHover(move), std::memory_order_relaxed);
+    }
+    Move hoveredMove() const {
+        const std::uint32_t packed = hovered_.load(std::memory_order_relaxed);
+        if (packed == kNoHover) return Move{};
+        return Move(static_cast<int>(packed >> 8), static_cast<int>(packed & 0xFFu));
+    }
+
     // "Who owns what if I play this": the map of the child position, read in the
-    // frame of the position the caller is looking at.  It never touches the tree --
-    // a hover is not a search -- and the child answers it the same way the root
-    // does: the solver when the position is solved, the network otherwise.
-    bool ownershipAfter(const Position& position, Move move,
-                        std::array<float, kCells>& out) override {
+    // frame of the board in front of the caller.  Three answers, in that order --
+    // the solver when the child can be solved, the node the search already has for
+    // it (the same map the board would show after playing there), and the network.
+    // `allowCostly` gates the two that are not free: `snapshot` runs on the search
+    // thread every few tens of milliseconds and may only take the tree branch,
+    // while a one-shot report can afford a solve or a forward.
+    bool hoverMap(const Position& position, Move move, bool allowCostly,
+                  std::array<float, kCells>& out) const {
         if (!reportOwnership_ || !canReportOwnership()) return false;
         Position child = position;
         if (!child.play(move)) return false;
-        std::array<float, kCells> map{};
-        // Absolute (red-positive) when the solver answered, the child's own frame
-        // from the network: the two need different arithmetic to land in the
-        // caller's frame, so they are kept apart here.
-        bool absolute = false;
+        const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
         if (child.gameOver()) {
             for (int cell = 0; cell < kCells; ++cell) {
-                map[cell] = static_cast<float>(child.scoreCell(cell));
+                out[cell] = static_cast<float>(child.scoreCell(cell)) * sign;
             }
-            absolute = true;
-        } else if (options_.exactEndgamePlies > 0 &&
-                   pliesRemaining(child) <= options_.exactEndgamePlies) {
+            return true;
+        }
+        if (allowCostly && options_.exactEndgamePlies > 0 &&
+            pliesRemaining(child) <= options_.exactEndgamePlies) {
             const EndgameSolution solution = solveEndgame(child, options_.aValue, kExactEndgameNodes,
                                                           options_.exactEndgameTimeMs);
             if (solution.solved) {
@@ -255,32 +267,49 @@ public:
                     solveEndgameOwnership(child, solution, options_.aValue, kSolvedOwnershipNodes,
                                           kSolvedOwnershipTimeMs);
                 if (ownership.solved) {
-                    map = ownership.cells;
-                    absolute = true;
+                    for (int cell = 0; cell < kCells; ++cell) {
+                        out[cell] = sign * ownership.cells[static_cast<std::size_t>(cell)];
+                    }
+                    return true;
                 }
             }
         }
-        if (!absolute && !nodesEmpty() && rootValid_ && rootKey_ == position.key()) {
+        if (!nodesEmpty() && rootValid_ && rootKey_ == position.key()) {
             for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
                 const Edge& edge = edges_[firstEdge_[root_] + i];
                 if (edge.child < 0 || edge.visits == 0 || !(edge.move == move)) continue;
                 // The search already answered this question: use the child's own
                 // map rather than a fresh guess, so a mark the board draws and the
                 // hover over it cannot tell two different stories.
+                std::array<float, kCells> map{};
                 expectedOwnership(edge.child, child, map);
-                for (float& value : map) value = -value;
-                out = map;
+                for (int cell = 0; cell < kCells; ++cell) out[cell] = -map[cell];
                 return true;
             }
         }
-        if (!absolute) {
-            if (!options_.nnOverride || !options_.nnOverride->ownership) return false;
-            if (!options_.nnOverride->ownership(child, options_.aValue, map)) return false;
-        }
-        const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
-        for (float& value : map) value = absolute ? value * sign : -value;
-        out = map;
+        if (!allowCostly) return false;
+        if (!options_.nnOverride || !options_.nnOverride->ownership) return false;
+        std::array<float, kCells> map{};
+        if (!options_.nnOverride->ownership(child, options_.aValue, map)) return false;
+        for (int cell = 0; cell < kCells; ++cell) out[cell] = -map[cell];
         return true;
+    }
+
+    // Publish that map with an analysis.  A stale answer is always cleared first:
+    // an analysis that names a move the pointer has left is worse than one that
+    // names nothing.
+    void attachHoveredOwnership(Analysis& analysis, const Position& position,
+                                bool allowCostly) const {
+        analysis.hoverMove = Move{};
+        analysis.hasHoverOwnership = false;
+        if (!reportOwnership_) return;
+        const Move hover = hoveredMove();
+        if (!hover.valid()) return;
+        std::array<float, kCells> map{};
+        if (!hoverMap(position, hover, allowCostly, map)) return;
+        analysis.hoverMove = hover;
+        analysis.hoverOwnership = map;
+        analysis.hasHoverOwnership = true;
     }
 
     // What the search believes the board will look like at the end: the average
@@ -386,9 +415,26 @@ public:
     Analysis report(const Position& position) override {
         // The tree answers only for the position it is rooted at: after a rebuild
         // (`clear_board`, a jump across the record) it holds nothing about this one.
-        if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) return Analysis{};
+        if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) {
+            // No tree -- a solved position is answered by the solver and never
+            // built one.  The move under the pointer is still a question this engine
+            // can answer, so a hover report keeps working there.
+            Analysis hovered;
+            hovered.kind = kind();
+            if (!reportOwnership_) return hovered;
+            const Move hover = hoveredMove();
+            if (!hover.valid()) return hovered;
+            std::array<float, kCells> map{};
+            if (!hoverMap(position, hover, true, map)) return hovered;
+            hovered.hoverMove = hover;
+            hovered.hoverOwnership = map;
+            hovered.hasHoverOwnership = true;
+            return hovered;
+        }
         ensureOwnership(position);
-        return snapshot();
+        // A report is a one-shot read, not a stream: it can afford the solve or the
+        // forward that a hovered move the search never reached would need.
+        return snapshot(position, true);
     }
 
     Analysis search(const Position& position, const SearchRequest& request) override {
@@ -417,7 +463,7 @@ public:
             // value.  Returning without publishing left the last ply of every
             // game with no numbers at all, which is also why a match tool that
             // reads the final margin had to special-case it.
-            Analysis done = snapshot();
+            Analysis done = snapshot(position);
             if (request.onUpdate) request.onUpdate(done);
             return done;
         }
@@ -433,9 +479,10 @@ public:
             // The position's exact answer, when a previous call already solved it,
             // is still the answer: re-solving it would be the work this branch
             // exists to avoid.
-            Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot();
+            Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot(position);
             ensureOwnership(position);
             attachOwnership(held, position.key());
+            attachHoveredOwnership(held, position, true);
             if (request.onUpdate) request.onUpdate(held);
             return held;
         }
@@ -491,7 +538,7 @@ public:
                 // with it: a front end drawing "predicted ownership" during an
                 // analysis watches the regions firm up with the visits.
                 ensureOwnership(position);
-                if (request.onUpdate) request.onUpdate(snapshot());
+                if (request.onUpdate) request.onUpdate(snapshot(position));
             }
             if (timeLimit > 0 &&
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count() >= timeLimit) {
@@ -509,10 +556,11 @@ public:
         if (lateExactHasScore_) {
             Analysis held = lateExactCached_;
             attachOwnership(held, position.key());
+            attachHoveredOwnership(held, position, true);
             if (request.onUpdate) request.onUpdate(held);
             return held;
         }
-        Analysis analysis = snapshot();
+        Analysis analysis = snapshot(position);
         const int pliesLeft = pliesRemaining(position);
         if (options_.exactEndgameAfterPlies > options_.exactEndgamePlies &&
             pliesLeft <= options_.exactEndgameAfterPlies &&
@@ -1579,10 +1627,14 @@ private:
                 analysis.hasOwnership = true;
             }
         }
+        // A solved position has no tree, but the move under the pointer still has
+        // an exact answer, and this call is not a stream: it can afford the child's
+        // own solve.
+        attachHoveredOwnership(analysis, position, true);
         return analysis;
     }
 
-    Analysis snapshot() const {
+    Analysis snapshot(const Position& position, bool allowCostlyHover = false) const {
         Analysis analysis;
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
@@ -1667,9 +1719,12 @@ private:
                              ? static_cast<int>(std::lround(analysis.averageScore))
                              : 0;
         analysis.pv = pvFromRoot();
-        // The positional overlay the front end asked for (if any): the network's
-        // per-cell control of this same position, not of the line.
+        // The positional overlays the front end asked for (if any): the network's
+        // per-cell control of this same position, not of the line, and the map of
+        // the move under its pointer so the board can paint what that move leads
+        // to without asking a question of its own.
         attachOwnership(analysis, rootKey_);
+        attachHoveredOwnership(analysis, position, allowCostlyHover);
 
         std::vector<int> order;
         for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
@@ -1813,6 +1868,15 @@ private:
     // had when it was computed: the map is a search result, so a cache that
     // outlived new visits would be the old fixed answer again.
     bool reportOwnership_ = false;
+    // The move under the front end's pointer, packed into one atomic: the protocol
+    // thread writes it, the search thread reads it while it publishes, and nothing
+    // waits for anything.
+    static constexpr std::uint32_t kNoHover = 0xFFFFFFFFu;
+    static std::uint32_t packHover(Move move) {
+        if (!move.valid()) return kNoHover;
+        return (static_cast<std::uint32_t>(move.cell) << 8) | move.number;
+    }
+    std::atomic<std::uint32_t> hovered_{kNoHover};
     mutable std::array<float, kCells> ownershipMap_{};
     mutable bool ownershipValid_ = false;
     mutable std::uint64_t ownershipKey_ = 0;

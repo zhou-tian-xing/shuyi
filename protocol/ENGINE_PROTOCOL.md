@@ -79,7 +79,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `set_time <ms>` | `ms` | clock budget, used only when no visit budget applies |
 | `set_a <value>` | the value | score offset added to Red's raw score. With a v4 model it is also an input to the network: the *value* head is trained against a sampled A, so its win rate answers for this A. The *score* head is trained on the raw margin and cannot see the difference, so the search adds this offset to its prediction before publishing `score` |
 | `set_ownership <0\|1>` | `on` / `off` | publish per-cell ownership with every analysis object (see `ownership`). A display switch, not a search setting: it changes what an analysis says, never how a move is chosen, so the tree is kept |
-| `ownership_after <a1..i9> <1..9>` | `{"ownership":[…]}` | the map of the position **after that move**, in the frame of the position on the board (see `ownership_after`). Stops any running search, like every command that reads the engine; the tree is kept and the move is not played |
+| `set_hover <a1..i9> <1..9>` or `set_hover none` | the move, or `none` | the move the pointer is on. Every analysis published afterwards carries that move's map (`hover`, `hover_ownership`), so a front end paints "who owns what if I play this" from the analysis it already receives. Not a read: the engine records the move and keeps searching, which is what lets a hover work during an analysis |
 | `bench [visits]` | `visits=… time_ms=… visits_per_second=…` | throughput probe |
 | `selfplay <games> [visits]` | `games=… red=… black=… draw=…` | sanity check of a model |
 | `quit` | empty, then exit | |
@@ -180,6 +180,8 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
+| `hover` | the move `hover_ownership` answers for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
+| `hover_ownership` | the same 81 numbers for the position **after** `hover` (see below) |
 | `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score of the position, before the A term -- from the side to move, and over the moves the search kept rather than along the single line `score` reports |
 
 `ownership` is a *search* result, like `winrate` and `score`, and it moves with the
@@ -213,17 +215,23 @@ says so only in the numbers: the sum is still exact, the split between cells may
 be one game rather than the distribution. A finished game is solved by
 definition, and its map is the board itself.
 
-`ownership_after` answers the same question one move ahead, in the frame of the
-position the move is played **from**: +1 means the side to move *here* is expected
-to control the cell at the end, so a front end can paint it on the board it is
-looking at without flipping signs. A child that is finished or solvable is
-answered by the solver, a child the search has already reached is answered by that
-node's own map -- the board and the pointer then agree -- and anything else by the
-network's head. It is a reading command:
-the move is not played, no visit is spent and the tree survives, but like every
-command that runs the engine it joins a running search first. It answers only
-while `set_ownership` is on; with the switch off the reply is an error, because
-the engine does not owe anyone a map it was not asked to compute.
+`hover` / `hover_ownership` answer the same question one move ahead, in the frame
+of the position the move is played **from**: +1 means the side to move *here* is
+expected to control the cell at the end, so a front end can paint it on the board
+it is looking at without flipping signs. They are sent only after `set_hover`, only
+while `set_ownership` is on, and only when the engine has an answer: a child that
+is finished or solvable is answered by the solver, a child the search has already
+reached by that node's own map -- the board and the pointer then agree -- and a
+move that was never searched by the network's head. `hover` names the move the map
+belongs to, because the pointer may have moved on by the time the analysis is
+published; a front end must compare it with the mark it is drawing.
+
+The engine puts the map in whatever it publishes next: every `info` line during a
+search, and the answer to `report`. An idle engine publishes nothing by itself, so
+a front end that wants the map of a mark right now sends `set_hover` and then
+`report`; a running search needs only the `set_hover`, and the map arrives with
+the next update. That is the whole reason the command exists: the alternative --
+asking for one map -- has to stop a search to read its tree.
 
 `cells[].pv` is what a front end shows when the user points at a mark: each step
 follows the move the engine ranks first, and that ranking is one rule for the

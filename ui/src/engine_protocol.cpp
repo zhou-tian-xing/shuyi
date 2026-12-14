@@ -154,6 +154,22 @@ Move parseMoveToken(const std::string& text) {
     return Move(index, count);
 }
 
+namespace {
+
+// 81 numbers in the engine's own cell order, or false when the field is missing
+// or does not hold a complete board.  No map is better than half of one.
+bool readMap(const JsonValue* node, std::array<float, kCells>& out) {
+    if (!node || !node->isArray() || node->items.size() != kCells) return false;
+    for (int index = 0; index < kCells; ++index) {
+        const JsonValue& value = node->items[static_cast<std::size_t>(index)];
+        if (!value.isNumber()) return false;
+        out[static_cast<std::size_t>(index)] = static_cast<float>(value.asNumber());
+    }
+    return true;
+}
+
+} // namespace
+
 bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string* error) {
     JsonValue root;
     if (!parseJson(json, root, error)) return false;
@@ -192,20 +208,16 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
 
     // Per-cell ownership: 81 numbers in the engine's own cell order.  A partial
     // array is a broken engine, not a board, so it is dropped rather than
-    // half-painted.
-    const JsonValue* ownership = root.find("ownership");
-    if (ownership && ownership->isArray() && ownership->items.size() == kCells) {
-        bool complete = true;
-        for (int index = 0; index < kCells && complete; ++index) {
-            const JsonValue& value = ownership->items[static_cast<std::size_t>(index)];
-            if (!value.isNumber()) {
-                complete = false;
-                break;
-            }
-            view.ownership[static_cast<std::size_t>(index)] =
-                static_cast<float>(value.asNumber());
+    // half-painted.  The hovered move's map is read by exactly the same rule.
+    if (readMap(root.find("ownership"), view.ownership)) view.hasOwnership = true;
+    if (readMap(root.find("hover_ownership"), view.hoverOwnership)) {
+        view.hasHoverOwnership = true;
+        view.hoverMove = parseMoveToken(stringOf(root, "hover"));
+        if (!view.hoverMove.valid()) {
+            // A map with no move named is a board nobody can place: drop both
+            // rather than paint a prediction of an unknown move.
+            view.hasHoverOwnership = false;
         }
-        view.hasOwnership = complete;
     }
 
     const JsonValue* moves = root.find("moves");
@@ -262,25 +274,6 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
     }
 
     out = std::move(view);
-    return true;
-}
-
-// The map alone, as `ownership_after` answers it: no visits, no move, nothing to
-// rank.  Read with the same rule as the analysis field, so the two can never
-// disagree about what a board is.
-bool parseOwnershipReply(const std::string& json, std::array<float, kCells>& out) {
-    JsonValue root;
-    if (!parseJson(json, root, nullptr)) return false;
-    if (!root.isObject()) return false;
-    const JsonValue* ownership = root.find("ownership");
-    if (!ownership || !ownership->isArray() || ownership->items.size() != kCells) return false;
-    std::array<float, kCells> map{};
-    for (int index = 0; index < kCells; ++index) {
-        const JsonValue& value = ownership->items[static_cast<std::size_t>(index)];
-        if (!value.isNumber()) return false;
-        map[static_cast<std::size_t>(index)] = static_cast<float>(value.asNumber());
-    }
-    out = map;
     return true;
 }
 

@@ -225,6 +225,7 @@ bool ProtocolSession::rebuild(EngineKind kind, std::string* error, bool requireR
     }
     engine_ = std::move(fresh);
     kind_ = kind;
+    engine_->setHoveredMove(hovered_);
     return true;
 }
 
@@ -273,7 +274,7 @@ void ProtocolSession::handle(const std::string& raw) {
                        "protocol_version name version list_commands capabilities boardsize "
                        "ruleset clear_board play genmove analyze report stop set_engine set_backend "
                        "set_model set_visits set_time set_a set_score_search set_score_puct "
-                       "set_ownership ownership_after bench selfplay quit");
+                       "set_ownership set_hover bench selfplay quit");
     }
     if (command == "capabilities") return cmdCapabilities();
     if (command == "quit") {
@@ -295,7 +296,10 @@ void ProtocolSession::handle(const std::string& raw) {
         std::string error;
         if (!ensureReady(&error)) return respond(false, error);
         const Analysis report = engine_->report(position_);
-        if (report.valid) {
+        // A report with no tree behind it can still answer the move under the
+        // pointer (a solved position has no tree at all), and that map is the whole
+        // reason the front end asked.
+        if (report.valid || report.hasHoverOwnership) {
             std::string line;
             if (!id_.empty()) line += id_ + " ";
             line += "info ";
@@ -462,27 +466,29 @@ void ProtocolSession::handle(const std::string& raw) {
         if (engine_) engine_->setReportOwnership(options_.reportOwnership);
         return respond(true, options_.reportOwnership ? "on" : "off");
     }
-    if (command == "ownership_after") {
-        // A hover, not a search: the map of the position after one move, asked for
-        // by itself so a front end can show what a candidate leads to without
-        // making the move or spending a visit on it.
+    if (command == "set_hover") {
+        // The move under the front end's pointer.  Recorded, not read: the answer
+        // rides on the next analysis, so a hover never stops a running search just
+        // to say which square the mouse is on.
         std::string vertex;
+        if (!(input >> vertex)) return respond(false, "usage: set_hover <a1..i9> <1..9>|none");
+        if (lower(vertex) == "none") {
+            hovered_ = Move{};
+            if (engine_) engine_->setHoveredMove(hovered_);
+            return respond(true, "none");
+        }
         int number = 0;
         int cell = 0;
-        if (!(input >> vertex >> number) || !parseSquare(lower(vertex), cell) || number < 1 ||
-            number > 9) {
-            return respond(false, "usage: ownership_after <a1..i9> <1..9>");
+        if (!(input >> number) || !parseSquare(lower(vertex), cell) || number < 1 || number > 9) {
+            return respond(false, "usage: set_hover <a1..i9> <1..9>|none");
         }
-        stopAndJoin();
-        std::string error;
-        if (!ensureReady(&error)) return respond(false, error);
         const Move move(cell, static_cast<std::uint8_t>(number));
-        if (!position_.isLegal(move)) return respond(false, "illegal move " + moveToken(move));
-        std::array<float, kCells> map{};
-        if (!engine_->ownershipAfter(position_, move, map)) {
-            return respond(false, "no ownership for this move: the model has no head for it");
+        if (!position_.isLegal(move)) {
+            return respond(false, "illegal move " + moveToken(move));
         }
-        return respond(true, "{\"ownership\":" + ownershipJson(map) + "}");
+        hovered_ = move;
+        if (engine_) engine_->setHoveredMove(hovered_);
+        return respond(true, squareName(cell) + " " + std::to_string(number));
     }
     if (command == "set_a") {
         double value = 0.0;

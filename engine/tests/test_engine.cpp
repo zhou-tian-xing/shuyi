@@ -417,10 +417,14 @@ void testSolvedOwnershipFrame() {
     // Sum of the map is the expected margin before A, from the side to move.
     CHECK(std::fabs(sum - (analysis.averageScore - sign * options.aValue)) < 1e-3);
 
-    // Every solved move's child, read back in the parent's frame.
+    // Every solved move's child, read back in the parent's frame.  A solved position
+    // has no tree, so this is the one report that answers a hover without one.
     for (const CellAnalysis& info : analysis.cells) {
-        std::array<float, kCells> map{};
-        CHECK(engine->ownershipAfter(late, info.move, map));
+        engine->setHoveredMove(info.move);
+        const Analysis hovered = engine->report(late);
+        CHECK(hovered.hasHoverOwnership);
+        CHECK(hovered.hoverMove == info.move);
+        const std::array<float, kCells>& map = hovered.hoverOwnership;
         Position child = late;
         CHECK(child.play(info.move));
         const EndgameSolution solved = solveEndgame(child, options.aValue, 2000000);
@@ -595,10 +599,11 @@ void testTreeOwnershipSingleEdge() {
     CHECK(analysis.valid);
     CHECK(analysis.hasOwnership);
     CHECK(analysis.cells.size() == 1);
-    std::array<float, kCells> child{};
-    CHECK(engine->ownershipAfter(position, analysis.best, child));
+    engine->setHoveredMove(analysis.best);
+    const Analysis hovered = engine->report(position);
+    CHECK(hovered.hasHoverOwnership);
     for (int cell = 0; cell < kCells; ++cell) {
-        CHECK(std::fabs(analysis.ownership[cell] - child[cell]) < 1e-6f);
+        CHECK(std::fabs(analysis.ownership[cell] - hovered.hoverOwnership[cell]) < 1e-6f);
     }
 }
 
@@ -625,13 +630,17 @@ void testHoverOwnershipUsesTheTree() {
     CHECK(analysis.valid);
     CHECK(analysis.best.valid());
 
-    std::array<float, kCells> hover{};
-    CHECK(engine->ownershipAfter(position, analysis.best, hover));
+    engine->setHoveredMove(analysis.best);
+    const Analysis hovered = engine->report(position);
+    CHECK(hovered.hasHoverOwnership);
+    CHECK(hovered.hoverMove == analysis.best);
     Position child = position;
     CHECK(child.play(analysis.best));
     const std::array<float, kCells> oneShot = ownershipField(child);
     double away = 0.0;
-    for (int cell = 0; cell < kCells; ++cell) away += std::fabs(hover[cell] - oneShot[cell]);
+    for (int cell = 0; cell < kCells; ++cell) {
+        away += std::fabs(hovered.hoverOwnership[cell] - oneShot[cell]);
+    }
     CHECK(away > 0.5);
 }
 
