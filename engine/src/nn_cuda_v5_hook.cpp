@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -82,8 +83,11 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
                      net->globalFeatures(), globals->data());
         float value = 0.5f;
         float score = 0.0f;
-        net->evaluate(planes->data(), globals->data(), 1, logits->data(), &value, &score,
-                      ownValues->data());
+        std::string error;
+        if (!net->evaluate(planes->data(), globals->data(), 1, logits->data(), &value, &score,
+                           ownValues->data(), &error)) {
+            throw std::runtime_error("CUDA evaluation failed: " + error);
+        }
         NnOutput out;
         for (int i = 0; i < kNbtftPolicy; ++i) out.policy[i] = (*logits)[static_cast<std::size_t>(i)];
         out.value = value;
@@ -111,7 +115,10 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data());
         buildGlobals(*board, position.ply(), position.rawScore(), aValue,
                      net->globalFeatures(), globals->data());
-        if (!net->ownership(planes->data(), globals->data(), 1, ownValues->data())) return false;
+        std::string error;
+        if (!net->ownership(planes->data(), globals->data(), 1, ownValues->data(), &error)) {
+            throw std::runtime_error("CUDA ownership evaluation failed: " + error);
+        }
         for (int cell = 0; cell < kCells; ++cell) out[cell] = (*ownValues)[cell];
         return true;
     };

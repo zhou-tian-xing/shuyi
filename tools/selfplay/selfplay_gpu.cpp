@@ -48,6 +48,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -882,8 +883,11 @@ public:
             float* logitsOut = logits + static_cast<std::size_t>(base) * kNnPolicy;
             float* scoreOut = scores ? scores + base : nullptr;
             if (slot.v5) {
-                slot.gpuV5->evaluate(features_.data(), globals_.data(), m, logitsOut, values + base,
-                                     scoreOut);
+                std::string error;
+                if (!slot.gpuV5->evaluate(features_.data(), globals_.data(), m, logitsOut,
+                                          values + base, scoreOut, nullptr, &error)) {
+                    throw std::runtime_error(slot.name + ": CUDA evaluation failed: " + error);
+                }
             } else {
                 slot.gpu->evaluate(features_.data(), globals_.data(), m, logitsOut, values + base,
                                    scoreOut);
@@ -2111,46 +2115,53 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     std::atomic<int> nextChunk{0};
     std::atomic<int> doneGames{0};
     std::atomic<long long> donePositions{0};
+    std::atomic<bool> failed{false};
     std::mutex printMutex;
     std::mutex partsMutex;
     std::vector<std::string> parts;
 
     // `opts` is this group's copy: same run, but its own A.
     auto work = [&](Evaluator& ev, Options opts) {
+        try {
 #ifdef _OPENMP
-        if (groups > 1) {
-            // The outer groups already provide the parallelism; give each one a
-            // slice of the cores instead of letting every batch spawn the lot.
-            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-            omp_set_num_threads(static_cast<int>(std::max(1u, hw / static_cast<unsigned>(groups))));
-        }
-#endif
-        while (true) {
-            const int c = nextChunk.fetch_add(1);
-            if (c >= chunks) break;
-            const int start = c * opts.batchGames;
-            const int count = std::min(opts.batchGames, opts.games - start);
-            results[static_cast<std::size_t>(c)] = playSelfplayChunk(ev, opts, start, count);
-            // 这一块下完就立刻落盘（每块都是完整分片）。只在最后写一次的话，进程被
-            // kill 或机器重启会让已经烧掉的成小时显卡时间连同内存一起消失——2026-12-10
-            // 就因为这一点，3,840 局（7 小时）白跑。
-            if (!results[static_cast<std::size_t>(c)].samples.empty()) {
-                const std::string part = partPath(opts.out, c);
-                if (writeShard(part, results[static_cast<std::size_t>(c)].samples, opts.ruleset)) {
-                    std::lock_guard<std::mutex> lock(partsMutex);
-                    parts.push_back(part);
-                }
+            if (groups > 1) {
+                // The outer groups already provide the parallelism; give each one a
+                // slice of the cores instead of letting every batch spawn the lot.
+                const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+                omp_set_num_threads(static_cast<int>(std::max(1u, hw / static_cast<unsigned>(groups))));
             }
-            const int done = doneGames.fetch_add(count) + count;
-            const long long positions =
-                donePositions.fetch_add(static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size())) +
-                static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size());
-            const double elapsed =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+#endif
+            while (!failed.load()) {
+                const int c = nextChunk.fetch_add(1);
+                if (c >= chunks) break;
+                const int start = c * opts.batchGames;
+                const int count = std::min(opts.batchGames, opts.games - start);
+                results[static_cast<std::size_t>(c)] = playSelfplayChunk(ev, opts, start, count);
+                // 这一块下完就立刻落盘（每块都是完整分片）。只在最后写一次的话，进程被
+                // kill 或机器重启会让已经烧掉的成小时显卡时间连同内存一起消失——2026-12-10
+                // 就因为这一点，3,840 局（7 小时）白跑。
+                if (!results[static_cast<std::size_t>(c)].samples.empty()) {
+                    const std::string part = partPath(opts.out, c);
+                    if (writeShard(part, results[static_cast<std::size_t>(c)].samples, opts.ruleset)) {
+                        std::lock_guard<std::mutex> lock(partsMutex);
+                        parts.push_back(part);
+                    }
+                }
+                const int done = doneGames.fetch_add(count) + count;
+                const long long positions =
+                    donePositions.fetch_add(static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size())) +
+                    static_cast<long long>(results[static_cast<std::size_t>(c)].samples.size());
+                const double elapsed =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                std::lock_guard<std::mutex> lock(printMutex);
+                std::printf("batch games=%d/%d positions=%lld %.1fs %.3f games/s\n", done, o.games,
+                            positions, elapsed, done / elapsed);
+                std::fflush(stdout);
+            }
+        } catch (const std::exception& error) {
+            failed.store(true);
             std::lock_guard<std::mutex> lock(printMutex);
-            std::printf("batch games=%d/%d positions=%lld %.1fs %.3f games/s\n", done, o.games,
-                        positions, elapsed, done / elapsed);
-            std::fflush(stdout);
+            std::cerr << error.what() << '\n';
         }
     };
 
@@ -2189,6 +2200,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         work(evaluator, optsForGroup(0));
         for (std::thread& t : workers) t.join();
     }
+
+    if (failed.load()) return 1;
 
     for (ChunkResult& r : results) {
         // Move, not copy: a generation is ~113k samples of 3 KB each, and holding
@@ -2976,7 +2989,7 @@ int runCheck(Evaluator& evaluator, const Options& o) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     shuyi::Utf8Args utf8Args(argc, argv);
     argv = utf8Args.pointers();
     Options options;
@@ -3042,5 +3055,8 @@ int main(int argc, char** argv) {
     if (options.mode == "oneply") return runOneply(evaluator, options);
     if (options.mode == "selfplay") return runSelfplay(evaluator, options);
     std::cerr << "unknown mode: " << options.mode << "\n";
+    return 1;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
     return 1;
 }

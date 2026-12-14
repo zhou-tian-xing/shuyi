@@ -783,7 +783,8 @@ def keep_bn_folded(model):
 
 
 @torch.no_grad()
-def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight):
+def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight,
+             *, score=None, ownership=None):
     model.eval()
     total = 0.0
     val_policy = 0.0
@@ -791,6 +792,7 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     top1 = 0
     top5 = 0
     mae = 0.0
+    score_loss = score_error = ownership_loss = ownership_correct = 0.0
     for start in range(0, len(indices), batch):
         idx = indices[start : start + batch]
         bx = input_batch(x, idx, device)
@@ -812,9 +814,22 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
         top1 += int((top[:, 0] == target).sum())
         top5 += int((top == target[:, None]).any(dim=1).sum())
         mae += float((pred_value - bv).abs().sum())
+        if score is not None and len(outputs) >= 3:
+            target_score = score[idx].to(device)
+            score_loss += float(F.smooth_l1_loss(outputs[2], target_score, reduction="sum"))
+            score_error += float((outputs[2] - target_score).abs().sum())
+        if ownership is not None and len(outputs) >= 4:
+            labels = ownership[idx].to(device, dtype=torch.long)
+            logits_by_cell = outputs[3].flatten(2)
+            ownership_loss += float(F.cross_entropy(logits_by_cell, labels, reduction="sum"))
+            ownership_correct += int((logits_by_cell.argmax(1) == labels).sum())
     n = max(1, len(indices))
     return {
         "loss": total / n,
+        "score": score_loss / n if score is not None else None,
+        "score_mae": score_error * 30.0 / n if score is not None else None,
+        "ownership": ownership_loss / (n * CELLS) if ownership is not None else None,
+        "ownership_accuracy": ownership_correct / (n * CELLS) if ownership is not None else None,
         "policy": val_policy / n,
         "value": val_value / n,
         "top1": top1 / n,
@@ -1124,23 +1139,31 @@ def main(argv=None):
         win, tie = value_from_score(data, draw)
         value_np[:] = win * (1.0 - 0.5 * tie) + 0.5 * tie
 
-    if args.log_csv and not Path(args.log_csv).exists():
-        Path(args.log_csv).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.log_csv, "w", newline="") as f:
-            csv.writer(f).writerow(
-                [
-                    "epoch",
-                    "lr",
-                    "train_loss",
-                    "val_loss",
-                    "val_policy",
-                    "val_value",
-                    "top1",
-                    "top5",
-                    "value_mae",
-                    "seconds",
-                ]
-            )
+    csv_columns = (
+        "epoch", "lr", "train_loss", "val_loss", "val_policy", "val_value",
+        "top1", "top5", "value_mae", "seconds", "train_policy", "train_value",
+        "train_score", "train_ownership", "val_total", "val_score", "score_mae",
+        "val_ownership", "ownership_accuracy",
+    )
+    if args.log_csv:
+        csv_path = Path(args.log_csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        if csv_path.exists():
+            with csv_path.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                old_columns = reader.fieldnames or []
+                if set(old_columns) - set(csv_columns):
+                    raise ValueError(f"unexpected metric columns in {csv_path}: {old_columns}")
+                old_rows = list(reader) if old_columns != list(csv_columns) else None
+        else:
+            old_rows = []
+        if old_rows is not None:
+            staged = csv_path.with_name(csv_path.name + ".tmp")
+            with staged.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=csv_columns)
+                writer.writeheader()
+                writer.writerows(old_rows)
+            staged.replace(csv_path)
 
     for epoch in range(start_epoch, args.epochs):
         if global_step >= total_steps:
@@ -1151,6 +1174,7 @@ def main(argv=None):
         draw_a(epoch)
         order = train_idx[torch.randperm(len(train_idx), generator=torch.Generator().manual_seed(args.seed + epoch))]
         total_loss = 0.0
+        head_losses = torch.zeros(4, device=device)
         seen = 0
         started = time.time()
         for start in range(0, len(order), args.batch):
@@ -1188,6 +1212,7 @@ def main(argv=None):
                 logp = F.log_softmax(masked, dim=1)
                 policy_loss = -(bp * logp).sum(dim=1).mean()
                 value_loss = F.mse_loss(pred_value, bv)
+                score_loss = ownership_loss = None
                 loss = policy_loss + args.value_weight * value_loss
                 if score is not None and len(outputs) >= 3:
                     bs = score[idx].to(device, non_blocking=True)
@@ -1207,6 +1232,10 @@ def main(argv=None):
             scaler.update()
 
             total_loss += float(loss.item()) * len(idx)
+            with torch.no_grad():
+                for index, component in enumerate((policy_loss, value_loss, score_loss, ownership_loss)):
+                    if component is not None:
+                        head_losses[index].add_(component.detach(), alpha=len(idx))
             seen += len(idx)
             global_step += 1
             if profiling:
@@ -1232,7 +1261,14 @@ def main(argv=None):
             device,
             args.batch,
             args.value_weight,
+            score=score,
+            ownership=ownership,
         )
+        train_policy, train_value, train_score, train_ownership = (
+            head_losses / max(1, seen)).tolist()
+        # Preserve the historical policy/value metric used to select checkpoints.
+        val_total = (metrics["loss"] + args.score_weight * (metrics["score"] or 0.0)
+                     + args.ownership_weight * (metrics["ownership"] or 0.0))
         row = {
             "epoch": epoch + 1,
             "lr": lr,
@@ -1244,19 +1280,35 @@ def main(argv=None):
             "top5": metrics["top5"],
             "value_mae": metrics["mae"],
             "seconds": round(time.time() - started, 2),
+            "train_policy": train_policy,
+            "train_value": train_value,
+            "train_score": train_score if score is not None else None,
+            "train_ownership": train_ownership if ownership is not None else None,
+            "val_total": val_total,
+            "val_score": metrics["score"],
+            "score_mae": metrics["score_mae"],
+            "val_ownership": metrics["ownership"],
+            "ownership_accuracy": metrics["ownership_accuracy"],
         }
         history.append(row)
+        aux = f"train_policy={train_policy:.4f} train_value={train_value:.4f} val_total={val_total:.4f}"
+        if score is not None:
+            aux += (f" train_score={train_score:.4f} val_score={metrics['score']:.4f}"
+                    f" score_mae={metrics['score_mae']:.3f}")
+        if ownership is not None:
+            aux += (f" train_ownership={train_ownership:.4f} val_ownership={metrics['ownership']:.4f}"
+                    f" ownership_accuracy={metrics['ownership_accuracy']:.4f}")
         print(
             f"epoch {epoch + 1}/{args.epochs} train={row['train_loss']:.4f} "
             f"val={row['val_loss']:.4f} policy={row['val_policy']:.4f} "
             f"value={row['val_value']:.4f} top1={row['top1']:.3f} "
             f"top5={row['top5']:.3f} mae={row['value_mae']:.4f} "
-            f"time={row['seconds']:.1f}s",
+            f"time={row['seconds']:.1f}s {aux}",
             flush=True,
         )
         if args.log_csv:
-            with open(args.log_csv, "a", newline="") as f:
-                csv.DictWriter(f, fieldnames=list(row.keys())).writerow(row)
+            with csv_path.open("a", newline="", encoding="utf-8") as f:
+                csv.DictWriter(f, fieldnames=csv_columns).writerow(row)
 
         if args.checkpoint:
             checkpoint = {

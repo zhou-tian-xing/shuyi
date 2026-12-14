@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -246,7 +247,7 @@ void ProtocolSession::stopAndJoin() {
 
 // ------------------------------------------------------------------ commands --
 
-void ProtocolSession::handle(const std::string& raw) {
+void ProtocolSession::handle(const std::string& raw) try {
     const std::string line = trim(raw);
     if (line.empty() || line[0] == '#') return;
 
@@ -624,6 +625,9 @@ void ProtocolSession::handle(const std::string& raw) {
     }
 
     respond(false, "unknown command: " + command);
+} catch (const std::exception& error) {
+    if (engine_) engine_->reset();
+    respond(false, error.what());
 }
 
 void ProtocolSession::cmdCapabilities() {
@@ -746,7 +750,15 @@ void ProtocolSession::cmdAnalyze(const std::string& args, bool playMode) {
             writeLine(line);
         };
 
-        Analysis last = engine->search(snapshot, request);
+        Analysis last;
+        try {
+            last = engine->search(snapshot, request);
+        } catch (const std::exception& error) {
+            engine->reset();
+            respond(id, false, error.what());
+            running_.store(false, std::memory_order_relaxed);
+            return;
+        }
 
         const bool stopped = stop_.load(std::memory_order_relaxed);
         if (!analysisMode) {

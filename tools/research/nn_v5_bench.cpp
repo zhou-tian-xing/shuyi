@@ -85,10 +85,21 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
     }
     std::vector<float> gpuLogits(static_cast<std::size_t>(count) * 729);
     std::vector<float> gpuValue(count), gpuScore(count);
-    gpu.evaluate(x.data(), g.data(), count, gpuLogits.data(), gpuValue.data(), gpuScore.data());
+    std::string error;
+    if (!gpu.evaluate(x.data(), g.data(), count, gpuLogits.data(), gpuValue.data(),
+                      gpuScore.data(), nullptr, &error)) {
+        std::fprintf(stderr, "CUDA evaluation failed: %s\n", error.c_str());
+        return 1;
+    }
     std::vector<float> gpuOwnership(static_cast<std::size_t>(count) * shuyi::kCells);
-    const bool hasOwnership = gpu.ownership(x.data(), g.data(), count, gpuOwnership.data());
-    if (!hasOwnership) gpuOwnership = cpuOwnership;   // nothing to compare
+    if (gpu.hasOwnership()) {
+        if (!gpu.ownership(x.data(), g.data(), count, gpuOwnership.data(), &error)) {
+            std::fprintf(stderr, "CUDA ownership failed: %s\n", error.c_str());
+            return 1;
+        }
+    } else {
+        gpuOwnership = cpuOwnership;
+    }
 
     float policyDiff = 0.0f, valueDiff = 0.0f, scoreDiff = 0.0f, ownershipDiff = 0.0f;
     for (std::size_t i = 0; i < cpuLogits.size(); ++i) {
@@ -180,7 +191,11 @@ int main(int argc, char** argv) {
         std::vector<float> gpuLogits(static_cast<std::size_t>(batch) * 729);
         std::vector<float> gpuValue(batch);
         std::vector<float> gpuScore(batch);
-        gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(), gpuScore.data());
+        if (!gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(),
+                          gpuScore.data(), nullptr, &error)) {
+            std::fprintf(stderr, "CUDA evaluation failed: %s\n", error.c_str());
+            return 1;
+        }
 
         // Trunk first: if this disagrees, the heads cannot be the problem, and
         // chasing a logit difference through six blocks is guesswork.  The CUDA
@@ -324,14 +339,20 @@ int main(int argc, char** argv) {
 
         // Warm up, then time.
         for (int i = 0; i < 3; ++i) {
-            gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(),
-                         gpuScore.data());
+            if (!gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(),
+                              gpuScore.data(), nullptr, &error)) {
+                std::fprintf(stderr, "CUDA evaluation failed: %s\n", error.c_str());
+                return 1;
+            }
         }
         cudaDeviceSynchronize();
         const auto started = std::chrono::steady_clock::now();
         for (int i = 0; i < rounds; ++i) {
-            gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(),
-                         gpuScore.data());
+            if (!gpu.evaluate(x.data(), g.data(), batch, gpuLogits.data(), gpuValue.data(),
+                              gpuScore.data(), nullptr, &error)) {
+                std::fprintf(stderr, "CUDA evaluation failed: %s\n", error.c_str());
+                return 1;
+            }
         }
         cudaDeviceSynchronize();
         const double seconds =

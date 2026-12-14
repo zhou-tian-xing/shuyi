@@ -37,8 +37,10 @@ public:
     // 3-class head, computed on the trunk this forward already produced.  A file
     // without the head leaves it untouched; `hasOwnership()` is the question to
     // ask first.
-    void evaluate(const float* x, const float* globals, int batch, float* logitsOut,
-                  float* valueOut, float* scoreOut, float* ownershipOut = nullptr);
+    // On failure, returns false and leaves the output buffers untouched.
+    [[nodiscard]] bool evaluate(const float* x, const float* globals, int batch, float* logitsOut,
+                                float* valueOut, float* scoreOut, float* ownershipOut = nullptr,
+                                std::string* error = nullptr);
 
     // Per-cell ownership: ownershipOut holds batch * 81 floats, +1 where the side
     // to move is expected to control the cell at the end and -1 where the
@@ -46,7 +48,8 @@ public:
     // 3-class head.  This is `evaluate` with the ownership output requested and
     // nothing else -- the search gets the same map from its ordinary evaluation,
     // so only positions it never evaluated pay one of these on their own.
-    bool ownership(const float* x, const float* globals, int batch, float* ownershipOut);
+    bool ownership(const float* x, const float* globals, int batch, float* ownershipOut,
+                   std::string* error = nullptr);
     bool hasOwnership() const;
 
     // Trunk only, for parity debugging: `out` holds batch * channels() * 81 floats.

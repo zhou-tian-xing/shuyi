@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,29 @@ constexpr int kValueChannels = 128;
 constexpr int kValueHidden = 128;
 constexpr float kScoreScale = 30.0f;
 constexpr int kMaxChannels = 512;
+
+void checkCuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+    }
+}
+
+void checkBlas(cublasStatus_t status, const char* operation) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(operation) + ": cuBLAS status " +
+                                 std::to_string(static_cast<int>(status)));
+    }
+}
+
+void copyAsync(void* destination, const void* source, std::size_t bytes, cudaMemcpyKind direction,
+               cudaStream_t stream) {
+    checkCuda(cudaMemcpyAsync(destination, source, bytes, direction, stream), "cudaMemcpyAsync");
+}
+
+void finishForward(cudaStream_t stream) {
+    checkCuda(cudaGetLastError(), "CUDA kernel launch");
+    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+}
 
 __device__ __forceinline__ float mishf(float x) {
     if (x > 20.0f) return x;
@@ -635,6 +659,8 @@ void CudaNbtftNet::Impl::release() {
     pushUnique(seen, dValBias);
     pushUnique(seen, dValConvW);
     pushUnique(seen, dValConvB);
+    pushUnique(seen, dValZnScale);
+    pushUnique(seen, dValZnBias);
     pushUnique(seen, dValFc1W);
     pushUnique(seen, dValFc1B);
     pushUnique(seen, dValOutW);
@@ -687,12 +713,11 @@ void CudaNbtftNet::Impl::release() {
 }
 
 namespace {
-float* toDevice(const std::vector<float>& values) {
-    if (values.empty()) return nullptr;
-    float* out = nullptr;
-    if (cudaMalloc(&out, values.size() * sizeof(float)) != cudaSuccess) return nullptr;
-    cudaMemcpy(out, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice);
-    return out;
+void upload(float*& destination, const std::vector<float>& values, const char* name) {
+    if (values.empty()) return;
+    const std::size_t bytes = values.size() * sizeof(float);
+    checkCuda(cudaMalloc(&destination, bytes), name);
+    checkCuda(cudaMemcpy(destination, values.data(), bytes, cudaMemcpyHostToDevice), name);
 }
 } // namespace
 
@@ -729,8 +754,8 @@ bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
         static_cast<long long>(planes) * stemKernel * stemKernel * n,
         static_cast<long long>(mid) * 9 * n);
     auto alloc = [&](float** p, long long count) {
-        if (cudaMalloc(p, count * sizeof(float)) != cudaSuccess) {
-            if (error) *error = "cudaMalloc failed";
+        if (const cudaError_t status = cudaMalloc(p, count * sizeof(float)); status != cudaSuccess) {
+            if (error) *error = std::string("cudaMalloc scratch: ") + cudaGetErrorString(status);
             return false;
         }
         return true;
@@ -776,12 +801,7 @@ void CudaNbtftNet::Impl::gemm(int m, int n_, int k, const float* a, int lda, con
     const cublasStatus_t status =
         cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n_, k, &alpha, a, lda, b, ldb, &beta, c,
                     ldc);
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "cublasSgemm %d: m=%d n=%d k=%d lda=%d ldb=%d ldc=%d a=%p b=%p c=%p\n",
-                     static_cast<int>(status), m, n_, k, lda, ldb, ldc,
-                     static_cast<const void*>(a), static_cast<const void*>(b),
-                     static_cast<void*>(c));
-    }
+    checkBlas(status, "cublasSgemm");
 }
 
 void CudaNbtftNet::Impl::gemmNoTranspose(int m, int n_, int k, const float* a, int lda,
@@ -791,10 +811,7 @@ void CudaNbtftNet::Impl::gemmNoTranspose(int m, int n_, int k, const float* a, i
     const cublasStatus_t status =
         cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, m, n_, k, &alpha, a, lda, b, ldb, &beta, c,
                     ldc);
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "cublasSgemmN %d: m=%d n=%d k=%d lda=%d ldb=%d ldc=%d\n",
-                     static_cast<int>(status), m, n_, k, lda, ldb, ldc);
-    }
+    checkBlas(status, "cublasSgemm");
 }
 
 // y[cout][n] = W . x + bias, optionally followed by mish.  W is [cout][cin*k*k].
@@ -829,7 +846,7 @@ void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b, bool nested) {
     const long long nc = static_cast<long long>(C) * n;
     const long long nm = static_cast<long long>(M) * n;
     // mish on the block input, then the bottleneck.
-    cudaMemcpyAsync(dB, dA, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    copyAsync(dB, dA, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     mishKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dB, nc);
     conv(dB, C, M, 1, b.downW, b.downB, nested ? dMid : dC, 1);
     conv(nested ? dMid : dC, M, M, 3, b.conv1W, b.conv1B, dD, 1);
@@ -891,10 +908,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
         const cublasStatus_t st = cublasSgemmStridedBatched(
             blas, CUBLAS_OP_T, CUBLAS_OP_N, kCells, kCells, unit, &scoreScale, dKh, unit, stride,
             dQh, unit, stride, &beta, dScores, kCells, strideScores, batch * heads);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "scores gemm failed: status %d unit %d stride %lld strideC %lld\n",
-                         static_cast<int>(st), unit, stride, strideScores);
-        }
+        checkBlas(st, "scores cublasSgemmStridedBatched");
     }
     biasSoftmaxKernel<<<static_cast<long long>(batch) * heads * kCells, 128, 0, stream>>>(
         dScores, b.relBias, heads);
@@ -906,10 +920,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
         const cublasStatus_t st = cublasSgemmStridedBatched(
             blas, CUBLAS_OP_N, CUBLAS_OP_N, unit, kCells, kCells, &one, dVh, unit, stride,
             dScores, kCells, strideScores, &beta, dAtt, unit, stride, batch * heads);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "attend gemm failed: status %d unit %d stride %lld\n",
-                         static_cast<int>(st), unit, stride);
-        }
+        checkBlas(st, "attend cublasSgemmStridedBatched");
     }
     mergeHeadsKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
         dAtt, dTok2, batch, heads, unit);
@@ -925,7 +936,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dTok, dQ,
                                                                                          nc);
     // FFN on LN2(tokens)
-    cudaMemcpyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    copyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln2G, b.ln2B, C);
     gemm(2 * C, cells, C, b.ff1W, C, dTok2, C, dWide, 2 * C);
     const int wideBlocks =
@@ -951,7 +962,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
     // attention block *returns* the whole residual stream, because its first
     // step already reads the input (and the globals) into the tokens.  Adding
     // here doubles the block input, which is exactly what a 2.0x trunk diff means.
-    cudaMemcpyAsync(dA, dTok2, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    copyAsync(dA, dTok2, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
 }
 
 CudaNbtftNet::CudaNbtftNet() : impl_(new Impl()) {}
@@ -978,10 +989,12 @@ int CudaNbtftNet::globalFeatures() const { return impl_->globals; }
 int CudaNbtftNet::channels() const { return impl_->channels; }
 const std::string& CudaNbtftNet::deviceName() const { return impl_->device; }
 
-bool CudaNbtftNet::load(const std::string& path, std::string* error) {
+bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
     NbtftNet cpu;
     if (!cpu.load(path, error)) return false;
-    Impl& d = *impl_;
+    // Construct the replacement separately so a failed upload leaves the old model usable.
+    CudaNbtftNet replacement;
+    Impl& d = *replacement.impl_;
     d.planes = cpu.inputPlanes();
     d.globals = cpu.globalFeatures();
     d.channels = cpu.channels();
@@ -996,12 +1009,9 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) {
     d.attnCount = static_cast<int>(cpu.attnCount());
     d.w = cpu.weights();
 
-    if (cublasCreate(&d.blas) != CUBLAS_STATUS_SUCCESS) {
-        if (error) *error = "cublasCreate failed";
-        return false;
-    }
-    cudaStreamCreate(&d.stream);
-    cublasSetStream(d.blas, d.stream);
+    checkBlas(cublasCreate(&d.blas), "cublasCreate");
+    checkCuda(cudaStreamCreate(&d.stream), "cudaStreamCreate");
+    checkBlas(cublasSetStream(d.blas, d.stream), "cublasSetStream");
     // TF32 tensor cores keep 10 mantissa bits.  The attention block is where that
     // shows: a conv-only 12-block 336-wide trunk agrees with the CPU to 1e-7, while
     // adding one attention block moves policy logits by ~2e-2 and the score by
@@ -1009,100 +1019,100 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) {
     // the one PyTorch agrees with (5e-5), so SHUYI_TF32=0 tells a real difference
     // from a tensor-core artefact.
     const char* tf32 = std::getenv("SHUYI_TF32");
-    cublasSetMathMode(d.blas, (tf32 != nullptr && std::strcmp(tf32, "0") == 0)
-                                 ? CUBLAS_DEFAULT_MATH
-                                 : CUBLAS_TF32_TENSOR_OP_MATH);
+    checkBlas(cublasSetMathMode(d.blas, (tf32 != nullptr && std::strcmp(tf32, "0") == 0)
+                                           ? CUBLAS_DEFAULT_MATH
+                                           : CUBLAS_TF32_TENSOR_OP_MATH),
+              "cublasSetMathMode");
     int device = 0;
-    cudaGetDevice(&device);
+    checkCuda(cudaGetDevice(&device), "cudaGetDevice");
     cudaDeviceProp props{};
-    cudaGetDeviceProperties(&props, device);
+    checkCuda(cudaGetDeviceProperties(&props, device), "cudaGetDeviceProperties");
     d.device = props.name;
     {
         std::vector<float> zeros(kMaxChannels, 0.0f);
-        d.dZero = toDevice(zeros);
+        upload(d.dZero, zeros, "upload dZero");
     }
 
-    d.dStemW = toDevice(d.w.stemW);
-    d.dStemScale = toDevice(d.w.stemScale);
-    d.dStemBias = toDevice(d.w.stemBias);
-    d.dStemGlobW = toDevice(d.w.stemGlobalW);
-    d.dStemGlobB = toDevice(d.w.stemGlobalB);
+    upload(d.dStemW, d.w.stemW, "upload dStemW");
+    upload(d.dStemScale, d.w.stemScale, "upload dStemScale");
+    upload(d.dStemBias, d.w.stemBias, "upload dStemBias");
+    upload(d.dStemGlobW, d.w.stemGlobalW, "upload dStemGlobW");
+    upload(d.dStemGlobB, d.w.stemGlobalB, "upload dStemGlobB");
     for (const auto& block : d.w.nbt) {
-        Impl::DNbt copy{};
-        copy.downW = toDevice(block.downW);
-        copy.downB = toDevice(block.downB);
-        copy.conv1W = toDevice(block.conv1W);
-        copy.conv1B = toDevice(block.conv1B);
-        copy.conv2W = toDevice(block.conv2W);
-        copy.conv2B = toDevice(block.conv2B);
-        copy.upW = toDevice(block.upW);
-        copy.upB = toDevice(block.upB);
-        d.dNbt.push_back(copy);
+        auto& copy = d.dNbt.emplace_back(Impl::DNbt{});
+        upload(copy.downW, block.downW, "upload downW");
+        upload(copy.downB, block.downB, "upload downB");
+        upload(copy.conv1W, block.conv1W, "upload conv1W");
+        upload(copy.conv1B, block.conv1B, "upload conv1B");
+        upload(copy.conv2W, block.conv2W, "upload conv2W");
+        upload(copy.conv2B, block.conv2B, "upload conv2B");
+        upload(copy.upW, block.upW, "upload upW");
+        upload(copy.upB, block.upB, "upload upB");
     }
     for (const auto& block : d.w.attn) {
-        Impl::DAttn copy{};
-        copy.globW = toDevice(block.globW);
-        copy.globB = toDevice(block.globB);
-        copy.ln1G = toDevice(block.ln1G);
-        copy.ln1B = toDevice(block.ln1B);
-        copy.ln2G = toDevice(block.ln2G);
-        copy.ln2B = toDevice(block.ln2B);
-        copy.qW = toDevice(block.qW);
-        copy.qB = toDevice(block.qB);
-        copy.kW = toDevice(block.kW);
-        copy.kB = toDevice(block.kB);
-        copy.vW = toDevice(block.vW);
-        copy.vB = toDevice(block.vB);
-        copy.outW = toDevice(block.outW);
-        copy.outB = toDevice(block.outB);
-        copy.ff1W = toDevice(block.ff1W);
-        copy.ff1B = toDevice(block.ff1B);
-        copy.ff2W = toDevice(block.ff2W);
-        copy.ff2B = toDevice(block.ff2B);
-        copy.relBias = toDevice(block.relBias);
-        d.dAttn.push_back(copy);
+        auto& copy = d.dAttn.emplace_back(Impl::DAttn{});
+        upload(copy.globW, block.globW, "upload globW");
+        upload(copy.globB, block.globB, "upload globB");
+        upload(copy.ln1G, block.ln1G, "upload ln1G");
+        upload(copy.ln1B, block.ln1B, "upload ln1B");
+        upload(copy.ln2G, block.ln2G, "upload ln2G");
+        upload(copy.ln2B, block.ln2B, "upload ln2B");
+        upload(copy.qW, block.qW, "upload qW");
+        upload(copy.qB, block.qB, "upload qB");
+        upload(copy.kW, block.kW, "upload kW");
+        upload(copy.kB, block.kB, "upload kB");
+        upload(copy.vW, block.vW, "upload vW");
+        upload(copy.vB, block.vB, "upload vB");
+        upload(copy.outW, block.outW, "upload outW");
+        upload(copy.outB, block.outB, "upload outB");
+        upload(copy.ff1W, block.ff1W, "upload ff1W");
+        upload(copy.ff1B, block.ff1B, "upload ff1B");
+        upload(copy.ff2W, block.ff2W, "upload ff2W");
+        upload(copy.ff2B, block.ff2B, "upload ff2B");
+        upload(copy.relBias, block.relBias, "upload relBias");
     }
-    d.dPolScale = toDevice(d.w.polScale);
-    d.dPolBias = toDevice(d.w.polBias);
-    d.dPolCellW = toDevice(d.w.polCellW);
-    d.dPolCellB = toDevice(d.w.polCellB);
-    d.dPolGlobW = toDevice(d.w.polGlobW);
-    d.dPolGlobB = toDevice(d.w.polGlobB);
-    d.dPolMixScale = toDevice(d.w.polMixScale);
-    d.dPolMixBias = toDevice(d.w.polMixBias);
-    d.dPolOutW = toDevice(d.w.polOutW);
-    d.dPolOutB = toDevice(d.w.polOutB);
-    d.dPolDigitW = toDevice(d.w.polDigitW);
-    d.dPolDigitB = toDevice(d.w.polDigitB);
-    d.dValScale = toDevice(d.w.valScale);
-    d.dValBias = toDevice(d.w.valBias);
-    d.dValZnScale = toDevice(d.w.valZnScale);   // empty for format 6: nullptr
-    d.dValZnBias = toDevice(d.w.valZnBias);
-    d.dValConvW = toDevice(d.w.valConvW);
-    d.dValConvB = toDevice(d.w.valConvB);
-    d.dValFc1W = toDevice(d.w.valFc1W);
-    d.dValFc1B = toDevice(d.w.valFc1B);
-    d.dValOutW = toDevice(d.w.valOutW);
-    d.dValOutB = toDevice(d.w.valOutB);
-    d.dValScoreW = toDevice(d.w.valScoreW);
-    d.dValScoreB = toDevice(d.w.valScoreB);
+    upload(d.dPolScale, d.w.polScale, "upload dPolScale");
+    upload(d.dPolBias, d.w.polBias, "upload dPolBias");
+    upload(d.dPolCellW, d.w.polCellW, "upload dPolCellW");
+    upload(d.dPolCellB, d.w.polCellB, "upload dPolCellB");
+    upload(d.dPolGlobW, d.w.polGlobW, "upload dPolGlobW");
+    upload(d.dPolGlobB, d.w.polGlobB, "upload dPolGlobB");
+    upload(d.dPolMixScale, d.w.polMixScale, "upload dPolMixScale");
+    upload(d.dPolMixBias, d.w.polMixBias, "upload dPolMixBias");
+    upload(d.dPolOutW, d.w.polOutW, "upload dPolOutW");
+    upload(d.dPolOutB, d.w.polOutB, "upload dPolOutB");
+    upload(d.dPolDigitW, d.w.polDigitW, "upload dPolDigitW");
+    upload(d.dPolDigitB, d.w.polDigitB, "upload dPolDigitB");
+    upload(d.dValScale, d.w.valScale, "upload dValScale");
+    upload(d.dValBias, d.w.valBias, "upload dValBias");
+    upload(d.dValZnScale, d.w.valZnScale, "upload dValZnScale");   // empty for format 6: nullptr
+    upload(d.dValZnBias, d.w.valZnBias, "upload dValZnBias");
+    upload(d.dValConvW, d.w.valConvW, "upload dValConvW");
+    upload(d.dValConvB, d.w.valConvB, "upload dValConvB");
+    upload(d.dValFc1W, d.w.valFc1W, "upload dValFc1W");
+    upload(d.dValFc1B, d.w.valFc1B, "upload dValFc1B");
+    upload(d.dValOutW, d.w.valOutW, "upload dValOutW");
+    upload(d.dValOutB, d.w.valOutB, "upload dValOutB");
+    upload(d.dValScoreW, d.w.valScoreW, "upload dValScoreW");
+    upload(d.dValScoreB, d.w.valScoreB, "upload dValScoreB");
     if (d.w.hasOwnership) {
-        d.dOwnScale = toDevice(d.w.ownScale);
-        d.dOwnBias = toDevice(d.w.ownBias);
-        d.dOwnW = toDevice(d.w.ownW);
-        d.dOwnB = toDevice(d.w.ownB);
-        if (!d.dOwnScale || !d.dOwnBias || !d.dOwnW || !d.dOwnB) {
-            if (error) *error = "cudaMalloc failed for the ownership head";
-            return false;
-        }
+        upload(d.dOwnScale, d.w.ownScale, "upload dOwnScale");
+        upload(d.dOwnBias, d.w.ownBias, "upload dOwnBias");
+        upload(d.dOwnW, d.w.ownW, "upload dOwnW");
+        upload(d.dOwnB, d.w.ownB, "upload dOwnB");
     }
     d.ready = true;
+    impl_.swap(replacement.impl_);
     return true;
+} catch (const std::exception& failure) {
+    if (error) *error = failure.what();
+    return false;
 }
 
 bool CudaNbtftNet::hasOwnership() const { return impl_ && impl_->ready && impl_->w.hasOwnership; }
 
-bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, float* ownershipOut) {
+bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, float* ownershipOut,
+                             std::string* error) {
     Impl& d = *impl_;
     if (!d.ready || batch <= 0 || !d.w.hasOwnership || !ownershipOut) return false;
     // The ordinary forward with the head attached to it; `evaluate` saves the
@@ -1111,19 +1121,19 @@ bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, fl
     std::vector<float> logits(static_cast<std::size_t>(batch) * 729);
     std::vector<float> value(static_cast<std::size_t>(batch));
     std::vector<float> score(static_cast<std::size_t>(batch));
-    evaluate(x, globals, batch, logits.data(), value.data(), score.data(), ownershipOut);
-    return d.ready && d.batch == batch;
+    return evaluate(x, globals, batch, logits.data(), value.data(), score.data(), ownershipOut,
+                    error);
 }
 
-void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, float* logitsOut,
-                            float* valueOut, float* scoreOut, float* ownershipOut) {
+bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, float* logitsOut,
+                            float* valueOut, float* scoreOut, float* ownershipOut,
+                            std::string* error) try {
     Impl& d = *impl_;
-    if (!d.ready || batch <= 0) return;
-    std::string error;
-    if (!d.allocateFor(batch, &error)) {
-        std::fprintf(stderr, "cuda v5: %s\n", error.c_str());
-        return;
+    if (!d.ready || batch <= 0 || !x || !globals || !logitsOut || !valueOut) {
+        if (error) *error = "CUDA v5 evaluation requires a loaded model and valid batch buffers";
+        return false;
     }
+    if (!d.allocateFor(batch, error)) return false;
     const int C = d.channels;
     const int cells = static_cast<int>(d.n);
 
@@ -1134,9 +1144,9 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
                 globals[static_cast<std::size_t>(b) * d.globals + g];
         }
     }
-    cudaMemcpyAsync(d.dGlobalsT, d.hGlobalsT.data(), d.hGlobalsT.size() * sizeof(float),
+    copyAsync(d.dGlobalsT, d.hGlobalsT.data(), d.hGlobalsT.size() * sizeof(float),
                     cudaMemcpyHostToDevice, d.stream);
-    cudaMemcpyAsync(d.dIn, x,
+    copyAsync(d.dIn, x,
                     static_cast<std::size_t>(batch) * d.planes * kCells * sizeof(float),
                     cudaMemcpyHostToDevice, d.stream);
 
@@ -1161,7 +1171,7 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     }
     // The heads normalise dA in place, so the trunk has to be saved before they
     // run or trunkOutput would hand back mish(bn(trunk)) instead of the trunk.
-    cudaMemcpyAsync(d.dTok, d.dA, static_cast<std::size_t>(C) * cells * sizeof(float),
+    copyAsync(d.dTok, d.dA, static_cast<std::size_t>(C) * cells * sizeof(float),
                     cudaMemcpyDeviceToDevice, d.stream);
 
     // ---- policy head -------------------------------------------------------
@@ -1188,7 +1198,7 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
             d.hDigit[static_cast<std::size_t>(b) * 9 + digit] = sum;
         }
     }
-    cudaMemcpyAsync(d.dProj, d.hDigit.data(), d.hDigit.size() * sizeof(float),
+    copyAsync(d.dProj, d.hDigit.data(), d.hDigit.size() * sizeof(float),
                     cudaMemcpyHostToDevice, d.stream);
     digitBiasKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
         d.dPerCell, d.dProj, d.dLogits, cells);
@@ -1197,7 +1207,7 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     // Both heads read the same trunk and each normalises it with its own folded
     // BatchNorm, and the policy head normalised dA in place.  Restore the saved
     // copy first, or the value head would normalise mush(bn_policy(h)).
-    cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
+    copyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
                     cudaMemcpyDeviceToDevice, d.stream);
     affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) / kBlock),
                        kBlock, 0, d.stream>>>(d.dA, d.dValScale, d.dValBias, C, cells);
@@ -1217,8 +1227,9 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     // reduction would then read transposed.
     {
         const float one = 1.0f, zero = 0.0f;
-        cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one, d.dZ,
-                    width, d.dValFc1W, width, &zero, d.dHidden, batch);
+        checkBlas(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one,
+                             d.dZ, width, d.dValFc1W, width, &zero, d.dHidden, batch),
+                  "value head cublasSgemm");
     }
     biasFeatureKernel<<<static_cast<int>((static_cast<long long>(kValueHidden) * batch +
                                           kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
@@ -1233,7 +1244,7 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     // Skipped entirely when nobody asked, which is what keeps a model with the
     // head as cheap to search with as one without it.
     if (ownershipOut && d.w.hasOwnership) {
-        cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
+        copyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
                         cudaMemcpyDeviceToDevice, d.stream);
         affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) /
                                             kBlock),
@@ -1241,21 +1252,18 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
         d.conv(d.dA, C, kOwnFileRows, 1, d.dOwnW, d.dOwnB, d.dOwnCell, 0);
         ownershipValueKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0,
                                d.stream>>>(d.dOwnCell, d.dOwnValue, cells);
-        cudaMemcpyAsync(d.hOwnValue, d.dOwnValue,
+        copyAsync(d.hOwnValue, d.dOwnValue,
                         static_cast<std::size_t>(batch) * kCells * sizeof(float),
                         cudaMemcpyDeviceToHost, d.stream);
     }
 
-    cudaMemcpyAsync(d.hLogits, d.dLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float),
+    copyAsync(d.hLogits, d.dLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
-    cudaMemcpyAsync(d.hValue, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
+    copyAsync(d.hValue, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
-    cudaMemcpyAsync(d.hScore, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
+    copyAsync(d.hScore, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
-    if (cudaStreamSynchronize(d.stream) != cudaSuccess) {
-        std::fprintf(stderr, "cuda v5 forward failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return;
-    }
+    finishForward(d.stream);
     std::memcpy(logitsOut, d.hLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float));
     std::memcpy(valueOut, d.hValue, static_cast<std::size_t>(batch) * sizeof(float));
     if (scoreOut) std::memcpy(scoreOut, d.hScore, static_cast<std::size_t>(batch) * sizeof(float));
@@ -1263,6 +1271,12 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
         std::memcpy(ownershipOut, d.hOwnValue,
                     static_cast<std::size_t>(batch) * kCells * sizeof(float));
     }
+    return true;
+} catch (const std::exception& failure) {
+    // Drain work already queued on this stream before returning to the caller.
+    cudaStreamSynchronize(impl_->stream);
+    if (error) *error = failure.what();
+    return false;
 }
 
 // Debug hook: evaluate() leaves the trunk activation in dA, so running a full
@@ -1277,12 +1291,14 @@ void CudaNbtftNet::trunkOutput(const float* x, const float* globals, int batch, 
     std::vector<float> logits(static_cast<std::size_t>(batch) * 729);
     std::vector<float> value(static_cast<std::size_t>(batch));
     std::vector<float> score(static_cast<std::size_t>(batch));
-    evaluate(x, globals, batch, logits.data(), value.data(), score.data());
-    if (impl_->batch != batch) return;
-    cudaMemcpyAsync(out, impl_->dTok,
+    std::string error;
+    if (!evaluate(x, globals, batch, logits.data(), value.data(), score.data(), nullptr, &error)) {
+        throw std::runtime_error(error);
+    }
+    copyAsync(out, impl_->dTok,
                     static_cast<std::size_t>(batch) * impl_->channels * kCells * sizeof(float),
                     cudaMemcpyDeviceToHost, impl_->stream);
-    cudaStreamSynchronize(impl_->stream);
+    finishForward(impl_->stream);
 }
 
 void CudaNbtftNet::zOutput(const float* x, const float* globals, int batch, float* out) {
@@ -1293,12 +1309,14 @@ void CudaNbtftNet::zOutput(const float* x, const float* globals, int batch, floa
     logits.resize(static_cast<std::size_t>(batch) * 729);
     value.resize(static_cast<std::size_t>(batch));
     score.resize(static_cast<std::size_t>(batch));
-    evaluate(x, globals, batch, logits.data(), value.data(), score.data());
-    if (impl_->batch != batch) return;
+    std::string error;
+    if (!evaluate(x, globals, batch, logits.data(), value.data(), score.data(), nullptr, &error)) {
+        throw std::runtime_error(error);
+    }
     const int width = impl_->w.valuePools * kValueChannels + impl_->globals;
-    cudaMemcpyAsync(out, impl_->dZ, static_cast<std::size_t>(batch) * width * sizeof(float),
+    copyAsync(out, impl_->dZ, static_cast<std::size_t>(batch) * width * sizeof(float),
                     cudaMemcpyDeviceToHost, impl_->stream);
-    cudaStreamSynchronize(impl_->stream);
+    finishForward(impl_->stream);
 }
 
 void CudaNbtftNet::mlpOnly(const float* z, int batch, float* valueOut, float* scoreOut) {
@@ -1307,22 +1325,23 @@ void CudaNbtftNet::mlpOnly(const float* z, int batch, float* valueOut, float* sc
     std::string error;
     if (!d.allocateFor(batch, &error)) return;
     const int width = d.w.valuePools * kValueChannels + d.globals;
-    cudaMemcpyAsync(d.dZ, z, static_cast<std::size_t>(batch) * width * sizeof(float),
+    copyAsync(d.dZ, z, static_cast<std::size_t>(batch) * width * sizeof(float),
                     cudaMemcpyHostToDevice, d.stream);
     const float one = 1.0f, zero = 0.0f;
-    cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one, d.dZ, width,
-                d.dValFc1W, width, &zero, d.dHidden, batch);
+    checkBlas(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, batch, kValueHidden, width, &one,
+                         d.dZ, width, d.dValFc1W, width, &zero, d.dHidden, batch),
+              "value MLP cublasSgemm");
     biasFeatureKernel<<<static_cast<int>((static_cast<long long>(kValueHidden) * batch +
                                           kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
         d.dHidden, d.dValFc1B, batch, kValueHidden, 1);
     valueOutKernel<<<batch, kValueHidden, 0, d.stream>>>(d.dHidden, d.dValOutW, d.w.valOutB[0],
                                                          d.dValScoreW, d.w.valScoreB[0], d.dValue,
                                                          d.dScore, batch);
-    cudaMemcpyAsync(valueOut, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
+    copyAsync(valueOut, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
-    cudaMemcpyAsync(scoreOut, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
+    copyAsync(scoreOut, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
-    cudaStreamSynchronize(d.stream);
+    finishForward(d.stream);
 }
 
 } // namespace shuyi
