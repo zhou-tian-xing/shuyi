@@ -102,7 +102,10 @@ cmake --build build/shuyi_prob --target shuyi_prob_engine
 没有 `winrate`、没有 `moves`、没有 `cells`。`capabilities` 明确写
 `display=search`，主 UI 因此显示“最优着法 / 主变 / 搜索量 / 层数 / 分值”的
 搜索面板，而不是空的 MCTS 面板；`modes=v0,v4,v4e` 让 UI 生成三个模式项，
-`stateless=1` 说明每次 `analyze` 都从头搜索，`visits` 是本次的节点上限。
+`stateless=1` 说明每次 `analyze` 都从头搜索，`visits` 是本次的节点上限
+（`0` = 不限，直到 `stop`）。不限量时它仍会逐层、并在搜索中约每 100 ms
+发布一次 `info`，所以窗口在停止前就能看到节点数、层数和主变在变；`stop`
+之后最后一份 `info` 仍会发出，窗口保留它。
 
 协议冒烟：
 

@@ -401,6 +401,15 @@ private:
         const double aValue = aValue_;
         const int ruleset = static_cast<int>(ruleset_);
         stopRequested_.store(false, std::memory_order_relaxed);
+        // Iterative deepening publishes each completed depth while the next one
+        // runs.  The window's search panel is otherwise blank for a search with
+        // no node limit, because its only answer used to be the final one.
+        searcher_.setProgressCallback([this, id, turn](const SearchResult& snapshot) {
+            if (snapshot.depth > 0 &&
+                (snapshot.stats.nodes > 0 || snapshot.best != nnue::kMoveNone)) {
+                sendInfo(id, snapshot, turn, snapshot.elapsedMs);
+            }
+        });
         worker_ = std::thread([this, id, snapshot, turn, visits, playMode, mode, aValue,
                                ruleset]() {
             SearchLimits limits = makeLimits(visits, playMode);

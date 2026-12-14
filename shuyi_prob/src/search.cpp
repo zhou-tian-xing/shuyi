@@ -124,6 +124,21 @@ void Searcher::checkClock() {
     if (hasDeadline_ && Clock::now() >= deadline_) stopped_ = true;
 }
 
+// A front end that streams gets the last completed iteration, not a half-built
+// one: its best move and PV are a finished depth's answer while `nodes` keeps
+// growing.  Throttled here rather than in every caller, and skipped entirely
+// when nobody is listening, so a search without a callback is unchanged.
+void Searcher::emitProgress(bool force) {
+    if (!progressCallback_) return;
+    const Clock::time_point now = Clock::now();
+    if (!force && now - lastProgress_ < std::chrono::milliseconds(100)) return;
+    progress_.stats = stats_;
+    progress_.elapsedMs = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - start_).count());
+    progressCallback_(progress_);
+    lastProgress_ = now;
+}
+
 void Searcher::computeOrbitMin(int* orbitMin) const {
     const std::uint8_t mask = state_.symmetryMask();
     for (int cell = 0; cell < nnue::kCells; ++cell) {
@@ -176,6 +191,7 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
     }
     if ((stats_.nodes & 31) == 0) checkClock();
     if (stopped_) return 0.0;
+    if (progressCallback_ && (stats_.nodes & 8191) == 0) emitProgress(false);
 
     if (ply < nnue::kMaxPly + 2) pvLength_[ply] = ply;
     const nnue::Board& board = state_.board();
@@ -282,6 +298,8 @@ SearchResult Searcher::search(const State& root, const SearchLimits& limits) {
     deadline_ = start_ + std::chrono::milliseconds(limits_.timeLimitMs);
     nodeLimit_ = limits_.maxNodes;
     evalLimit_ = limits_.maxEvals;
+    progress_ = SearchResult{};
+    lastProgress_ = start_;
     configKey_ = computeConfigKey(limits_);
     ++generation_;
     if (generation_ == 0) {
@@ -360,6 +378,7 @@ SearchResult Searcher::search(const State& root, const SearchLimits& limits) {
     std::partial_sort(frame.scored, frame.scored + keep, frame.scored + kept, scoreGreater);
     // A legal move is available even if the clock expires during depth 1.
     result.best = frame.scored[0].move;
+    progress_.best = result.best;
 
     std::uint16_t lastCompletedBest = nnue::kMoveNone;    for (int depth = 1; depth <= limits_.maxDepth; ++depth) {
         for (int i = 0; i < kept; ++i) {
@@ -407,6 +426,11 @@ SearchResult Searcher::search(const State& root, const SearchLimits& limits) {
         result.moves = std::move(moveScores);
         result.pv.clear();
         for (int j = 0; j < pvLength_[0]; ++j) result.pv.push_back(pvTable_[0][j]);
+        result.stats = stats_;
+        result.elapsedMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_).count());
+        progress_ = result;
+        emitProgress(true);
     }
     (void)lastCompletedBest;
     result.stats = stats_;

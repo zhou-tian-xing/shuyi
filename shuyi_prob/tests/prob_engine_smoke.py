@@ -13,7 +13,6 @@ import queue
 import subprocess
 import sys
 import threading
-import time
 
 
 class Engine:
@@ -118,9 +117,14 @@ def main():
         move = engine.command("genmove black 600")
         check(move.startswith("= ") and move[2:3] in "abcdefghi", move)
 
-        # stop must interrupt an unbounded analysis and answer.
+        # stop must interrupt an unbounded analysis and answer.  The first line
+        # is itself the regression: an unbounded search has no final `= done`,
+        # so unless it streams a completed depth the window shows nothing while
+        # it runs.
         engine.send("analyze black 0")
-        time.sleep(0.05)
+        got = engine.line()
+        check(got.startswith("info "), f"unbounded analyze did not stream: {got}")
+        check(json.loads(got[5:])["depth"] >= 1, f"streamed info has no depth: {got}")
         engine.send("stop")
         got = engine.line()
         while got.startswith("info "):

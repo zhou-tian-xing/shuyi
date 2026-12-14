@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -114,6 +115,15 @@ public:
     void requestStop() { stopRequested_.store(true, std::memory_order_relaxed); }
     void clear();
 
+    // Progress for a front end that streams: called with the last completed
+    // iteration while a deeper one is still running.  The callback runs on the
+    // searching thread and sees a stable snapshot, so it may write to a pipe.
+    // Unset by default; setting it never changes the search.
+    using ProgressCallback = std::function<void(const SearchResult&)>;
+    void setProgressCallback(ProgressCallback callback) {
+        progressCallback_ = std::move(callback);
+    }
+
     const nnue::Board& board() const { return state_.board(); }
 
     struct ScoredMove {
@@ -146,6 +156,7 @@ private:
                     std::uint16_t preferred, bool useChildEval);
     void computeOrbitMin(int* orbitMin) const;
     void checkClock();
+    void emitProgress(bool force);
 
     void ttResize(std::size_t bytes);
     void ttClear();
@@ -178,6 +189,11 @@ private:
     std::vector<ScoredMove> rootMoves_;
     std::uint16_t previousBest_ = nnue::kMoveNone;
     std::uint8_t generation_ = 0;
+
+    // The last completed iteration, kept for progress while a deeper one runs.
+    SearchResult progress_;
+    ProgressCallback progressCallback_;
+    Clock::time_point lastProgress_{};
 };
 
 }  // namespace shuyi::prob
