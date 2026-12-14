@@ -63,9 +63,12 @@ int main(int argc, char** argv) {
     double q = 0.8;
     double lambda = 0.55;
     double a = 1.0;
+    double gamma = 6.0;
+    bool synergyEarlyOnly = false;
     int depth = 6;
     int timeMs = 0;
     int topK = 12;
+    int synergyOrderPlies = 1;
     bool symmetry = true;
     bool tt = true;
     int exactPieces = 8;
@@ -82,9 +85,12 @@ int main(int argc, char** argv) {
         else if (key == "--q") q = std::atof(value("0.8").c_str());
         else if (key == "--lambda") lambda = std::atof(value("0.55").c_str());
         else if (key == "--a") a = std::atof(value("1.0").c_str());
+        else if (key == "--gamma") gamma = std::atof(value("6.0").c_str());
+        else if (key == "--early-only") synergyEarlyOnly = std::atoi(value("1").c_str()) != 0;
         else if (key == "--depth") depth = std::atoi(value("6").c_str());
         else if (key == "--time-ms") timeMs = std::atoi(value("0").c_str());
         else if (key == "--topk") topK = std::atoi(value("12").c_str());
+        else if (key == "--order-plies") synergyOrderPlies = std::atoi(value("1").c_str());
         else if (key == "--symmetry") symmetry = std::atoi(value("1").c_str()) != 0;
         else if (key == "--tt") tt = std::atoi(value("1").c_str()) != 0;
         else if (key == "--exact-pieces") exactPieces = std::atoi(value("8").c_str());
@@ -92,7 +98,9 @@ int main(int argc, char** argv) {
         else if (key == "--help" || key == "-h") {
             std::printf("%s", "prob_move --moves \"e5:5 a1:3\" [--depth D] [--time-ms T] [--topk K]\n"
                               "          [--eval static|hand|matched|pure|probability] [--q Q] [--lambda L]\n"
-                              "          [--a A] [--order static|child-eval] [--symmetry 0|1] [--tt 0|1]\n"
+                              "          [--a A] [--gamma G] [--early-only 0|1]\n"
+                              "          [--order static|child-eval] [--order-plies N]\n"
+                              "          [--symmetry 0|1] [--tt 0|1]\n"
                               "          [--exact-pieces N] [--eval-only]\n");
             return 0;
         } else {
@@ -109,6 +117,8 @@ int main(int argc, char** argv) {
     params.q = q;
     params.lambda = lambda;
     params.aValue = a;
+    params.gamma = gamma;
+    params.synergyEarlyOnly = synergyEarlyOnly;
 
     State state;
     state.reset(Ruleset::NoPass);
@@ -121,15 +131,25 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!state.play(move)) {
-            std::fprintf(stderr, "illegal move: %s\n", token.c_str());
+            const int cell = nnue::moveCell(move);
+            std::fprintf(stderr,
+                         "illegal move: %s (stones=%d side=%d cell=%d number=%d reach=%d "
+                         "remaining=%d)\n",
+                         token.c_str(), state.stones(), state.side(), cell,
+                         nnue::moveNumber(move), state.board().blockReach(state.side(), cell),
+                         state.board().remaining(state.side(), nnue::moveNumber(move)));
             return 1;
         }
     }
     const ProbEval value = state.evaluateRed(params);
     std::printf("position: stones=%d side=%s\n", state.stones(),
                 state.side() == 0 ? "red" : "black");
-    std::printf("eval: P=%.4f S=%d H=%+.0f total_red=%.4f total_stm=%.4f\n",
-                value.probability, static_cast<int>(value.staticScore), value.hand, value.total,
+    const SynergyEval synergy = evaluateSynergy(state.board(), state.crossMaxPtr());
+    std::printf("eval: P=%.4f S=%d H=%+.0f J=%+.4f (red %.2f+0.75*%.2f, black %.2f+0.75*%.2f) "
+                "gammaJ=%+.4f total_red=%.4f total_stm=%.4f\n",
+                value.probability, static_cast<int>(value.staticScore), value.hand,
+                synergy.j(), synergy.red.realized, synergy.red.potential, synergy.black.realized,
+                synergy.black.potential, value.synergyTerm, value.total,
                 state.side() == 0 ? value.total : -value.total);
 
     if (evalOnly) return 0;
@@ -143,6 +163,7 @@ int main(int argc, char** argv) {
     limits.maxDepth = depth;
     limits.timeLimitMs = timeMs;
     limits.topK = topK;
+    limits.synergyOrderPlies = synergyOrderPlies;
     limits.useSymmetry = symmetry;
     limits.useTT = tt;
     limits.exactPieces = exactPieces;

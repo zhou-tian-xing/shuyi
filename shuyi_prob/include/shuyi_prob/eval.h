@@ -61,6 +61,14 @@ struct EvalParams {
     // The rule's red compensation.  Kept as a parameter, as everywhere else in
     // this repository: it is an engine option, not a board property.
     double aValue = 1.0;
+    // V4's strict high/low formation term.  gamma == 0 is exactly V0; the
+    // default is the V4 configuration from the task (E = P + 0.55 H + 6 J + A).
+    // The term is only added in EvalMode::Probability, so the V0 control modes
+    // keep their historical definitions.
+    double gamma = 6.0;
+    // V4-E: taper gamma to zero over plies 14..22 instead of keeping it for the
+    // whole game.  Independent configuration; false is plain V4.
+    bool synergyEarlyOnly = false;
 };
 
 // The hand weight a mode actually uses.  `Hand` and `MatchedHand` are the fixed
@@ -75,8 +83,42 @@ struct ProbEval {
     double probability = 0.0;  // P
     double staticScore = 0.0;  // S = board.rawScore()
     double hand = 0.0;         // H_red - H_black
-    double total = 0.0;        // the mode's value: E = P + lambda H + A (or S ...)
+    double synergy = 0.0;      // J = J_red - J_black
+    double synergyTerm = 0.0;  // gamma(t) * J, the amount actually added
+    double total = 0.0;        // E = P + lambda H + gamma(t) J + A
 };
+
+// One side's strict formation score.  `realized + 0.75 * potential`, exactly
+// the J_side definition in the task.
+struct SynergyBreakdown {
+    double realized = 0.0;
+    double potential = 0.0;
+    double value() const { return realized + 0.75 * potential; }
+};
+
+struct SynergyEval {
+    SynergyBreakdown red;
+    SynergyBreakdown black;
+    // Red-positive J.
+    double j() const { return red.value() - black.value(); }
+};
+
+// The strict high/low synergy of one position.  `crossMax` must be the same
+// incremental table the probability model uses; the overload without it
+// recomputes the table.  Both sides are evaluated in one pass.
+SynergyEval evaluateSynergy(const nnue::Board& board);
+SynergyEval evaluateSynergy(const nnue::Board& board,
+                            const std::uint8_t crossMax[2][nnue::kCells]);
+
+// J_side for tests and for callers that only need one side.
+SynergyBreakdown strictSynergy(const nnue::Board& board, int side);
+SynergyBreakdown strictSynergy(const nnue::Board& board, int side,
+                               const std::uint8_t crossMax[2][nnue::kCells]);
+
+// gamma(t): constant gamma for V4, or the V4-E taper
+// 1 - clamp((t - 14) / 8, 0, 1).  t is the current ply (stones on the board in
+// NoPass).
+double synergyWeight(const EvalParams& params, int ply);
 
 // The full evaluator: probability model plus hand option plus A.
 ProbEval evaluateRed(const nnue::Board& board, const EvalParams& params);
@@ -107,6 +149,11 @@ struct PositionView {
     std::array<std::int8_t, nnue::kCells> stones{};
     std::array<std::array<std::uint8_t, 10>, 2> remaining{};
 };
+
+// The strict formation term over an arbitrary position view.  Used by the
+// colour-swap test, which needs a position that is not reachable by playing
+// from the empty board.
+SynergyEval evaluateSynergyView(const PositionView& view);
 
 // The probability score only, with the cross maxima supplied by the caller.
 // `crossMax[side][cell]` must be the largest stone of `side` in the cell's

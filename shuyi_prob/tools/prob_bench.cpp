@@ -33,6 +33,9 @@ struct Options {
     int depth = 4;
     int timeMs = 0;
     int topK = 12;
+    int synergyOrderPlies = 1;
+    long long maxNodes = 0;
+    long long maxEvals = 0;
     bool symmetry = true;
     bool tt = true;
     std::string order = "static";
@@ -40,6 +43,8 @@ struct Options {
     double q = 0.8;
     double lambda = 0.55;
     double a = 1.0;
+    double gamma = 6.0;
+    bool synergyEarlyOnly = false;
     int reps = 20;
     std::uint32_t seed = 12345;
     bool reference = true;
@@ -57,6 +62,9 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--depth") options.depth = std::atoi(value("4").c_str());
         else if (key == "--time-ms") options.timeMs = std::atoi(value("0").c_str());
         else if (key == "--topk") options.topK = std::atoi(value("12").c_str());
+        else if (key == "--order-plies") options.synergyOrderPlies = std::atoi(value("1").c_str());
+        else if (key == "--max-nodes") options.maxNodes = std::atoll(value("0").c_str());
+        else if (key == "--max-evals") options.maxEvals = std::atoll(value("0").c_str());
         else if (key == "--symmetry") options.symmetry = std::atoi(value("1").c_str()) != 0;
         else if (key == "--tt") options.tt = std::atoi(value("1").c_str()) != 0;
         else if (key == "--order") options.order = value("static");
@@ -64,6 +72,8 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--q") options.q = std::atof(value("0.8").c_str());
         else if (key == "--lambda") options.lambda = std::atof(value("0.55").c_str());
         else if (key == "--a") options.a = std::atof(value("1.0").c_str());
+        else if (key == "--gamma") options.gamma = std::atof(value("6.0").c_str());
+        else if (key == "--early-only") options.synergyEarlyOnly = std::atoi(value("1").c_str()) != 0;
         else if (key == "--reps") options.reps = std::atoi(value("20").c_str());
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("12345").c_str(), nullptr, 10));
         else if (key == "--no-reference") options.reference = false;
@@ -71,7 +81,9 @@ bool parseArgs(int argc, char** argv, Options& options) {
             std::printf("%s", "prob_bench [--mode eval|search|both] [--positions N] [--plies P]\n"
                               "           [--depth D] [--time-ms T] [--topk K] [--order static|child-eval]\n"
                               "           [--eval static|hand|matched|pure|probability] [--q Q]\n"
-                              "           [--lambda L] [--a A] [--symmetry 0|1] [--tt 0|1] [--reps N]\n"
+                              "           [--lambda L] [--a A] [--gamma G] [--early-only 0|1]\n"
+                              "           [--order-plies N] [--max-nodes N] [--max-evals N]\n"
+                              "           [--symmetry 0|1] [--tt 0|1] [--reps N]\n"
                               "           [--seed S] [--no-reference]\n");
             return false;
         } else {
@@ -116,11 +128,16 @@ int main(int argc, char** argv) {
     params.q = options.q;
     params.lambda = options.lambda;
     params.aValue = options.a;
+    params.gamma = options.gamma;
+    params.synergyEarlyOnly = options.synergyEarlyOnly;
 
     SearchLimits limits;
     limits.maxDepth = options.depth;
     limits.timeLimitMs = options.timeMs;
     limits.topK = options.topK;
+    limits.synergyOrderPlies = options.synergyOrderPlies;
+    limits.maxNodes = options.maxNodes;
+    limits.maxEvals = options.maxEvals;
     limits.useSymmetry = options.symmetry;
     limits.useTT = options.tt;
     limits.eval = params;

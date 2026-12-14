@@ -45,6 +45,7 @@ bool parseOrderMode(std::string_view text, OrderMode& out);
 struct SearchLimits {
     int maxDepth = 64;
     long long maxNodes = 0;  // 0 = no node cap
+    long long maxEvals = 0;  // 0 = no evaluation cap (leaf + ordering calls)
     int timeLimitMs = 0;     // 0 = no clock
     int topK = 12;           // 0 = full width
     bool useSymmetry = true;
@@ -58,6 +59,13 @@ struct SearchLimits {
     // depth-1 minimax rather than a top-K approximation.  Off by default: the
     // width limit is the task's stated design, and the difference is measured.
     bool fullWidthDepthOne = false;
+    // V4's formation value orders every node with ply < synergyOrderPlies; the
+    // root has ply 0, so 1 means "root only" and 2 adds the root's children.
+    // Ordering every node with a full child evaluation costs about 2x the nodes
+    // per second, so the depth of exact V4 ordering is explicit rather than
+    // hidden.  Deeper nodes still evaluate V4 at their leaves; only their move
+    // order is the cheap V0 static order.
+    int synergyOrderPlies = 1;
     // Exact solve at the root when at most this many stones remain.  0 disables.
     int exactPieces = 8;
     long long exactNodeBudget = 150000;
@@ -160,6 +168,7 @@ private:
     Clock::time_point deadline_{};
     bool hasDeadline_ = false;
     std::int64_t nodeLimit_ = 0;
+    std::int64_t evalLimit_ = 0;
 
     std::uint16_t pvTable_[nnue::kMaxPly + 2][nnue::kMaxPly + 2] = {};
     int pvLength_[nnue::kMaxPly + 2] = {};

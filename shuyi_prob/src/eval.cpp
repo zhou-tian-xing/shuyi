@@ -345,6 +345,14 @@ ProbEval evaluateRedCross(const nnue::Board& board,
                           const std::uint8_t crossMax[2][nnue::kCells],
                           const EvalParams& params) {
     ProbEval out;
+    // A terminal position is scored by the rules, never by the models.  In
+    // particular the formation term must not make a lower-scoring terminal
+    // position look better than a higher-scoring one.
+    if (board.gameOver()) {
+        out.staticScore = static_cast<double>(board.rawScore());
+        out.total = out.staticScore + params.aValue;
+        return out;
+    }
     out.staticScore = static_cast<double>(board.rawScore());
     out.hand = handBalance(board);
     switch (params.mode) {
@@ -364,7 +372,13 @@ ProbEval evaluateRedCross(const nnue::Board& board,
     case EvalMode::Probability:
     default:
         out.probability = probabilityScoreFromCross(board, crossMax, params.q, nullptr);
-        out.total = out.probability + params.lambda * out.hand + params.aValue;
+        if (params.gamma != 0.0) {
+            const SynergyEval synergy = evaluateSynergy(board, crossMax);
+            out.synergy = synergy.j();
+            out.synergyTerm = synergyWeight(params, board.ply()) * out.synergy;
+        }
+        out.total = out.probability + params.lambda * out.hand + out.synergyTerm +
+                    params.aValue;
         break;
     }
     return out;

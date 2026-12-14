@@ -43,6 +43,8 @@ struct PlayerSpec {
     EvalMode mode = EvalMode::Probability;
     double q = 0.8;
     double lambda = 0.55;
+    double gamma = 6.0;
+    bool synergyEarlyOnly = false;
     OrderMode order = OrderMode::Static;
     int topK = -1;  // -1 = use the match-wide value
 };
@@ -60,6 +62,11 @@ struct Options {
     int openingPlies = 4;
     int maxPlies = 200;
     double aValue = 1.0;
+    double gamma = 6.0;
+    bool synergyEarlyOnly = false;
+    int synergyOrderPlies = 1;
+    long long maxNodes = 0;
+    long long maxEvals = 0;
     std::uint32_t seed = 20261214;
     std::string order = "static";
     bool symmetry = true;
@@ -67,8 +74,12 @@ struct Options {
     int exactPieces = 8;
     std::string redQ;
     std::string redLambda;
+    std::string redGamma;
+    std::string redEarly;
     std::string blackQ;
     std::string blackLambda;
+    std::string blackGamma;
+    std::string blackEarly;
     std::string redOrder;
     std::string blackOrder;
     std::string redTopK;
@@ -85,6 +96,27 @@ bool parseSpec(const std::string& text, PlayerSpec& spec) {
     }
     if (text == "random") {
         spec.kind = PlayerKind::Random;
+        return true;
+    }
+    if (text == "v0") {
+        spec.kind = PlayerKind::Probability;
+        spec.mode = EvalMode::Probability;
+        spec.gamma = 0.0;
+        spec.synergyEarlyOnly = false;
+        return true;
+    }
+    if (text == "v4") {
+        spec.kind = PlayerKind::Probability;
+        spec.mode = EvalMode::Probability;
+        spec.gamma = 6.0;
+        spec.synergyEarlyOnly = false;
+        return true;
+    }
+    if (text == "v4e" || text == "v4-e") {
+        spec.kind = PlayerKind::Probability;
+        spec.mode = EvalMode::Probability;
+        spec.gamma = 6.0;
+        spec.synergyEarlyOnly = true;
         return true;
     }
     EvalMode mode;
@@ -144,6 +176,10 @@ struct Aggregate {
     long long depthMoves = 0;
     long long elapsedUs = 0;
     long long exactSolves = 0;
+    long long firstRed9Sum = 0;
+    int firstRed9Count = 0;
+    long long firstBlack9Sum = 0;
+    int firstBlack9Count = 0;
 };
 
 struct GameRecord {
@@ -158,6 +194,8 @@ struct GameRecord {
     int stones = 0;
     int remaining = 0;
     bool early = false;
+    int firstRed9 = -1;    // 1-based ply, -1 = never
+    int firstBlack9 = -1;
 };
 
 void appendJsonString(std::string& out, const std::string& text) {
@@ -194,6 +232,8 @@ std::string recordJson(const GameRecord& record) {
     out += ",\"remaining\":" + std::to_string(record.remaining);
     out += ",\"early\":";
     out += record.early ? "true" : "false";
+    out += ",\"first_red_9\":" + std::to_string(record.firstRed9);
+    out += ",\"first_black_9\":" + std::to_string(record.firstBlack9);
     out += "}";
     return out;
 }
@@ -224,6 +264,10 @@ public:
     bool play(PlayerKind redKind, PlayerKind blackKind, PolicyValueNet* net, std::mt19937& rng,
               Aggregate& aggregate, double aValue) {
         for (const Move& move : opening_) {
+            const int side = position_.sideToMove() == Player::Red ? 0 : 1;
+            const int ply = static_cast<int>(record_.moves.size()) + 1;
+            if (move.number == 9 && side == 0 && record_.firstRed9 < 0) record_.firstRed9 = ply;
+            if (move.number == 9 && side == 1 && record_.firstBlack9 < 0) record_.firstBlack9 = ply;
             if (!position_.play(move)) return false;
             const std::uint16_t fastMove = move.number == kPassNumber
                                                ? nnue::kMovePass
@@ -281,6 +325,9 @@ public:
                 if (moves.empty()) return false;
                 move = moves[rng() % moves.size()];
             }
+            const int ply = static_cast<int>(record_.moves.size()) + 1;
+            if (move.number == 9 && side == 0 && record_.firstRed9 < 0) record_.firstRed9 = ply;
+            if (move.number == 9 && side == 1 && record_.firstBlack9 < 0) record_.firstBlack9 = ply;
             if (!position_.play(move)) return false;
             const std::uint16_t fastMove = move.number == kPassNumber
                                                ? nnue::kMovePass
@@ -308,6 +355,14 @@ public:
         if (record_.early) ++aggregate.earlyGames;
         aggregate.stonesSum += record_.stones;
         aggregate.remainingSum += record_.remaining;
+        if (record_.firstRed9 > 0) {
+            aggregate.firstRed9Sum += record_.firstRed9;
+            ++aggregate.firstRed9Count;
+        }
+        if (record_.firstBlack9 > 0) {
+            aggregate.firstBlack9Sum += record_.firstBlack9;
+            ++aggregate.firstBlack9Count;
+        }
         return true;
     }
 
@@ -350,6 +405,11 @@ int main(int argc, char** argv) {
         else if (key == "--opening-plies") options.openingPlies = std::atoi(value("4").c_str());
         else if (key == "--max-plies") options.maxPlies = std::atoi(value("200").c_str());
         else if (key == "--a") options.aValue = std::atof(value("1.0").c_str());
+        else if (key == "--gamma") options.gamma = std::atof(value("6.0").c_str());
+        else if (key == "--early-only") options.synergyEarlyOnly = std::atoi(value("0").c_str()) != 0;
+        else if (key == "--order-plies") options.synergyOrderPlies = std::atoi(value("1").c_str());
+        else if (key == "--max-nodes") options.maxNodes = std::atoll(value("0").c_str());
+        else if (key == "--max-evals") options.maxEvals = std::atoll(value("0").c_str());
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("20261214").c_str(), nullptr, 10));
         else if (key == "--order") options.order = value("static");
         else if (key == "--symmetry") options.symmetry = std::atoi(value("1").c_str()) != 0;
@@ -357,8 +417,12 @@ int main(int argc, char** argv) {
         else if (key == "--exact-pieces") options.exactPieces = std::atoi(value("8").c_str());
         else if (key == "--red-q") options.redQ = value("");
         else if (key == "--red-lambda") options.redLambda = value("");
+        else if (key == "--red-gamma") options.redGamma = value("");
+        else if (key == "--red-early") options.redEarly = value("");
         else if (key == "--black-q") options.blackQ = value("");
         else if (key == "--black-lambda") options.blackLambda = value("");
+        else if (key == "--black-gamma") options.blackGamma = value("");
+        else if (key == "--black-early") options.blackEarly = value("");
         else if (key == "--red-order") options.redOrder = value("");
         else if (key == "--black-order") options.blackOrder = value("");
         else if (key == "--red-topk") options.redTopK = value("");
@@ -371,11 +435,14 @@ int main(int argc, char** argv) {
             std::printf("%s", "prob_match --red SPEC --black SPEC [--model M.bin] [--games N]\n"
                               "           [--time-ms T] [--depth D] [--topk K] [--opening-plies P]\n"
                               "           [--seed S] [--a A] [--order static|child-eval]\n"
+                              "           [--gamma G] [--early-only 0|1] [--order-plies N]\n"
+                              "           [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--exact-pieces N]\n"
-                              "           [--red-q Q] [--red-lambda L] [--black-q Q] [--black-lambda L]\n"
+                              "           [--red-q Q] [--red-lambda L] [--red-gamma G] [--red-early 0|1]\n"
+                              "           [--black-q Q] [--black-lambda L] [--black-gamma G] [--black-early 0|1]\n"
                               "           [--red-order M] [--black-order M] [--red-topk K] [--black-topk K]\n"
                               "           [--opening \"e5:5,a1:3\"] [--ruleset nopass] [--out FILE] [--quiet]\n"
-                              "SPEC = static|hand|matched|pure|probability|policy|random\n");
+                              "SPEC = v0|v4|v4e|static|hand|matched|pure|probability|policy|random\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown option: %s\n", key.c_str());
@@ -398,8 +465,22 @@ int main(int argc, char** argv) {
     }
     if (!options.redQ.empty()) red.q = std::atof(options.redQ.c_str());
     if (!options.redLambda.empty()) red.lambda = std::atof(options.redLambda.c_str());
+    if (!options.redGamma.empty()) red.gamma = std::atof(options.redGamma.c_str());
+    if (!options.redEarly.empty()) red.synergyEarlyOnly = std::atoi(options.redEarly.c_str()) != 0;
     if (!options.blackQ.empty()) black.q = std::atof(options.blackQ.c_str());
     if (!options.blackLambda.empty()) black.lambda = std::atof(options.blackLambda.c_str());
+    if (!options.blackGamma.empty()) black.gamma = std::atof(options.blackGamma.c_str());
+    if (!options.blackEarly.empty()) black.synergyEarlyOnly = std::atoi(options.blackEarly.c_str()) != 0;
+    // The aliases v0/v4/v4e set their own gamma; the global flags apply to the
+    // generic evaluation names (probability, pure, ...).
+    if (options.redSpec == "probability" || options.redSpec == "prob") {
+        if (options.redGamma.empty()) red.gamma = options.gamma;
+        if (options.redEarly.empty()) red.synergyEarlyOnly = options.synergyEarlyOnly;
+    }
+    if (options.blackSpec == "probability" || options.blackSpec == "prob") {
+        if (options.blackGamma.empty()) black.gamma = options.gamma;
+        if (options.blackEarly.empty()) black.synergyEarlyOnly = options.synergyEarlyOnly;
+    }
 
     const bool needsNet = red.kind == PlayerKind::Policy || black.kind == PlayerKind::Policy;
     PolicyValueNet net;
@@ -424,7 +505,12 @@ int main(int argc, char** argv) {
     baseLimits.useSymmetry = options.symmetry;
     baseLimits.useTT = options.tt;
     baseLimits.exactPieces = options.exactPieces;
+    baseLimits.maxNodes = options.maxNodes;
+    baseLimits.maxEvals = options.maxEvals;
+    baseLimits.synergyOrderPlies = options.synergyOrderPlies;
     baseLimits.eval.aValue = options.aValue;
+    baseLimits.eval.gamma = options.gamma;
+    baseLimits.eval.synergyEarlyOnly = options.synergyEarlyOnly;
     if (!parseOrderMode(options.order, baseLimits.order)) {
         std::fprintf(stderr, "unknown order mode: %s\n", options.order.c_str());
         return 1;
@@ -484,9 +570,11 @@ int main(int argc, char** argv) {
     }
 
     Aggregate aggregate;
-    std::printf("match: A=%s B=%s games=%d time_ms=%d topk=%d order=%s a=%.3f seed=%u\n",
+    std::printf("match: A=%s B=%s games=%d time_ms=%d topk=%d order=%s a=%.3f gamma=%.2f "
+                "order_plies=%d max_nodes=%lld max_evals=%lld seed=%u\n",
                 red.name.c_str(), black.name.c_str(), options.games, options.timeMs, options.topK,
-                orderModeName(baseLimits.order), options.aValue, options.seed);
+                orderModeName(baseLimits.order), options.aValue, options.gamma,
+                options.synergyOrderPlies, options.maxNodes, options.maxEvals, options.seed);
 
     const int rounds = options.games / 2;
     for (int round = 0; round < rounds; ++round) {
@@ -512,12 +600,16 @@ int main(int argc, char** argv) {
             redLimits.eval.mode = redSpec.mode;
             redLimits.eval.q = redSpec.q;
             redLimits.eval.lambda = redSpec.lambda;
+            redLimits.eval.gamma = redSpec.gamma;
+            redLimits.eval.synergyEarlyOnly = redSpec.synergyEarlyOnly;
             redLimits.order = redSpec.order;
             if (redSpec.topK >= 0) redLimits.topK = redSpec.topK;
             SearchLimits blackLimits = baseLimits;
             blackLimits.eval.mode = blackSpec.mode;
             blackLimits.eval.q = blackSpec.q;
             blackLimits.eval.lambda = blackSpec.lambda;
+            blackLimits.eval.gamma = blackSpec.gamma;
+            blackLimits.eval.synergyEarlyOnly = blackSpec.synergyEarlyOnly;
             blackLimits.order = blackSpec.order;
             if (blackSpec.topK >= 0) blackLimits.topK = blackSpec.topK;
 
@@ -573,6 +665,15 @@ int main(int argc, char** argv) {
                                    : 0.0;
         std::printf("prob_tt_hit_rate=%.4f\n", hitRate);
     }
+    std::printf("first_9: red_avg=%.2f (%d games) black_avg=%.2f (%d games)\n",
+                aggregate.firstRed9Count > 0
+                    ? static_cast<double>(aggregate.firstRed9Sum) / aggregate.firstRed9Count
+                    : 0.0,
+                aggregate.firstRed9Count,
+                aggregate.firstBlack9Count > 0
+                    ? static_cast<double>(aggregate.firstBlack9Sum) / aggregate.firstBlack9Count
+                    : 0.0,
+                aggregate.firstBlack9Count);
     if (out.is_open()) out.close();
     return 0;
 }

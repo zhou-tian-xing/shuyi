@@ -57,6 +57,7 @@ endif()
 
 add_library(shuyi_prob STATIC
     src/eval.cpp
+    src/synergy.cpp
     src/state.cpp
     src/search.cpp
     src/endgame.cpp
@@ -98,6 +99,7 @@ if(SHUYI_PROB_TESTS)
     add_executable(shuyi_prob_tests
         tests/test_main.cpp
         tests/test_eval.cpp
+        tests/test_synergy.cpp
         tests/test_search.cpp
         tests/test_endgame.cpp
     )

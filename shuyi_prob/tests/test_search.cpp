@@ -161,6 +161,24 @@ TEST_CASE(test_tiny_time_budget_still_returns_a_legal_move) {
     CHECK(tested > 0);
 }
 
+TEST_CASE(test_evaluation_budget_is_respected) {
+    EvalParams params;
+    params.gamma = 6.0;
+    State state = randomState(20, 24681357u);
+    if (state.board().gameOver()) return;
+    SearchLimits limits = exactLimits(64, params);
+    limits.topK = 12;
+    limits.useSymmetry = true;
+    limits.useTT = true;
+    limits.exactPieces = 0;
+    limits.timeLimitMs = 0;
+    limits.maxEvals = 500;
+    Searcher searcher;
+    const SearchResult result = searcher.search(state, limits);
+    CHECK(result.stats.evals <= 500);
+    CHECK(isLegalMove(state, result.best));
+}
+
 TEST_CASE(test_top_k_reduces_nodes) {
     EvalParams params;
     State state = randomState(24, 555555u);

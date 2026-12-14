@@ -1,8 +1,28 @@
-# shuyi_prob — 概率领地估值的传统剪枝引擎
+# shuyi_prob — V4 概率领地 + 严格阵型协同的传统剪枝引擎
 
 这是一套**独立于主线**的数弈（Shuyi）CPU 引擎：Negamax + Alpha-Beta、迭代加深、
-Top-K 选择性宽度、棋盘对称性剪枝、可选置换表、可选的精确残局求解，估值函数用
-"终局领地归属概率"而不是当前实际分差。
+Top-K 选择性宽度、棋盘对称性剪枝、可选置换表、可选的精确残局求解。
+
+V0 的估值是
+
+```
+E0 = P + 0.55 H + A
+```
+
+V4 在保持搜索、规则和概率模型不变的前提下，加入严格的高/低数字阵型协同：
+
+```
+E4 = P + 0.55 H + gamma * J + A
+J  = J_red - J_black
+J_side = J_realized + 0.75 * J_potential
+```
+
+默认 `q=0.8, lambda=0.55, gamma=6.0, A=1.0`。`gamma=0` 时严格退化为 V0。
+V4-E 是独立配置，只把 `gamma` 按 `1 - clamp((t-14)/8, 0, 1)` 衰减到 0。
+
+严格协同只考虑高数字 `7/8/9` 对低数字 `1/2/3` 的、由不可逆封锁产生的额外稳定
+控制格；定义和全部边界条件见
+[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.3 节。
 
 它不链接 MCTS 引擎、神经网络推理或 UI；只复用仓库里已经用 `shuyi::Position`
 逐着法验证过的规则板（`shuyi_nnue/src/board.cpp`）和 `core` 的规则/计分。
@@ -12,7 +32,7 @@ Top-K 选择性宽度、棋盘对称性剪枝、可选置换表、可选的精�
 
 ## 构建
 
-独立构建（不经过主线 CMake）：
+独立构建：
 
 ```bash
 cmake -S shuyi_prob -B build/shuyi_prob -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -31,24 +51,32 @@ cmake --build build -j 8
 
 | 可执行文件 | 用途 |
 | --- | --- |
-| `shuyi_prob_tests` | 估值、搜索、残局求解的单元测试（27 个测试） |
+| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（41 个测试，62837 条断言） |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
-| `prob_move` | 给定着一串着法，输出最佳着法与搜索统计 |
+| `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
 | `prob_match` | 可复现的对抗测试（引擎 vs 引擎、引擎 vs 纯策略 argmax） |
 
 ## 快速使用
 
 ```bash
-# 单个局面（a1..i9，冒号后是数字）
-./build/shuyi_prob/prob_move --moves "e5:5" --time-ms 300
+# 单个局面：V4，默认 gamma=6
+./build/shuyi_prob/prob_move --moves "b2:9" --eval-only
+# eval: P=1.0412 ... J=+0.7500 ... gammaJ=+4.5000 total_red=1.5912
+
+# V0 对照
+./build/shuyi_prob/prob_move --moves "b2:9" --gamma 0 --eval-only
 
 # 估值与搜索吞吐
-./build/shuyi_prob/prob_bench --mode both --positions 40 --plies 30 --reps 20
+./build/shuyi_prob/prob_bench --mode both --positions 40 --plies 30 --reps 20 --gamma 6
 
-# 300 ms/步，20 局，固定随机种子，交换红黑
+# V4 对 V0，20 ms/步，24 局，空盘/2/4/6 手随机开局
+./build/shuyi_prob/prob_match --red v4 --black v0 \
+  --games 24 --time-ms 20 --opening-plies 4 --seed 22004
+
+# V4 对任务书指定的 b4c32 纯策略 argmax，300 ms/步
 ./build/shuyi_prob/prob_match \
   --model "runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin" \
-  --red probability --black policy \
+  --red v4 --black policy \
   --games 20 --time-ms 300 --opening-plies 4 --seed 20261214 \
   --out build/shuyi_prob/match.jsonl
 ```
@@ -56,17 +84,45 @@ cmake --build build -j 8
 `prob_match` 的 `--red` / `--black` 接受：
 
 ```
-static | hand | matched | pure | probability   # 本引擎的五种估值
+v0 | v4 | v4e                                  # 三种配置
+static | hand | matched | pure | probability   # V0 的估值对照
 policy                                        # 网络策略 argmax，一次前向/步
 random                                        # 均匀随机（基准）
 ```
 
+`probability` 默认也是 V4（`gamma=6`）；要跑 V0 请用 `v0` 或 `--gamma 0`。
+`--gamma G`、`--early-only 0|1`、`--red-gamma G`、`--black-gamma G` 可分别覆盖；
+`--order-plies N` 控制 V4 精确排序的层数（默认 1，即只对根节点候选做完整 V4
+排序；更大的值更慢但排序更深）。
+
 每轮的随机开局只生成一次，然后用同一开局下两局、交换红黑，所以先后手偏差在
 比分里抵消。`--seed` 固定后，开局、随机玩家、搜索（置换表按 `generation` 隔离）
-全部可复现。
+全部可复现。`--max-evals N` 给出固定的叶/排序估值调用预算，`--max-nodes N` 给出
+固定节点预算，`--time-ms T` 给出固定墙钟预算。
+
+## 实测摘要
+
+全部来自本机实际运行；完整数字、命令和棋谱路径见
+[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 9 节。
+
+- V4 对 b4c32 纯策略 argmax，300 ms/步，两个种子共 40 局：**38 胜 1 和 1 负，
+  得分率 0.9625，平均净胜 +7.00**；V4 平均第 5.15 手使用第一枚 9（策略 argmax
+  为 16.45 手），直接修正了 V0 过度保留 9 的行为。
+- V4 对 V0，300 ms/步，20 局（seed 20261216）：**19 胜 0 和 1 负，得分率 0.95，
+  平均净胜 +3.70**；平均深度 6.47，220,793 nodes/s。
+- V4 对 V0，20 ms/步，gamma 扫描 {0,1,3,6,9}：独立验证种子上 gamma=6 为
+  17-0-7（0.708），gamma=9 为 20-3-1（0.896）；扫描与验证的种子不同。
+- V4-E 对 V0，20 ms：16-5-3（0.771）；V4 对 V4-E：12-3-9（0.562）。
+- V4 对 b6c96 纯策略 argmax，300 ms，10 局：**0 胜 1 和 9 负（0.05）**；
+  V4-E 为 2-0-8（0.20）。这项**没有提升**，如实记录，不能宣称 V4 普遍强于网络。
+- 固定估值预算（3000 evals/步，关闭精确残局）：V4 gamma=6 对 V0 为
+  18-3-3（0.8125）；gamma=9 为 11-11-2（0.6875）。
+- 单次完整 V4 估值约 3.6–9.3 µs（随机器负载/阶段），与 V0 的 2.8–7.4 µs 同量级；
+  V4 的额外开销主要来自严格协同的 81 位集合运算。
 
 ## 文档
 
-- 设计与偏离说明：[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md)
+- 设计与全部结果：[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md)
+- 完整棋谱与复现命令：[`results/v4/README.md`](results/v4/README.md)
 - 规则与 A 值：[`../docs/RULES.zh-CN.md`](../docs/RULES.zh-CN.md)、
   [`../docs/A_VALUE_ANALYSIS.zh-CN.md`](../docs/A_VALUE_ANALYSIS.zh-CN.md)

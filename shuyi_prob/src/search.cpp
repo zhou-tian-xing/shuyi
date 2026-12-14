@@ -14,6 +14,10 @@ inline bool scoreGreater(const Searcher::ScoredMove& a, const Searcher::ScoredMo
     return a.score > b.score;
 }
 
+inline bool usesV4Ordering(const SearchLimits& limits) {
+    return limits.eval.mode == EvalMode::Probability && limits.eval.gamma != 0.0;
+}
+
 std::uint64_t mixKey(std::uint64_t hash, std::uint64_t value) {
     hash ^= value + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
     return hash;
@@ -34,10 +38,13 @@ std::uint64_t computeConfigKey(const SearchLimits& limits) {
     hash = mixDouble(hash, limits.eval.q);
     hash = mixDouble(hash, limits.eval.lambda);
     hash = mixDouble(hash, limits.eval.aValue);
+    hash = mixDouble(hash, limits.eval.gamma);
+    hash = mixKey(hash, static_cast<std::uint64_t>(limits.eval.synergyEarlyOnly));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.topK));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.order));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.fullWidthPieces));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.fullWidthDepthOne));
+    hash = mixKey(hash, static_cast<std::uint64_t>(limits.synergyOrderPlies));
     return hash;
 }
 
@@ -141,8 +148,15 @@ void Searcher::orderMoves(ScoredMove* moves, int count, std::uint16_t ttMove,
         } else if (preferred != nnue::kMoveNone && move == preferred) {
             score = 1e8;
         } else if (useChildEval) {
-            if (state_.play(move)) {
-                score = state_.board().gameOver() ? -terminalValue() : -state_.evaluate(limits_.eval);
+            if (evalLimit_ > 0 && stats_.evals >= evalLimit_) {
+                score = -kInfinity;
+            } else if (state_.play(move)) {
+                if (state_.board().gameOver()) {
+                    score = -terminalValue();
+                } else {
+                    ++stats_.evals;
+                    score = -state_.evaluate(limits_.eval);
+                }
                 state_.undo();
             } else {
                 score = -kInfinity;
@@ -167,6 +181,10 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
     const nnue::Board& board = state_.board();
     if (board.gameOver()) return terminalValue();
     if (depth <= 0) {
+        if (evalLimit_ > 0 && stats_.evals >= evalLimit_) {
+            stopped_ = true;
+            return 0.0;
+        }
         ++stats_.evals;
         return state_.evaluate(limits_.eval);
     }
@@ -212,8 +230,9 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
                            remainingPieces() <= limits_.fullWidthPieces ||
                            (depth == 1 && limits_.fullWidthDepthOne);
     const int keep = fullWidth ? kept : std::min(kept, limits_.topK);
+    const bool v4Order = usesV4Ordering(limits_) && ply < limits_.synergyOrderPlies;
     orderMoves(frame.scored, kept, ttMove, nnue::kMoveNone,
-               limits_.order == OrderMode::ChildEval);
+               limits_.order == OrderMode::ChildEval || v4Order);
     std::partial_sort(frame.scored, frame.scored + keep, frame.scored + kept, scoreGreater);
 
     double best = -kInfinity;
@@ -262,6 +281,7 @@ SearchResult Searcher::search(const State& root, const SearchLimits& limits) {
     hasDeadline_ = limits_.timeLimitMs > 0;
     deadline_ = start_ + std::chrono::milliseconds(limits_.timeLimitMs);
     nodeLimit_ = limits_.maxNodes;
+    evalLimit_ = limits_.maxEvals;
     configKey_ = computeConfigKey(limits_);
     ++generation_;
     if (generation_ == 0) {
@@ -332,8 +352,11 @@ SearchResult Searcher::search(const State& root, const SearchLimits& limits) {
 
     const bool fullWidth = limits_.topK <= 0 || remainingPieces() <= limits_.fullWidthPieces;
     const int keep = fullWidth ? kept : std::min(kept, limits_.topK);
+    // The root always uses the full V4 value, even when the deeper ordering
+    // is the cheap one: a skeleton move must not be cut by a V0-only top-K.
+    const bool v4RootOrder = usesV4Ordering(limits_);
     orderMoves(frame.scored, kept, nnue::kMoveNone, nnue::kMoveNone,
-               limits_.order == OrderMode::ChildEval);
+               limits_.order == OrderMode::ChildEval || v4RootOrder);
     std::partial_sort(frame.scored, frame.scored + keep, frame.scored + kept, scoreGreater);
     // A legal move is available even if the clock expires during depth 1.
     result.best = frame.scored[0].move;
