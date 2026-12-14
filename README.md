@@ -72,6 +72,7 @@ CPU/CUDA 包里是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `sh
 |---|---|
 | `core/` | 规则：棋盘、合法性、计分、对称变换。界面与引擎唯一共享的代码 |
 | `engine/` | `shuyi_engine`：无头引擎，行协议（`random` / `mcts` / `mcts_nn`） |
+| `shuyi_prob/` | 传统引擎 V0 / V4 / V4-E：概率领地估值 + 严格高低阵型协同，独立 alpha-beta 搜索与 `shuyi_prob_engine` 协议前端 |
 | `ui/` | `shuyi.exe`：Win32 界面，不含搜索 |
 | `protocol/` | 协议 v2 与一致性测试 |
 | `numerith_onnx/` | ONNX 分数网络引擎：另一条搜索（目差目标 + PUCT），吃 `.onnx` |
@@ -81,6 +82,10 @@ CPU/CUDA 包里是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `sh
 | `models/` | 少量随仓库的权重与格式夹具；完整权重见下文"权重" |
 | `data/` | 终局分数见证等测试夹具 |
 | `docs/` | 规则、架构、评测方法、运行报告 |
+
+传统引擎的三种模式怎么算、实测有多强，见
+[`shuyi_prob/docs/MODES.zh-CN.md`](shuyi_prob/docs/MODES.zh-CN.md)；它和 MCTS 是两条独立
+的搜索路线，主 UI 在 引擎 → 传统引擎 下启动它。
 
 每个子目录都能单独构建，例如 `cmake -S engine -B build-engine -DSHUYI_CUDA=ON`。
 

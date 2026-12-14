@@ -155,6 +155,7 @@ random                                        # 均匀随机（基准）
 ## 文档
 
 - 设计与全部结果：[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md)
+- 三种模式的原理与强度（可单独阅读）：[`docs/MODES.zh-CN.md`](docs/MODES.zh-CN.md)
 - 完整棋谱与复现命令：[`results/v4/README.md`](results/v4/README.md)
 - 规则与 A 值：[`../docs/RULES.zh-CN.md`](../docs/RULES.zh-CN.md)、
   [`../docs/A_VALUE_ANALYSIS.zh-CN.md`](../docs/A_VALUE_ANALYSIS.zh-CN.md)

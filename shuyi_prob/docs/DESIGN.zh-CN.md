@@ -534,8 +534,16 @@ ctest --test-dir build/shuyi_prob --output-on-failure
 
 没有 `winrate`、`moves`、`cells`、`ownership`。`capabilities` 的
 `display=search` 是给前端的硬信号：主 UI 据此显示“最优着法 / 主变 / 搜索量 /
-层数 / 分值”的搜索面板，不画胜率、目差、候选列表、ownership 或走势图；
-棋盘只标最优点。棋谱的 `#node` 行同时保存 `engine` / `mode` / `turn` / `pv` /
-`depth`，传统引擎的分析不写 `wr`，重新打开时仍按搜索面板显示。
+层数 / 分值”的搜索面板，不画胜率、目差、候选列表、预测 ownership 或走势图；
+棋盘只标最优点。当前 ownership 是局面自己算的，不是引擎字段，所以仍然可选；
+预测 ownership 需要网络的逐格地图，传统引擎没有。棋谱的 `#node` 行同时保存
+`engine` / `mode` / `turn` / `pv` / `depth`，传统引擎的分析不写 `wr`，重新打开时
+仍按搜索面板显示。
 
 这不是把 MCTS 面板“藏起来”：面板里根本没有那些数字，画出来就是前端自己造的。
+
+## 12. 模式速查
+
+V0 / V4 / V4-E 的公式、`J` 的逐项定义、实测强度表和选型建议，整理在
+[`MODES.zh-CN.md`](MODES.zh-CN.md)。那份文档面向“读一个文件就够”的读者；
+本文第 3、7–9 节保留完整推导、参数扫描和全部棋谱索引。
