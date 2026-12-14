@@ -77,6 +77,7 @@ def main():
             "modes=v0,v4,v4e",
             "report=1",
             "visits=1",
+            "stateless=1",
         ):
             check(key in caps, f"capabilities missing {key}: {caps}")
 
