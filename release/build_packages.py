@@ -86,11 +86,12 @@ COMMON_TAIL = """
 
 引擎
 ----
-界面不含搜索代码：搜索在引擎里，两个程序只通过文本协议通信。发布页上和界面包并排有三个
+界面不含搜索代码：搜索在引擎里，两个程序只通过文本协议通信。发布页上和界面包并排有四个
 引擎包，主线的两个里面是 `shuyi_engine.exe`，要和 shuyi.exe 并排：
 
     shuyi-{version}-engine-cpu.zip    CPU 引擎，任何 x64 Windows 都能跑，无需额外组件
     shuyi-{version}-engine-cuda.zip   CUDA 引擎，需要 NVIDIA 驱动和 CUDA 12 运行时
+    shuyi-{version}-engine-prob.zip   传统引擎（shuyi_prob_engine.exe），alpha-beta，不读网络
     shuyi-{version}-engine-onnx.zip   ONNX 引擎（numerith_onnx_engine.exe），另选
 
 CPU/CUDA 两个包里都是 `shuyi_engine.exe`：先解压 CPU 的，想换 GPU 就把 CUDA 的覆盖上去。
@@ -143,8 +144,9 @@ UI_README = """数弈 {version}
 * BUILD.txt            这次构建的 tag、commit、时间与每个文件的 sha256
 
 包里没有引擎：它和界面分开发布，下载同版本的 `shuyi-{version}-engine-cpu.zip`、
-`shuyi-{version}-engine-cuda.zip` 或 `shuyi-{version}-engine-onnx.zip`，解压到这里即可。
-CPU/CUDA 包给主线的 `shuyi_engine.exe`；ONNX 包给 `numerith_onnx_engine.exe`。
+`shuyi-{version}-engine-cuda.zip`、`shuyi-{version}-engine-prob.zip` 或
+`shuyi-{version}-engine-onnx.zip`，解压到这里即可。CPU/CUDA 包给主线的 `shuyi_engine.exe`；
+传统包给 `shuyi_prob_engine.exe`；ONNX 包给 `numerith_onnx_engine.exe`。
 
 换模型
 ------
@@ -253,6 +255,35 @@ DLL 是 MSVC 构建的，干净的机器可能还要装 Visual C++ 2015–2022 �
 * 没有对称去重，也不做批量叶评估；CUDA EP 已接，DirectML/ROCm 没有。
 """
 
+PROB_README = """数弈 {version} — 传统引擎（概率领地 alpha-beta）
+=================================================
+
+这是引擎，没有界面。它说和主线引擎同一份行协议（ENGINE_PROTOCOL.md）：
+
+    shuyi_prob_engine.exe            # 从 stdin 读命令，向 stdout 写回复
+    1 protocol_version
+    2 capabilities
+    3 quit
+
+一行一条命令，回复形如 `<序号> = <结果>`。
+
+它不是 MCTS，也不读神经网络：每一手按「概率领地」打分，再做 alpha-beta 搜索
+（`capabilities` 报 `engine=shuyi_prob`、`display=search`、`model=0`、`stateless=1`）。
+三种模式用 `set_mode v0|v4|v4e` 选，默认 `v4`。它不产生逐格 ownership。
+
+和界面一起用
+------------
+把 `shuyi_prob_engine.exe` 放在 shuyi.exe 旁边，菜单「引擎 → 传统引擎」里就会列出它
+（也可以在 shuyi-ui.ini 里写 `engine=shuyi_prob_engine.exe`）。这时左侧面板切成搜索面板：
+最佳着法、主变、节点数、深度、分值；棋盘上的标记和主变预览照常，但没有「预测 ownership」。
+「当前 ownership」不依赖引擎，仍然可用。
+
+也可以把 `engine=` 指向它，单独当一个引擎用：界面只通过文本协议和引擎通信。
+
+它读的是局面本身，不留搜索树：同一个局面、同样的访问预算，答案每次一样。
+所以 `report` 只回报上一次分析的结果，`set_hover` 不起作用（没有子节点的图可报）。
+"""
+
 
 def git(*rest: str) -> str:
     try:
@@ -283,25 +314,36 @@ def find_cuda_engine() -> Path | None:
 
 
 def variant_spec(ui: Path | None, cpu: Path | None, cuda: Path | None,
-                 onnx: Path | None) -> dict:
+                 onnx: Path | None, prob: Path | None = None) -> dict:
     """The packages this run produces; a missing binary drops its package."""
     specs: dict[str, dict] = {}
     if ui is not None:
-        specs["ui"] = {"ui": ui, "engine": None, "onnx": False}
+        specs["ui"] = {"ui": ui, "engine": None, "onnx": False, "prob": False}
     if cpu is not None:
-        specs["engine-cpu"] = {"ui": None, "engine": cpu, "onnx": False}
+        specs["engine-cpu"] = {"ui": None, "engine": cpu, "onnx": False, "prob": False}
     if cuda is not None:
-        specs["engine-cuda"] = {"ui": None, "engine": cuda, "onnx": False}
+        specs["engine-cuda"] = {"ui": None, "engine": cuda, "onnx": False, "prob": False}
     if onnx is not None:
-        specs["engine-onnx"] = {"ui": None, "engine": onnx, "onnx": True}
+        specs["engine-onnx"] = {"ui": None, "engine": onnx, "onnx": True, "prob": False}
+    if prob is not None:
+        specs["engine-prob"] = {"ui": None, "engine": prob, "onnx": False, "prob": True}
     return specs
 
 
 def stage(stage_dir: Path, ui: Path | None, engine: Path | None, onnx: bool,
           model: Path | None, cuda: bool, runtime: list[Path], version: str,
-          tag: str) -> None:
+          tag: str, prob: bool = False) -> None:
     stage_dir.mkdir(parents=True)
-    if onnx:
+    if prob:
+        # The traditional engine is its own program with its own name: the window
+        # discovers `shuyi_prob_engine.exe` next to `shuyi.exe`, so the package has to
+        # keep that name -- unzipped into the UI's folder it appears in the menu.
+        shutil.copy2(engine, stage_dir / "shuyi_prob_engine.exe")
+        shutil.copy2(REPO / "protocol" / "ENGINE_PROTOCOL.md", stage_dir / "ENGINE_PROTOCOL.md")
+        shutil.copy2(REPO / "LICENSE", stage_dir / "LICENSE")
+        (stage_dir / "README.txt").write_text(PROB_README.format(version=version),
+                                              encoding="utf-8")
+    elif onnx:
         shutil.copy2(engine, stage_dir / "numerith_onnx_engine.exe")
         shutil.copy2(REPO / "protocol" / "ENGINE_PROTOCOL.md", stage_dir / "ENGINE_PROTOCOL.md")
         shutil.copy2(REPO / "LICENSE", stage_dir / "LICENSE")
@@ -369,9 +411,21 @@ def env_for(cuda_bin: Path | None) -> dict:
 
 
 def smoke(stage_dir: Path, ui: bool, onnx: bool, cuda: bool, model: Path | None,
-          cuda_bin: Path | None) -> None:
+          cuda_bin: Path | None, prob: bool = False) -> None:
     """Run the packaged binaries exactly as a user would."""
     env = env_for(cuda_bin)
+    if prob:
+        stream = "1 protocol_version\n2 capabilities\n3 quit\n"
+        proc = subprocess.run([str(stage_dir / "shuyi_prob_engine.exe")], cwd=stage_dir,
+                              input=stream, capture_output=True, text=True, timeout=120,
+                              env=env, encoding="utf-8", errors="replace")
+        if proc.returncode:
+            raise SystemExit(f"{stage_dir.name}: engine exit {proc.returncode}: {proc.stderr[:400]}")
+        if "engine=shuyi_prob" not in proc.stdout or "1 = 2" not in proc.stdout:
+            raise SystemExit(f"{stage_dir.name}: not the traditional engine: {proc.stdout[:300]}")
+        if "display=search" not in proc.stdout or "model=0" not in proc.stdout:
+            raise SystemExit(f"{stage_dir.name}: unexpected capabilities: {proc.stdout[:300]}")
+        return
     if onnx:
         # No runtime DLL and no model are staged, so the binary is checked on what
         # the package promises: it starts, and it is the ONNX front end.
@@ -467,6 +521,8 @@ def main() -> int:
                         help="CUDA engine (default: build-cuda/shuyi_engine.exe if present)")
     parser.add_argument("--engine-onnx", type=Path, default=None,
                         help="ONNX engine to package (default: none -- older versions lack it)")
+    parser.add_argument("--engine-prob", type=Path, default=None,
+                        help="the traditional engine to package (default: none)")
     parser.add_argument("--model", type=Path, default=None,
                         help="weight to ship inside the UI package (default: none)")
     parser.add_argument("--out", type=Path, default=None)
@@ -487,7 +543,8 @@ def main() -> int:
     specs = variant_spec(None if args.no_ui else resolve(args.ui),
                          None if args.no_engine_cpu else resolve(args.engine_cpu),
                          cuda_engine,
-                         resolve(args.engine_onnx))
+                         resolve(args.engine_onnx),
+                         resolve(args.engine_prob))
     for name, spec in specs.items():
         for key in ("ui", "engine"):
             if spec[key] is not None and not spec[key].is_file():
@@ -526,9 +583,9 @@ def main() -> int:
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         stage(stage_dir, spec["ui"], spec["engine"], spec["onnx"], model, cuda,
-              runtime if cuda else [], version, args.tag)
+              runtime if cuda else [], version, args.tag, spec["prob"])
         smoke(stage_dir, spec["ui"] is not None, spec["onnx"], cuda, model,
-              args.cuda_bin if cuda else None)
+              args.cuda_bin if cuda else None, spec["prob"])
         archive = out / f"shuyi-{version}-{name}.zip"
         archive.unlink(missing_ok=True)
         zip_dir(stage_dir, archive)
