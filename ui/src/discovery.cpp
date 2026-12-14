@@ -84,6 +84,17 @@ std::vector<std::wstring> onnxEngineCandidates() {
         nullptr);
 }
 
+std::vector<std::wstring> probEngineCandidates() {
+    return collectCandidates(
+        "SHUYI_PROB_ENGINE",
+        {L"\\shuyi_prob_engine.exe", L"\\..\\build\\shuyi_prob\\shuyi_prob_engine.exe",
+         L"\\..\\build\\prob_direct\\shuyi_prob_engine.exe",
+         L"\\..\\build\\shuyi_prob_engine.exe",
+         L"\\build\\shuyi_prob\\shuyi_prob_engine.exe",
+         L"\\build\\prob_direct\\shuyi_prob_engine.exe", L"\\build\\shuyi_prob_engine.exe"},
+        nullptr);
+}
+
 const std::vector<std::wstring>& enginePathsTried() { return g_pathsTried; }
 
 std::wstring engineClientDirectory() {
@@ -125,5 +136,8 @@ EngineProbe probeEngine(const std::wstring& path) {
     // ownership=0 rather than leaving the key out.
     info.ownershipCommand = reply.find("ownership=") != std::string::npos;
     info.ownershipHead = field("ownership=") == "1";
+    info.display = field("display=");
+    info.modes = field("modes=");
+    info.mode = field("mode=");
     return info;
 }

@@ -19,6 +19,14 @@ struct EngineProbe {
     // `set_ownership`, the value that the model it loaded has the 3-class head.
     bool ownershipCommand = false;
     bool ownershipHead = false;
+    // What the engine can display.  `search` means a depth-first search that
+    // publishes best move, PV, nodes, depth and score -- not an MCTS tree, so
+    // the window must not draw win rates, candidate lists or a trend chart.
+    std::string display;
+    // Traditional engine modes (`v0,v4,v4e`) and the active one.  Empty for an
+    // engine that has no mode switch.
+    std::string modes;
+    std::string mode;
     std::string raw;       // the whole capabilities line
 };
 
@@ -29,6 +37,11 @@ std::wstring engineClientDirectory();
 // come first (SHUYI_ENGINE, then the exe directory), then the build directories
 // a developer checkout keeps next to it.
 std::vector<std::wstring> engineCandidates();
+
+// The traditional engine (`shuyi_prob_engine.exe`), which has its own binary and
+// its own mode switch.  It is never the generic default: choosing MCTS must not
+// silently start a different search.
+std::vector<std::wstring> probEngineCandidates();
 
 // The same for the ONNX front end.  It is a separate product with a separate
 // model format, so it is never the automatic default; the UI only asks for it

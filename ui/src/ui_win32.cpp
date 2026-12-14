@@ -118,6 +118,9 @@ constexpr int ID_ENGINE_PICK = 5007;
 constexpr int ID_ENGINE_AUTO = 5008;
 constexpr int ID_ENGINE_INFO = 5009;
 constexpr int ID_SETTINGS = 5010;
+constexpr int ID_PROB_V0 = 5201;
+constexpr int ID_PROB_V4 = 5202;
+constexpr int ID_PROB_V4E = 5203;
 constexpr int ID_MODEL_RESCAN = 6090;
 constexpr int ID_MODEL_BASE = 6100;  // + model index
 constexpr int ID_MODEL_LIMIT = 6400; // exclusive upper bound, below nothing else
@@ -143,7 +146,11 @@ constexpr UINT WM_APP_RESET = WM_APP + 1;
 // sides are placed by the user, and the engine only answers when asked.
 enum class GamePhase { Review, Playing, Finished };
 enum class GameEnd { Stones, Resign, Abandon };
-enum class EngineChoice { Off, Mcts, MctsNn };
+enum class EngineChoice { Off, Mcts, MctsNn, Prob };
+// The traditional engine's evaluation modes.  V0 is the original
+// P + 0.55H + A, V4 adds the strict formation term, V4-E tapers it early.
+// The names are the engine's own; the window only relays them.
+enum class ProbMode { V0, V4, V4E };
 // A game is either against the engine or between two engines.  The difference is
 // not cosmetic: with nobody at the board the search's numbers are not advice, so
 // they stay on screen, and the moves come from two separate engine processes.
@@ -157,6 +164,7 @@ enum class SideBudget { Visits, TimeMs };
 struct SidePlan {
     EngineChoice choice = EngineChoice::MctsNn;
     std::string model;                 // .bin / .onnx path, empty for plain MCTS
+    ProbMode probMode = ProbMode::V4;  // used only when choice is Prob
     int visits = kDefaultVisits;
     int timeMs = 1000;
     SideBudget budget = SideBudget::Visits;
@@ -191,6 +199,8 @@ HMENU g_rulesetMenu = nullptr;
 HMENU g_engineMenu = nullptr;
 HMENU g_modelMenu = nullptr;
 int g_modelMenuPosition = -1;
+HMENU g_probMenu = nullptr;
+int g_probMenuPosition = -1;
 
 struct ModelEntry {
     // Win32 *A functions speak the ANSI code page, so paths found by scanning are
@@ -257,6 +267,12 @@ RECT g_chartOnScreen{};
 
 EngineClient g_engineClient;
 EngineChoice g_engineChoice = EngineChoice::Off;
+ProbMode g_probMode = ProbMode::V4;
+// The running engine advertises `display=search`: it is a depth-first search that
+// publishes best move, PV, nodes, depth and score, not an MCTS tree.  The window
+// then draws those numbers only -- no win rate, no margin, no candidate list and
+// no trend chart -- because there is nothing behind those fields to draw.
+bool g_engineSearchOnly = false;
 
 // An AI-vs-AI game runs two engine processes, one per side, so the two models and
 // their trees never share a street.  They exist only for the length of the game:
@@ -266,8 +282,10 @@ struct AiEngine {
     EngineClient client;
     EngineChoice choice = EngineChoice::Off;
     std::string model;
+    ProbMode probMode = ProbMode::V4;
     std::wstring path;
     bool ready = false;
+    bool searchOnly = false;
 };
 AiEngine g_ai[2];  // [0] red, [1] black
 // Which engine the search in flight belongs to: 0 the review engine above, 1 and 2
@@ -438,6 +456,8 @@ void humanGamePlayBest();
 void autoAnalysisStep();
 void autoAnalysisAdvance();
 void stopAutoAnalysis();
+bool searchDisplay();
+const char* probModeName(ProbMode mode);
 
 void endGame(GameEnd reason, bool notify = true);
 void syncGameMenu();
@@ -646,7 +666,19 @@ EngineAnalysisView terminalView() {
 // the result.
 void recordResultIfOver() {
     if (!g_position.gameOver()) return;
-    g_record.setAnalysis(g_record.current(), terminalView(), g_analysisRun);
+    EngineAnalysisView view = terminalView();
+    // A record written by a traditional search must keep that identity even at
+    // the terminal position, where the value comes from the rules rather than
+    // from a search.  The panel then stays the search panel after a reload.
+    if (searchDisplay()) {
+        view.kind = "shuyi_prob";
+        ProbMode mode = g_probMode;
+        if (g_game.kind == GameKind::AiVsAi && g_searchSlot >= 1 && g_searchSlot <= 2) {
+            mode = g_ai[g_searchSlot - 1].probMode;
+        }
+        view.mode = probModeName(mode);
+    }
+    g_record.setAnalysis(g_record.current(), std::move(view), g_analysisRun);
     g_recordDirty = true;
 }
 
@@ -835,8 +867,43 @@ const char* engineChoiceName(EngineChoice choice) {
     switch (choice) {
     case EngineChoice::Mcts: return "mcts";
     case EngineChoice::MctsNn: return "mcts_nn";
+    case EngineChoice::Prob: return "prob";
     default: return "off";
     }
+}
+
+const char* probModeName(ProbMode mode) {
+    switch (mode) {
+    case ProbMode::V0: return "v0";
+    case ProbMode::V4E: return "v4e";
+    case ProbMode::V4:
+    default: return "v4";
+    }
+}
+
+std::wstring probModeLabel(ProbMode mode) {
+    switch (mode) {
+    case ProbMode::V0: return L"V0";
+    case ProbMode::V4E: return L"V4-E";
+    case ProbMode::V4:
+    default: return L"V4";
+    }
+}
+
+bool parseProbMode(const std::string& text, ProbMode& out) {
+    if (text == "v0") {
+        out = ProbMode::V0;
+        return true;
+    }
+    if (text == "v4") {
+        out = ProbMode::V4;
+        return true;
+    }
+    if (text == "v4e" || text == "v4-e") {
+        out = ProbMode::V4E;
+        return true;
+    }
+    return false;
 }
 
 std::wstring fileNameOf(const std::string& path) {
@@ -847,12 +914,14 @@ std::wstring fileNameOf(const std::string& path) {
 
 // What the record calls the machine on one side: the model it loaded, or the
 // model-free route's own name.  The human's side is 你, which is not a file.
-std::wstring engineSideName(EngineChoice choice, const std::string& model) {
+std::wstring engineSideName(EngineChoice choice, const std::string& model,
+                            ProbMode probMode = ProbMode::V4) {
     if (choice == EngineChoice::Mcts) return L"MCTS";
     if (choice == EngineChoice::MctsNn) {
         if (model.empty()) return L"MCTS + 网络";
         return fileNameOf(model);
     }
+    if (choice == EngineChoice::Prob) return L"传统 " + probModeLabel(probMode);
     return L"—";
 }
 
@@ -958,6 +1027,20 @@ bool aiGameRunning() {
 bool showsAnalysisNow() {
     if (g_game.phase != GamePhase::Playing) return true;
     return g_game.kind == GameKind::AiVsAi;
+}
+
+// The engine on screen is a depth-first search, not an MCTS tree.  Its data has
+// no win rate, no candidate rows and no per-cell marks; drawing any of them
+// would be the window inventing a shape the engine never sent.  In an AI game
+// the engine that is thinking owns the panel, so its capabilities decide.
+bool searchDisplay() {
+    if (g_game.phase == GamePhase::Playing && g_game.kind == GameKind::AiVsAi &&
+        g_searchSlot >= 1 && g_searchSlot <= 2) {
+        return g_ai[g_searchSlot - 1].searchOnly;
+    }
+    // A record written by the traditional engine keeps its own display after the
+    // engine is gone: the file carries the engine's name with each analysis.
+    return g_engineSearchOnly || currentAnalysis().kind == "shuyi_prob";
 }
 
 int slotForSide(Player side) { return side == Player::Red ? 1 : 2; }
@@ -1279,6 +1362,7 @@ void stopEngineProcess() {
     g_engineReady = false;
     g_engineReports = false;
     g_engineOwnership = false;
+    g_engineSearchOnly = false;
     g_analysisOn = false;
     g_silentAnalysis = false;
     g_enginePending = false;
@@ -1756,6 +1840,9 @@ void loadSettings() {
             } else if (line.rfind("ruleset=", 0) == 0) {
                 Ruleset parsed = g_ruleset;
                 if (parseRuleset(trimAscii(line.substr(8)), parsed)) g_ruleset = parsed;
+            } else if (line.rfind("prob_mode=", 0) == 0) {
+                ProbMode parsed = g_probMode;
+                if (parseProbMode(trimAscii(line.substr(10)), parsed)) g_probMode = parsed;
             } else if (line.rfind("ownership=", 0) == 0) {
                 // `1` is what versions before the three-way switch wrote for the
                 // only mode there was.
@@ -1796,6 +1883,9 @@ void saveSettings() {
         text += static_cast<char>(10);
         text += "ruleset=";
         text += rulesetName(g_ruleset);
+        text += static_cast<char>(10);
+        text += "prob_mode=";
+        text += probModeName(g_probMode);
         text += static_cast<char>(10);
         text += "ownership=";
         const char* ownership = "off";
@@ -1840,11 +1930,31 @@ std::wstring chooseEnginePath() {
     for (const std::wstring& path : engineCandidates()) {
         const EngineProbe probe = probeEngine(path);
         if (!probe.answered || probe.proto != std::to_string(kUiProtocolVersion)) continue;
-        if (probe.engine == "numerith_onnx") continue;
+        if (probe.engine == "numerith_onnx" || probe.engine == "shuyi_prob") continue;
         if (probe.backend == "cuda") return path;
         if (cpuBuild.empty()) cpuBuild = path;
     }
     return cpuBuild;
+}
+
+// The traditional engine has its own binary.  A pinned program is used only when
+// its capabilities say it really is that engine; otherwise the discovery order
+// decides, so a pinned shuyi_engine.exe cannot be handed `set_mode v4`.
+std::wstring chooseProbEnginePath() {
+    if (!g_enginePath.empty()) {
+        const EngineProbe pinned = probeEngine(g_enginePath);
+        if (pinned.answered && pinned.proto == std::to_string(kUiProtocolVersion) &&
+            pinned.engine == "shuyi_prob") {
+            return g_enginePath;
+        }
+    }
+    for (const std::wstring& path : probEngineCandidates()) {
+        const EngineProbe probe = probeEngine(path);
+        if (!probe.answered || probe.proto != std::to_string(kUiProtocolVersion)) continue;
+        if (probe.engine != "shuyi_prob") continue;
+        return path;
+    }
+    return std::wstring();
 }
 
 // The ONNX front end is a separate product with its own model format.  It is
@@ -1866,7 +1976,10 @@ std::wstring enginePathForModel(const std::string& model) {
     const bool wantOnnx = isOnnxModelPath(model);
     if (!g_enginePath.empty()) {
         const EngineProbe probe = probeEngine(g_enginePath);
-        if (probe.answered && (probe.engine == "numerith_onnx") == wantOnnx) return g_enginePath;
+        if (probe.answered && probe.engine != "shuyi_prob" &&
+            (probe.engine == "numerith_onnx") == wantOnnx) {
+            return g_enginePath;
+        }
     }
     return wantOnnx ? findOnnxEngine() : chooseEnginePath();
 }
@@ -1880,30 +1993,42 @@ bool startEngineProcess() {
     // matches the format, so a pinned engine cannot silently receive the wrong
     // kind of model.
     std::wstring enginePath;
-    if (g_engineChoice == EngineChoice::MctsNn) {
+    if (g_engineChoice == EngineChoice::Prob) {
+        // The traditional engine is its own program and its own build.  It is
+        // never substituted for MCTS and vice versa.
+        enginePath = chooseProbEnginePath();
+    } else if (g_engineChoice == EngineChoice::MctsNn) {
         if (!g_nnModelPath.empty()) {
             enginePath = enginePathForModel(g_nnModelPath);
         } else if (!g_enginePath.empty()) {
-            enginePath = g_enginePath;
-        } else {
-            enginePath = chooseEnginePath();
+            const EngineProbe pinned = probeEngine(g_enginePath);
+            if (pinned.answered && pinned.engine != "shuyi_prob") enginePath = g_enginePath;
         }
+        if (enginePath.empty()) enginePath = chooseEnginePath();
     } else {
         // The model-free MCTS route is the mainline engine's; the ONNX front end
         // has no model-free mode, so it is never selected for this choice.
         if (!g_enginePath.empty()) {
             const EngineProbe pinned = probeEngine(g_enginePath);
-            if (pinned.answered && pinned.engine != "numerith_onnx") enginePath = g_enginePath;
+            if (pinned.answered && pinned.engine != "numerith_onnx" &&
+                pinned.engine != "shuyi_prob") {
+                enginePath = g_enginePath;
+            }
         }
         if (enginePath.empty()) enginePath = chooseEnginePath();
     }
 
     if (enginePath.empty()) {
-        g_engineMessage =
-            (g_engineChoice == EngineChoice::MctsNn && !g_nnModelPath.empty() &&
-             isOnnxModelPath(g_nnModelPath))
-                ? L"没有找到 numerith_onnx_engine.exe：把它放到程序旁边，或 引擎 → 选择引擎程序… 指定它"
-                : L"没有找到可用的引擎";
+        if (g_engineChoice == EngineChoice::Prob) {
+            g_engineMessage =
+                L"没有找到 shuyi_prob_engine.exe：把它放到程序旁边，或 引擎 → 选择引擎程序… 指定它";
+        } else if (g_engineChoice == EngineChoice::MctsNn && !g_nnModelPath.empty() &&
+                   isOnnxModelPath(g_nnModelPath)) {
+            g_engineMessage =
+                L"没有找到 numerith_onnx_engine.exe：把它放到程序旁边，或 引擎 → 选择引擎程序… 指定它";
+        } else {
+            g_engineMessage = L"没有找到可用的引擎";
+        }
         g_engineChoice = EngineChoice::Off;
         return false;
     }
@@ -1963,11 +2088,15 @@ bool startEngineProcess() {
         // commands; loading it is still allowed to finish before the UI gives up.
         run("set_model " + g_nnModelPath, onnxEngine ? 30000 : 8000);
     }
-    run(std::string("set_engine ") + engineChoiceName(g_engineChoice));
-    // The ONNX front end is already Auto by default; asking it again would reload
-    // the 72 MB session for no change.  The mainline engine needs the explicit
-    // request because its default may be CPU.
-    if (!onnxEngine) run("set_backend auto");
+    if (g_engineChoice == EngineChoice::Prob) {
+        run(std::string("set_mode ") + probModeName(g_probMode));
+    } else {
+        run(std::string("set_engine ") + engineChoiceName(g_engineChoice));
+        // The ONNX front end is already Auto by default; asking it again would reload
+        // the 72 MB session for no change.  The mainline engine needs the explicit
+        // request because its default may be CPU.
+        if (!onnxEngine) run("set_backend auto");
+    }
     if (probe.visitBudget) {
         run("set_visits " + std::to_string(g_analysisVisits));
     } else {
@@ -1984,6 +2113,17 @@ bool startEngineProcess() {
     // `ownership=1` means this engine knows `set_ownership` *and* the model it
     // loaded has the 3-class head; an older engine has no such field at all.
     g_engineOwnership = failure.empty() && capabilities.find("ownership=1") != std::string::npos;
+    // A depth-first engine has no MCTS tree to draw.  The flag changes the panel,
+    // the board overlays and the menu availability, not the search.
+    g_engineSearchOnly =
+        failure.empty() && capabilities.find("display=search") != std::string::npos;
+    if (g_engineSearchOnly) {
+        if (g_ownership != OwnershipMode::Off) {
+            g_ownership = OwnershipMode::Off;
+            saveSettings();
+        }
+        syncOwnershipMenu();
+    }
     if (failure.empty() && g_engineChoice == EngineChoice::MctsNn &&
         capabilities.find("model=1") == std::string::npos) {
         failure = L"引擎没有加载到模型：\n" + widen(g_nnModelPath);
@@ -2030,12 +2170,16 @@ bool startEngineProcess() {
 // and a .bin model to the mainline engine, exactly as in the review engine's own
 // discovery.  The model-free route is the mainline engine's.
 std::wstring enginePathForPlan(const SidePlan& plan) {
+    if (plan.choice == EngineChoice::Prob) return chooseProbEnginePath();
     if (plan.choice == EngineChoice::MctsNn && !plan.model.empty()) {
         return enginePathForModel(plan.model);
     }
     if (!g_enginePath.empty()) {
         const EngineProbe pinned = probeEngine(g_enginePath);
-        if (pinned.answered && pinned.engine != "numerith_onnx") return g_enginePath;
+        if (pinned.answered && pinned.engine != "numerith_onnx" &&
+            pinned.engine != "shuyi_prob") {
+            return g_enginePath;
+        }
     }
     return chooseEnginePath();
 }
@@ -2049,10 +2193,13 @@ bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
     ai.ready = false;
     ai.choice = plan.choice;
     ai.model = plan.model;
+    ai.probMode = plan.probMode;
 
     const std::wstring path = enginePathForPlan(plan);
     if (path.empty()) {
-        *error = L"找不到可用的引擎：把 shuyi_engine.exe 放到程序旁边，或 引擎 → 选择引擎程序…";
+        *error = plan.choice == EngineChoice::Prob
+                     ? L"找不到 shuyi_prob_engine.exe：把它放到程序旁边，或 引擎 → 选择引擎程序…"
+                     : L"找不到可用的引擎：把 shuyi_engine.exe 放到程序旁边，或 引擎 → 选择引擎程序…";
         return false;
     }
     const EngineProbe probe = probeEngine(path);
@@ -2067,6 +2214,10 @@ bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
         return false;
     }
     const bool onnxEngine = probe.engine == "numerith_onnx";
+    if (plan.choice == EngineChoice::Prob && probe.engine != "shuyi_prob") {
+        *error = L"这个程序不是传统引擎（capabilities 里没有 engine=shuyi_prob）：\n" + path;
+        return false;
+    }
     if (plan.choice == EngineChoice::MctsNn && isOnnxModelPath(plan.model) != onnxEngine) {
         *error = onnxEngine ? L"这个 ONNX 引擎不能加载 .bin 模型，请换一个 .onnx 模型"
                             : L"主线引擎不能加载 .onnx 模型，请换一个 .bin 模型";
@@ -2097,8 +2248,12 @@ bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
     if (plan.choice == EngineChoice::MctsNn) {
         run("set_model " + plan.model, onnxEngine ? 30000 : 8000);
     }
-    run(std::string("set_engine ") + engineChoiceName(plan.choice));
-    if (!onnxEngine) run("set_backend auto");
+    if (plan.choice == EngineChoice::Prob) {
+        run(std::string("set_mode ") + probModeName(plan.probMode));
+    } else {
+        run(std::string("set_engine ") + engineChoiceName(plan.choice));
+        if (!onnxEngine) run("set_backend auto");
+    }
     // The budgets are the side's own; `genmove` with no visit limit falls back to
     // the clock, `analyze` with no limit is stopped from here.
     run("set_visits " + std::to_string(std::max(1, plan.visits)));
@@ -2115,6 +2270,7 @@ bool startAiEngine(int index, const SidePlan& plan, std::wstring* error) {
         return false;
     }
     ai.ready = true;
+    ai.searchOnly = probe.display == "search";
     return true;
 }
 
@@ -2124,7 +2280,9 @@ void stopAiEngines() {
         ai.ready = false;
         ai.choice = EngineChoice::Off;
         ai.model.clear();
+        ai.probMode = ProbMode::V4;
         ai.path.clear();
+        ai.searchOnly = false;
     }
     g_gameDeadline = 0;
     g_gameStopPending = false;
@@ -2457,6 +2615,9 @@ void showEngineInfo() {
                                                         : widen(probe.proto));
         text += L"\n推理后端：" + (probe.backend == "cuda" ? std::wstring(L"CUDA")
                                                           : std::wstring(L"CPU"));
+        if (probe.modes.find("v0") != std::string::npos) {
+            text += L"\n传统引擎模式：" + probModeLabel(g_probMode);
+        }
     }
     text += L"\n\n模型：" + (g_nnModelPath.empty() ? std::wstring(L"（未设置）")
                                                     : fileNameOf(g_nnModelPath));
@@ -2475,7 +2636,24 @@ void setEngineChoice(EngineChoice choice) {
         }
     }
     syncEngineChecks();
+    syncOwnershipMenu();
     refresh();
+}
+
+// The traditional engine's mode.  It is a property of the process (the evaluator
+// is built from it), so a running one is rebuilt rather than told to change under
+// a search that is already using the old weights.
+void setProbMode(ProbMode mode) {
+    if (g_probMode == mode && g_engineChoice == EngineChoice::Prob) {
+        syncEngineChecks();
+        return;
+    }
+    g_probMode = mode;
+    saveSettings();
+    // Choosing a traditional mode is choosing that engine: the mode has no
+    // meaning to MCTS, and leaving the old process alive would show the old
+    // engine under a new menu check.
+    setEngineChoice(EngineChoice::Prob);
 }
 
 void handleEngineLine(int slot, const std::string& raw) {
@@ -2736,13 +2914,25 @@ bool setRuleset(Ruleset ruleset) {
 
 void syncEngineChecks() {
     if (!g_engineMenu) return;
-    int id = ID_ENGINE_OFF;
-    if (g_engineChoice == EngineChoice::Mcts) id = ID_ENGINE_MCTS;
-    CheckMenuRadioItem(g_engineMenu, ID_ENGINE_OFF, ID_ENGINE_MCTS, id, MF_BYCOMMAND);
+    CheckMenuItem(g_engineMenu, ID_ENGINE_OFF,
+                  MF_BYCOMMAND | (g_engineChoice == EngineChoice::Off ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(g_engineMenu, ID_ENGINE_MCTS,
+                  MF_BYCOMMAND | (g_engineChoice == EngineChoice::Mcts ? MF_CHECKED : MF_UNCHECKED));
     if (g_modelMenuPosition >= 0) {
         CheckMenuItem(g_engineMenu, static_cast<UINT>(g_modelMenuPosition),
                       MF_BYPOSITION |
                           (g_engineChoice == EngineChoice::MctsNn ? MF_CHECKED : MF_UNCHECKED));
+    }
+    if (g_probMenuPosition >= 0) {
+        CheckMenuItem(g_engineMenu, static_cast<UINT>(g_probMenuPosition),
+                      MF_BYPOSITION |
+                          (g_engineChoice == EngineChoice::Prob ? MF_CHECKED : MF_UNCHECKED));
+    }
+    if (g_probMenu) {
+        int probId = ID_PROB_V4;
+        if (g_probMode == ProbMode::V0) probId = ID_PROB_V0;
+        else if (g_probMode == ProbMode::V4E) probId = ID_PROB_V4E;
+        CheckMenuRadioItem(g_probMenu, ID_PROB_V0, ID_PROB_V4E, probId, MF_BYCOMMAND);
     }
     syncModelChecks();
 }
@@ -3133,6 +3323,26 @@ void drawNextMoves(HDC dc, const Layout& layout) {
     }
 }
 
+// The traditional engine's only board mark: the best move.  A depth-first
+// search does not report a value for every cell, so drawing a field of numbers
+// would be drawing data that does not exist.  The mark is deliberately one
+// shape with the piece's number in it -- no win rate, no visit count, no second
+// number to compare.
+void drawSearchBest(HDC dc, const Layout& layout, const EngineAnalysisView& analysis) {
+    if (!analysis.valid || !analysis.best.valid() || isPass(analysis.best)) return;
+    if (!g_position.isLegal(analysis.best)) return;
+    const int cell = layout.cell;
+    const RECT& board = layout.board;
+    const int cx = board.left + xOf(analysis.best.cell) * cell + cell / 2;
+    const int cy = board.top + (8 - yOf(analysis.best.cell)) * cell + cell / 2;
+    const int radius = static_cast<int>(cell * 0.42);
+    const RECT mark{cx - radius, cy - radius, cx + radius, cy + radius};
+    roundRect(dc, mark, std::max(2, radius / 4), mixColor(kBoard, kCyan, 0.30), kCyan,
+              std::max(2, scale(2)));
+    drawTextAt(dc, std::to_wstring(analysis.best.number), cx - radius, cy - radius, radius * 2,
+               radius * 2, g_fontPiece, RGB(20, 30, 38));
+}
+
 // The mark under the cursor, when the pointer is on one: the same set the board
 // draws, because a point it does not draw is a point that cannot be pointed at.
 // Hovering one of these is what the line preview and the ownership of "what if I
@@ -3203,7 +3413,7 @@ void drawPreviewLine(HDC dc, const Layout& layout, const std::vector<Move>& line
 // A game against the engine keeps it off for the same reason the marks are: it is
 // advice.
 void drawOwnershipWash(HDC dc, const Layout& layout) {
-    if (g_ownership == OwnershipMode::Off || !showsAnalysisNow()) return;
+    if (g_ownership == OwnershipMode::Off || !showsAnalysisNow() || searchDisplay()) return;
     const EngineAnalysisView* predicted = nullptr;
     const std::array<float, kCells>* hovered = nullptr;
     if (g_ownership == OwnershipMode::Predicted) {
@@ -3328,6 +3538,9 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
         drawPreviewLine(dc, layout, *preview);
     } else {
         drawNextMoves(dc, layout);
+    }
+    if (searchDisplay() && showsAnalysisNow()) {
+        drawSearchBest(dc, layout, currentAnalysis());
     }
 }
 
@@ -3570,7 +3783,135 @@ Outcome reviewOutcome() {
     return g_game.phase == GamePhase::Finished ? g_game.result : Outcome::Ongoing;
 }
 
+// The traditional engine's whole answer, written as the engine reports it.  A
+// win rate, a margin, five candidate rows or a curve over the game are MCTS
+// outputs; this search has none of them, so the panel has none of them either.
+std::wstring searchPvText(const EngineAnalysisView& view) {
+    if (view.pv.empty()) return L"--";
+    std::wstring text;
+    std::string::size_type start = 0;
+    while (start <= view.pv.size()) {
+        const std::string::size_type comma = view.pv.find(',', start);
+        const std::string step =
+            view.pv.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!step.empty()) {
+            if (!text.empty()) text += L" ";
+            std::wstring shown = widen(step);
+            // The board and the record spell a move "b2-9"; the protocol spells
+            // the same move "b2:9".  One line of the panel should not switch
+            // alphabets halfway through.
+            std::replace(shown.begin(), shown.end(), L':', L'-');
+            text += shown;
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return text.empty() ? std::wstring(L"--") : text;
+}
+
+std::wstring searchTimeText(const EngineAnalysisView& view) {
+    if (view.elapsedMs <= 0) return L"--";
+    if (view.elapsedMs < 1000) return std::to_wstring(view.elapsedMs) + L" ms";
+    std::wostringstream out;
+    out << std::fixed << std::setprecision(2) << (static_cast<double>(view.elapsedMs) / 1000.0)
+        << L" s";
+    return out.str();
+}
+
+void drawSearchPanel(HDC dc, const Layout& layout) {
+    const RECT& box = layout.left;
+    roundRect(dc, box, scale(12), kPanel);
+    const int x = box.left + scale(14);
+    const int width = (box.right - box.left) - scale(28);
+    int y = box.top + scale(12);
+    const auto& analysis = currentAnalysis();
+    const bool over = reviewOver();
+    const Player side = g_position.sideToMove();
+
+    if (over) {
+        drawTextAt(dc, L"终局", x, y, width, scale(26), g_fontTurn, kMuted,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += scale(30);
+        const Outcome outcome = reviewOutcome();
+        std::wstring verdict = outcomeText(outcome);
+        if (!g_game.note.empty()) verdict += L" · " + g_game.note;
+        drawTextAt(dc, verdict, x, y, width, scale(24), g_fontUi, kText,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += scale(30);
+        drawTextAt(dc, L"分值", x, y, scale(48), scale(24), g_fontSmall, kMuted,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        drawTextAt(dc, signedDecimal(g_position.finalScore(g_aValue)), x + scale(48), y,
+                   width - scale(48), scale(24), g_fontBig, kText,
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    // Who is to move.  It is the one line that is about the position, not the
+    // search; everything below is the engine's answer.
+    const COLORREF sideColour = side == Player::Red ? kRed : RGB(15, 17, 22);
+    filledCircle(dc, x + scale(7), y + scale(12), scale(6), sideColour,
+                 side == Player::Red ? RGB(244, 164, 150) : kBlackSoft, 1);
+    drawTextAt(dc, side == Player::Red ? L"红方行棋" : L"黑方行棋", x + scale(20), y,
+               width - scale(20), scale(24), g_fontTurn, kText,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(32);
+
+    const bool have = analysis.valid;
+    drawTextAt(dc, L"最优着法", x, y, width, scale(18), g_fontSmall, kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(22);
+    drawTextAt(dc, have && analysis.best.valid() ? moveLabel(analysis.best) : std::wstring(L"--"),
+               x, y, width, scale(34), g_fontBig, have ? kText : kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(38);
+
+    drawTextAt(dc, L"主变", x, y, width, scale(18), g_fontSmall, kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(20);
+    drawTextRect(dc, have ? searchPvText(analysis) : std::wstring(L"--"),
+                 RECT{x, y, x + width, y + scale(58)}, g_fontSmall, have ? kText : kMuted,
+                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+    y += scale(62);
+
+    drawTextAt(dc, L"搜索", x, y, width, scale(18), g_fontSmall, kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(20);
+    std::wstring effort = L"--";
+    if (have) {
+        const long long nodes = std::max<long long>(analysis.nodes, analysis.visits);
+        effort = std::to_wstring(nodes) + L" 节点";
+        if (analysis.depth > 0) effort += L" · " + std::to_wstring(analysis.depth) + L" 层";
+        effort += L" · " + searchTimeText(analysis);
+    }
+    drawTextAt(dc, effort, x, y, width, scale(20), g_fontUi, have ? kText : kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += scale(28);
+
+    drawTextAt(dc, L"分值", x, y, width, scale(18), g_fontSmall, kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(22);
+    const std::wstring score = have && analysis.hasScore ? signedDecimal(analysis.averageScore)
+                                                         : std::wstring(L"--");
+    drawTextAt(dc, score, x, y, width, scale(30), g_fontBig, have && analysis.hasScore ? kText : kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += scale(34);
+
+    if (have && !analysis.mode.empty()) {
+        std::wstring shown = widen(analysis.mode);
+        for (wchar_t& ch : shown) {
+            if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+        if (shown == L"V4E") shown = L"V4-E";
+        drawTextAt(dc, L"模式 " + shown, x, y, width, scale(18), g_fontSmall,
+                   kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
 void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {
+    if (searchDisplay()) {
+        drawSearchPanel(dc, layout);
+        return;
+    }
     const RECT& box = layout.left;
     roundRect(dc, box, scale(12), kPanel);
     const int x = box.left + scale(14);
@@ -3826,7 +4167,7 @@ void drawRecordTree(HDC dc, const Layout& layout) {
         // good is an evaluation, and the opponent is the machine.  Between two
         // machines there is nobody to help, so it stays.
         MoveVerdict verdict;
-        const bool hasVerdict = showsAnalysisNow() && node.parent >= 0 &&
+        const bool hasVerdict = showsAnalysisNow() && !searchDisplay() && node.parent >= 0 &&
                                 moveVerdict(g_record.node(node.parent), node, &verdict);
         if (hasVerdict) {
             // A clear gain is a find (blue): the position turned out better than the
@@ -4050,7 +4391,7 @@ void paintAll(HDC dc, const RECT& client) {
     // record saved with numbers is the case this rule is for.  Against a human, a
     // game's analysis is in the record all the same -- only not on screen; between
     // two engines it is exactly what the panel is there to watch.
-    const auto rankedCells = (analysis.valid && showsAnalysisNow())
+    const auto rankedCells = (analysis.valid && showsAnalysisNow() && !searchDisplay())
                                  ? rankAnalysisCells(analysis, g_position)
                                  : std::vector<int>{};
     drawBoard(dc, layout, rankedCells);
@@ -4126,6 +4467,9 @@ void setAValue(double value) {
 // engine computes the predicted map only while that mode is on (it is one more
 // network forward per position), so the switch is also what tells it to pay.
 void setOwnershipMode(OwnershipMode mode) {
+    // A search-only engine has no per-cell map to show; inventing the board's own
+    // current control would be a different number from the one the engine publishes.
+    if (searchDisplay()) return;
     if (mode == OwnershipMode::Predicted && g_engineChoice != EngineChoice::Off && g_engineReady &&
         !g_engineOwnership) {
         // An engine or a model without the head: saying so is the whole answer.
@@ -4163,6 +4507,10 @@ void setOwnershipMode(OwnershipMode mode) {
 
 void syncOwnershipMenu() {
     if (!g_analyseMenu) return;
+    const UINT enabled = searchDisplay() ? MF_GRAYED : MF_ENABLED;
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_OFF, MF_BYCOMMAND | enabled);
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_CURRENT, MF_BYCOMMAND | enabled);
+    EnableMenuItem(g_analyseMenu, ID_OWNERSHIP_PREDICTED, MF_BYCOMMAND | enabled);
     int id = ID_OWNERSHIP_OFF;
     if (g_ownership == OwnershipMode::Current) id = ID_OWNERSHIP_CURRENT;
     else if (g_ownership == OwnershipMode::Predicted) id = ID_OWNERSHIP_PREDICTED;
@@ -4474,7 +4822,15 @@ bool g_gameAnalysisMode = true;
 SideBudget g_gameBudget = SideBudget::Visits;
 int g_gameTimeSec = 1;
 // Parallel to the combo box's entries: entry 0 is plain MCTS, then one per model.
-std::vector<std::pair<EngineChoice, std::string>> g_gameEngineItems;
+// One row of an engine combo box.  The traditional engine's modes are three
+// separate rows because the mode is part of what the side is, not a submenu of
+// a running process.
+struct EngineMenuItem {
+    EngineChoice choice = EngineChoice::Mcts;
+    std::string model;
+    ProbMode probMode = ProbMode::V4;
+};
+std::vector<EngineMenuItem> g_gameEngineItems;
 
 void closeGameDialog() {
     if (!g_gameWnd) return;
@@ -4508,9 +4864,12 @@ void startGame(const SidePlan& plan, Player human, bool fromHere, bool analysisM
     g_game.timeMs = std::max(1000, plan.timeMs);
     g_game.stamp = localStamp();
     if (plan.choice == EngineChoice::MctsNn) g_nnModelPath = plan.model;
+    const bool modeChanged = plan.choice == EngineChoice::Prob && g_probMode != plan.probMode;
+    if (plan.choice == EngineChoice::Prob) g_probMode = plan.probMode;
     const bool running = g_engineChoice == plan.choice && g_engineReady &&
                          g_engineClient.running() &&
-                         (plan.choice != EngineChoice::MctsNn || g_nnModelPath == plan.model);
+                         (plan.choice != EngineChoice::MctsNn || g_nnModelPath == plan.model) &&
+                         !modeChanged;
     if (!running) {
         setEngineChoice(plan.choice);
         if (!g_engineReady) {
@@ -4527,7 +4886,7 @@ void startGame(const SidePlan& plan, Player human, bool fromHere, bool analysisM
     // the saved file keeps it, so a game re-opened next week still says who sat on
     // which side.
     {
-        const std::wstring engineName = engineSideName(plan.choice, plan.model);
+        const std::wstring engineName = engineSideName(plan.choice, plan.model, plan.probMode);
         const std::wstring redName = human == Player::Red ? std::wstring(L"你") : engineName;
         const std::wstring blackName = human == Player::Red ? engineName : std::wstring(L"你");
         g_record.setPlayers(narrowUtf8(redName), narrowUtf8(blackName));
@@ -4564,8 +4923,8 @@ void startAiGame(const SidePlan& red, const SidePlan& black, bool analysisMode, 
     g_game.black = black;
     g_game.stamp = localStamp();
     clearAnalysisState();
-    g_record.setPlayers(narrowUtf8(engineSideName(red.choice, red.model)),
-                        narrowUtf8(engineSideName(black.choice, black.model)));
+    g_record.setPlayers(narrowUtf8(engineSideName(red.choice, red.model, red.probMode)),
+                        narrowUtf8(engineSideName(black.choice, black.model, black.probMode)));
     syncAiBoards();
     syncGameMenu();
     g_engineMessage = L"AI 对局开始";
@@ -4578,8 +4937,7 @@ void acceptGameDialog() {
     int index = static_cast<int>(SendMessageW(g_gameEngineBox, CB_GETCURSEL, 0, 0));
     if (index < 0 || index >= static_cast<int>(g_gameEngineItems.size())) index = 0;
     // Copy: closing the dialog drops the list.
-    const std::pair<EngineChoice, std::string> engine =
-        g_gameEngineItems[static_cast<std::size_t>(index)];
+    const EngineMenuItem engine = g_gameEngineItems[static_cast<std::size_t>(index)];
 
     wchar_t buffer[32]{};
     GetWindowTextW(g_gameVisitsBox, buffer, 32);
@@ -4590,8 +4948,9 @@ void acceptGameDialog() {
     const bool byTime = SendMessageW(g_gameUnitBox, CB_GETCURSEL, 0, 0) == 1;
     if (end == buffer) amount = byTime ? g_gameTimeSec : g_playVisits;
     SidePlan plan;
-    plan.choice = engine.first;
-    plan.model = engine.second;
+    plan.choice = engine.choice;
+    plan.model = engine.model;
+    plan.probMode = engine.probMode;
     if (byTime) {
         plan.budget = SideBudget::TimeMs;
         plan.timeMs = static_cast<int>(std::clamp<long>(amount, 1, kMaxTimeSec)) * 1000;
@@ -4754,15 +5113,31 @@ void openGameDialog() {
 
     g_gameEngineItems.clear();
     SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
-    g_gameEngineItems.emplace_back(EngineChoice::Mcts, std::string());
+    g_gameEngineItems.push_back(EngineMenuItem{EngineChoice::Mcts, std::string(), ProbMode::V4});
+    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E};
+    for (ProbMode mode : probModes) {
+        const std::wstring text = L"传统 · " + probModeLabel(mode);
+        SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        g_gameEngineItems.push_back(EngineMenuItem{EngineChoice::Prob, std::string(), mode});
+    }
     int picked = 0;
     if (g_modelList.empty()) scanModels();
     for (const ModelEntry& entry : g_modelList) {
         const std::wstring text = L"网络 · " + entry.label + L"（" + modelRulesetHint(entry) + L"）";
         SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-        g_gameEngineItems.emplace_back(EngineChoice::MctsNn, entry.enginePath);
+        g_gameEngineItems.push_back(
+            EngineMenuItem{EngineChoice::MctsNn, entry.enginePath, ProbMode::V4});
         if (g_engineChoice == EngineChoice::MctsNn && g_nnModelPath == entry.enginePath) {
             picked = static_cast<int>(g_gameEngineItems.size()) - 1;
+        }
+    }
+    if (g_engineChoice == EngineChoice::Prob) {
+        for (std::size_t i = 0; i < g_gameEngineItems.size(); ++i) {
+            if (g_gameEngineItems[i].choice == EngineChoice::Prob &&
+                g_gameEngineItems[i].probMode == g_probMode) {
+                picked = static_cast<int>(i);
+                break;
+            }
         }
     }
     SendMessageW(g_gameEngineBox, CB_SETCURSEL, picked, 0);
@@ -4783,7 +5158,7 @@ void openGameDialog() {
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_GAME_UNIT)),
                                     g_instance, nullptr);
     SendMessageW(g_gameUnitBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
-    SendMessageW(g_gameUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"计算量：visits/步"));
+    SendMessageW(g_gameUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"搜索量：每步"));
     SendMessageW(g_gameUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"时间：s/步"));
     SendMessageW(g_gameUnitBox, CB_SETCURSEL, g_gameBudget == SideBudget::TimeMs ? 1 : 0, 0);
     {
@@ -4861,7 +5236,7 @@ HWND g_aiAnalysisRadio = nullptr;
 HWND g_aiGenmoveRadio = nullptr;
 HWND g_aiFromHereCheck = nullptr;
 // Parallel to each combo box's entries: entry 0 is plain MCTS, then one per model.
-std::vector<std::pair<EngineChoice, std::string>> g_aiEngineItems[2];
+std::vector<EngineMenuItem> g_aiEngineItems[2];
 // Remembered between openings: a second game usually wants the same two engines.
 SidePlan g_aiPlan[2];
 bool g_aiPlanValid = false;
@@ -4871,6 +5246,11 @@ SidePlan defaultSidePlan() {
     SidePlan plan;
     plan.visits = std::max(1, g_playVisits);
     plan.timeMs = 1000;
+    if (g_engineChoice == EngineChoice::Prob) {
+        plan.choice = EngineChoice::Prob;
+        plan.probMode = g_probMode;
+        return plan;
+    }
     std::string model = g_nnModelPath;
     if (model.empty() && !g_modelList.empty()) model = g_modelList.front().enginePath;
     if (!model.empty()) {
@@ -4927,8 +5307,9 @@ void acceptAiGameDialog() {
         int index = static_cast<int>(SendMessageW(g_aiEngineBox[i], CB_GETCURSEL, 0, 0));
         if (index < 0 || index >= static_cast<int>(g_aiEngineItems[i].size())) index = 0;
         const auto& item = g_aiEngineItems[i][static_cast<std::size_t>(index)];
-        plans[i].choice = item.first;
-        plans[i].model = item.second;
+        plans[i].choice = item.choice;
+        plans[i].model = item.model;
+        plans[i].probMode = item.probMode;
         wchar_t buffer[32]{};
         GetWindowTextW(g_aiBudgetBox[i], buffer, 32);
         wchar_t* end = nullptr;
@@ -5029,14 +5410,25 @@ void fillAiEngineBox(int side, const SidePlan& plan) {
     HWND box = g_aiEngineBox[side];
     SendMessageW(box, CB_RESETCONTENT, 0, 0);
     g_aiEngineItems[side].clear();
-    SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
-    g_aiEngineItems[side].emplace_back(EngineChoice::Mcts, std::string());
     int picked = 0;
+    SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
+    g_aiEngineItems[side].push_back(
+        EngineMenuItem{EngineChoice::Mcts, std::string(), ProbMode::V4});
+    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E};
+    for (ProbMode mode : probModes) {
+        const std::wstring text = L"传统 · " + probModeLabel(mode);
+        SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        g_aiEngineItems[side].push_back(EngineMenuItem{EngineChoice::Prob, std::string(), mode});
+        if (plan.choice == EngineChoice::Prob && plan.probMode == mode) {
+            picked = static_cast<int>(g_aiEngineItems[side].size()) - 1;
+        }
+    }
     if (g_modelList.empty()) scanModels();
     for (const ModelEntry& entry : g_modelList) {
         const std::wstring text = L"网络 · " + entry.label + L"（" + modelRulesetHint(entry) + L"）";
         SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-        g_aiEngineItems[side].emplace_back(EngineChoice::MctsNn, entry.enginePath);
+        g_aiEngineItems[side].push_back(
+            EngineMenuItem{EngineChoice::MctsNn, entry.enginePath, ProbMode::V4});
         if (plan.choice == EngineChoice::MctsNn && plan.model == entry.enginePath) {
             picked = static_cast<int>(g_aiEngineItems[side].size()) - 1;
         }
@@ -5112,7 +5504,7 @@ void openAiGameDialog() {
             g_instance, nullptr);
         SendMessageW(g_aiUnitBox[side], WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
         SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(L"计算量：visits/步"));
+                     reinterpret_cast<LPARAM>(L"搜索量：每步"));
         SendMessageW(g_aiUnitBox[side], CB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(L"时间：s/步"));
 
@@ -5234,8 +5626,9 @@ void acceptAutoDialog() {
     int from = std::min(readInt(g_autoFromBox, 0), last);
     int to = std::min(readInt(g_autoToBox, last), last);
     if (to < from) std::swap(from, to);
-    const AutoBudget budget =
+    AutoBudget budget =
         autoBudgetAt(static_cast<int>(SendMessageW(g_autoUnitBox, CB_GETCURSEL, 0, 0)));
+    if (searchDisplay() && budget == AutoBudget::TopVisits) budget = AutoBudget::Visits;
     int value = readInt(g_autoValueBox, autoBudgetValue(budget));
     value = budget == AutoBudget::TimeMs ? std::clamp(value, 1, kMaxTimeSec)
                                          : std::clamp(value, 1, 50000000);
@@ -5356,10 +5749,17 @@ void openAutoAnalysisDialog() {
                                     g_instance, nullptr);
     SendMessageW(g_autoUnitBox, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontUi), TRUE);
     SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"分析量：visits/点"));
+                 reinterpret_cast<LPARAM>(L"分析量：每点"));
     SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"时间：s/点"));
-    SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"一选分析量：visits/点"));
+    // A traditional search has no per-move visit shares, so "until the first
+    // candidate has N" has nothing to measure.  The option is absent, not a
+    // disabled row that would suggest the engine could answer it.
+    const bool topVisits = !searchDisplay();
+    if (topVisits) {
+        SendMessageW(g_autoUnitBox, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(L"一选分析量：每点"));
+    }
+    if (!topVisits && g_autoUnit == AutoBudget::TopVisits) g_autoUnit = AutoBudget::Visits;
     SendMessageW(g_autoUnitBox, CB_SETCURSEL,
                  g_autoUnit == AutoBudget::TimeMs ? 1 : (g_autoUnit == AutoBudget::TopVisits ? 2 : 0),
                  0);
@@ -5442,7 +5842,7 @@ void handleClick(POINT point) {
     }
     // The chart: a click on a point jumps to that move.  It is the only place the
     // whole game can be reached in one click.
-    if (layout.analysisPanel && contains(layout.left, point)) {
+    if (!searchDisplay() && layout.analysisPanel && contains(layout.left, point)) {
         int target = -1;
         if (chartNodeAt(point, &target)) goToNode(target);
         return;
@@ -5660,20 +6060,36 @@ void showGuide() {
     text += L"计分：单格分 = sgn(附近红子最大数字 − 附近黑子最大数字)，"
             L"“附近”指曼哈顿距离 ≤1 的格子（含该格自身）。\n";
     text += L"局面分 = 81 个格子分之和 + A值。局面分 >0 红胜，<0 黑胜，=0 平局。\n\n";
+    text += L"传统引擎（V0 / V4 / V4-E）\n\n";
+    text += L"· 引擎 → 传统引擎 的三个模式共用同一个程序 shuyi_prob_engine.exe：\n";
+    text += L"  V0 = P + 0.55H + A；V4 = V0 + 6J；V4-E = V4 的 J 项只在开局保留，"
+            L"按 1 - clamp((手数-14)/8, 0, 1) 递减。J 是严格高低数字阵型的协同分。\n";
+    text += L"· 这是一个深度优先的 alpha-beta 搜索，不是 MCTS。它只发布：最优点、主变、"
+            L"搜索量（节点）、搜索层数、分值、用时；没有胜率、没有目差、没有每个点的价值，"
+            L"也没有候选列表。左侧面板因此只画这几项，棋盘只标最优点，棋谱行不画评估色块，"
+            L"也不画走势图。\n";
+    text += L"· 这里的“搜索量”是节点数：分析量填 512 就是这次搜索最多约 512 个节点；"
+            L"时间预算到点由窗口发 stop。它不保存搜索树（capabilities 里的 stateless=1），"
+            L"所以自动分析不能靠“继续同一棵树”来扩展一个点，每个点都是一次独立搜索。\n";
+    text += L"· 分值从行棋方看，已经包含 A值；A值仍然可用，改 A值会重建搜索。\n";
+    text += L"· 引擎菜单里的 V0 / V4 / V4-E 是单选，选中即启动或重启传统引擎；"
+            L"选 MCTS 会切回原来的 MCTS 引擎。传统引擎不会替换 MCTS，MCTS 也不会被它替换。\n";
+    text += L"· 新建人机对局和新建 AI 对局里，传统引擎的三种模式各是一行；"
+            L"对局方式、每步预算、执红执黑都与 MCTS 相同。\n\n";
     text += L"操作\n\n";
     text += L"· 数字键 1–9：选择落子的数字（也可以点下方棋子）。\n";
     text += L"· 点击棋盘：落子。没有对局时两边都由你落，电脑不会自己走。\n";
-    text += L"· 对局 → 新建人机对局：选引擎、每步预算（时间 s/步 或 visits/步）、你执红还是执黑、"
+    text += L"· 对局 → 新建人机对局：选引擎、每步预算（时间 s/步 或 搜索量/步）、你执红还是执黑、"
             L"对局方式（分析模式 / genmove）、是否从当前局面开始。分析模式下机器的每一手先跑一次"
             L"搜索，数字进棋谱；genmove 只要着法，那个局面的棋谱里就没有数字。对局中只有轮到你时"
             L"才能落子；左侧面板不画，但当前分值（局面分 + A值）画在底部栏。\n";
     text += L"· 对局 → 新建 AI 对局：两台引擎自己下完整盘棋，不用你动手。红黑两侧各选引擎和模型、"
-            L"各自的每步预算（时间 s/步 或 visits/步），再选分析模式或 genmove。"
-            L"两个模型始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示，"
-            L"鼠标停在标记上照样能看那一手之后的主变。\n";
-    text += L"· 分析 → 自动分析：给一个手数范围和预算（分析量 visits/点——这个局面一共收到这么多"
-            L"访问，带过来的算在里面，够了就直接下一步；时间 s/点；一选分析量 visits/点——算到第一"
-            L"推荐拿到这么多访问为止），窗口从起始手一路算到结束手，每一步都接着上一步的搜索树。"
+            L"各自的每步预算（时间 s/步 或 搜索量/步），再选分析模式或 genmove。"
+            L"两个引擎始终在两个独立进程里。对局中面板、标记和棋谱色块都照常显示，"
+            L"鼠标停在标记上照样能看那一手之后的主变；传统引擎仍然是只显示搜索字段的面板。\n";
+    text += L"· 分析 → 自动分析：给一个手数范围和预算（分析量/点——MCTS 是访问数，传统引擎是节点数；"
+            L"时间 s/点；一选分析量/点——算到第一推荐拿到这么多为止），窗口从起始手一路算到结束手。"
+            L"MCTS 每一步都接着上一步的搜索树；传统引擎不保存树，每个点是一次独立搜索。"
             L"改变局面的操作会停下它（落子、翻棋谱、换引擎或规则、新开一局、调 A值）；滚动棋谱"
             L"列表、打开菜单或对话框不会。\n";
     text += L"· 对局 → 认输 / 结束对局：认输判你负（AI 对局里没有认输），结束对局按当前局面判胜负。"
@@ -5697,20 +6113,21 @@ void showGuide() {
     text += L"· 左侧面板是分析的产物，右侧是棋谱：每一着一行，换个走法会在那一手下面缩进出一段变着"
             L"（行首的 ⌞ 紧贴这一行的手数，上端停在分叉那一行的下面），实际走的下一手排在变着之后；"
             L"回到旧行时原来的分析还在。人机对局中左侧不显示，局面上的分析标记也不画——"
-            L"那些数字就是建议；两台引擎对下时没人可建议，面板和标记照常显示。\n";
+            L"那些数字就是建议；两台引擎对下时没人可建议，面板和标记照常显示。"
+            L"传统引擎按上一节只显示最优点、主变、搜索量、层数和分值，不显示下面这些 MCTS 字段。\n";
     text += L"· 人机对局中棋谱每行的评估色块也不显示；对局一结束，面板、标记和色块一起回来，"
             L"整盘的分析都在：AI 每一步的搜索就是那个局面的分析，落子后又顺着同一棵搜索树"
             L"接着算你在想的这个局面，所以两边都不白算。\n";
-    text += L"· 左侧走势折线画整盘棋：实线走主干（每处分叉优先左侧），只在当前点的分叉处另画一支"
+    text += L"· 左侧走势折线画整盘棋（传统引擎不画）：实线走主干（每处分叉优先左侧），只在当前点的分叉处另画一支"
             L"虚线变着；青色是胜率、金色是目差，目差在右边有刻度。当前这一步用一条浅灰竖线标出，"
             L"点图上任何一个点就跳到那一步。\n";
     text += L"· 终局时棋盘上不盖任何东西：左侧第一行是灰色的“终局”，下面写“谁胜”和最终分值，"
             L"胜率横条整条是赢家的颜色。\n";
-    text += L"· 棋盘上每个分析标记：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
+    text += L"· 棋盘上每个分析标记（传统引擎只画最优点）：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
             L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。\n";
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
             L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
-            L"只有棋盘上画出来的标记能这样预览。\n";
+            L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。\n";
     text += L"· 最后一步是深色圆角圈、外面一圈浅色，红子黑子都看得清；分析模式下棋盘还会用同色同形的"
             L"轮廓线标出棋谱接下来走的那一手（粗线），这一局面其他的变着用细线。\n";
     text += L"· 走势图钉在面板底部，最宽和面板一样、最高不超过宽，是一块方的或扁的图；上面有几行内容"
@@ -5719,7 +6136,7 @@ void showGuide() {
             L"的一方看）。涨 5 个百分点以上是蓝、差不多是绿；掉 20 个百分点是红、掉 40 个是紫，中间"
             L"过渡。目差是另一把尺子：掉 5 分是红、10 分是紫；两把尺子取更差的那个，胜率没动而分值"
             L"掉了 5 分照样是红。\n";
-    text += L"· 分析 → ownership 有三项。当前：这一步盘面自己算出来的归属（每格按它和上下左右四格"
+    text += L"· 分析 → ownership 有三项（传统引擎下这三项不可用）。当前：这一步盘面自己算出来的归属（每格按它和上下左右四格"
             L"里红黑各自的最大数字定），不用引擎，81 格之和就是盘面的原始分差（A值之前）。预测："
             L"引擎算出的终局归属，需要 gen_022 之后带三分类头的模型，打开时向引擎要一次这个局面的"
             L"归属。它是搜索结果：每个搜到的节点都留一张图，发布的是按每条边访问次数加权平均下来的"
@@ -5796,6 +6213,7 @@ void createMenuBar(HWND hwnd) {
     HMENU analyse = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
     HMENU model = CreatePopupMenu();
+    HMENU prob = CreatePopupMenu();
 
     AppendMenuW(file, MF_STRING, ID_NEW_GAME, L"新棋谱（清空）");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
@@ -5828,6 +6246,11 @@ void createMenuBar(HWND hwnd) {
     // One entry per discovered model, filled in by populateModelMenu().
     AppendMenuW(engine, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(model), L"MCTS + 网络(&N)");
     g_modelMenuPosition = GetMenuItemCount(engine) - 1;
+    AppendMenuW(prob, MF_STRING, ID_PROB_V0, L"V0");
+    AppendMenuW(prob, MF_STRING, ID_PROB_V4, L"V4");
+    AppendMenuW(prob, MF_STRING, ID_PROB_V4E, L"V4-E");
+    AppendMenuW(engine, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(prob), L"传统引擎(&P)");
+    g_probMenuPosition = GetMenuItemCount(engine) - 1;
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(engine, MF_STRING, ID_ENGINE_PICK, L"选择引擎程序…");
     AppendMenuW(engine, MF_STRING, ID_ENGINE_AUTO, L"自动探测引擎");
@@ -5853,6 +6276,7 @@ void createMenuBar(HWND hwnd) {
     g_rulesetMenu = rulesetMenu;
     g_engineMenu = engine;
     g_modelMenu = model;
+    g_probMenu = prob;
     scanModels();
     populateModelMenu();
     syncGameMenu();
@@ -6075,6 +6499,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_ENGINE_OFF: setEngineChoice(EngineChoice::Off); return 0;
         case ID_ENGINE_MCTS: setEngineChoice(EngineChoice::Mcts); return 0;
         case ID_ENGINE_MCTS_NN: setEngineChoice(EngineChoice::MctsNn); return 0;
+        case ID_PROB_V0: setProbMode(ProbMode::V0); return 0;
+        case ID_PROB_V4: setProbMode(ProbMode::V4); return 0;
+        case ID_PROB_V4E: setProbMode(ProbMode::V4E); return 0;
         case ID_ENGINE_PICK: pickEngineProgram(); return 0;
         case ID_ENGINE_AUTO: useAutoEngine(); return 0;
         case ID_ENGINE_INFO: showEngineInfo(); return 0;

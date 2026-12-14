@@ -12,7 +12,7 @@
 # shuyi record v2
 ruleset classic
 moves e5:1 f4:3 d4:1 (c3:2 ) e6:3
-#node e5:1/f4:3 wr 0.5800 visits 5000 proven 0 nodes 9000 ms 900 best d4:1 score 2.5000 backend cuda
+#node e5:1/f4:3 wr 0.5800 visits 5000 proven 0 nodes 9000 depth 5 ms 900 best d4:1 score 2.5000 backend cuda
 #cell e5:1/f4:3 d4:1 0.5800 5000 0 1 2.5000 d4:1,c3:2
 #cand e5:1/f4:3 d4:1 0.5800 5000 2.5000
 ```
@@ -66,21 +66,32 @@ moves a4:2 b2:5 (c3:1 ) d4:7
 ## `#node`：一个局面的分析
 
 ```
-#node <path> wr <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|-> [backend <name>]
+#node <path> [wr <f>] visits <i> proven <0|1> nodes <i> depth <i> ms <i>
+      best <move|-> score <f|-> [backend <name>]
+      [engine <name>] [mode <name>] [turn <red|black>] [pv <move>,...]
 ```
 
 键值对，顺序随意，未知的键跳过（给以后的版本留余地）；键和值各占一个空格分隔的字段。
 
 | 键 | 类型 | 含义 |
 |---|---|---|
-| `wr` | 0~1 的小数 | 胜率，**行棋方视角**。4 位小数 |
-| `visits` | 整数 | 这次搜索在这个局面的根访问数 |
+| `wr` | 0~1 的小数 | 胜率，**行棋方视角**。4 位小数。传统引擎不发布胜率，这一项省略，不能把默认 0.5 写成引擎的答案 |
+| `visits` | 整数 | 这次搜索在这个局面的根访问数（传统引擎是节点数） |
 | `proven` | `0` / `1` | 这个局面已被精确解出（残局求解），`wr` / `score` 是精确值而不是采样 |
 | `nodes` | 整数 | 这次搜索展开的节点数（协议里的 `nodes`） |
+| `depth` | 整数 | 这次搜索完成的层数（协议里的 `depth`） |
 | `ms` | 整数 | 这次搜索花掉的墙钟毫秒（协议里的 `elapsed_ms`） |
 | `best` | 着法或 `-` | 引擎选的那一手；空局面或无法给出时是 `-` |
 | `score` | 小数或 `-` | 预期终局分（含 A值），行棋方视角；`-` 表示引擎没有分数来源 |
 | `backend` | 字符串 | `cpu` / `cuda`。缺省为空 |
+| `engine` | 字符串 | 产生这份分析的引擎（如 `mcts_nn`、`shuyi_prob`）。旧文件没有这一项 |
+| `mode` | 字符串 | 传统引擎的模式（`v0` / `v4` / `v4e`）。MCTS 没有这一项 |
+| `turn` | `red` / `black` | 这份分析的行棋方。旧文件没有这一项 |
+| `pv` | 逗号分隔的着法 | 主变；传统引擎的面板靠它显示“主变”一栏 |
+
+`wr` 是**可选**的，因为深度优先搜索没有胜率。`engine=shuyi_prob` 的 `#node` 不写 `wr`，也不写
+`#cell` / `#cand`；载入后界面按搜索面板显示，而不是按胜率面板显示。旧程序读到缺 `wr` 的
+`#node` 仍会把它当成一份分析（`valid`），只是那些它自己算的胜率字段保持默认，不会显示。
 
 `ms` 是**那一次搜索**的时间。搜索树在暂停后还在，恢复时 `visits` 是接着算的，所以用
 `visits / ms` 求速度在恢复后的头几张快照上会得出荒唐的数；界面不这么算，它用同一次搜索两张

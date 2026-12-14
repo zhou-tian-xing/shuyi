@@ -48,6 +48,9 @@ struct EngineAnalysisView {
     std::string kind;
     std::string turn;
     std::string nn;
+    // The engine's own mode name (`v0`, `v4`, `v4e` for the traditional engine).
+    // Empty when the engine has no mode switch.
+    std::string mode;
     Move best{};
     int depth = 0;
     long long nodes = 0;

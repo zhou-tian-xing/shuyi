@@ -183,6 +183,7 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
     view.turn = stringOf(root, "turn");
     view.backend = stringOf(root, "backend");
     view.nn = stringOf(root, "nn");
+    view.mode = stringOf(root, "mode");
     view.visits = intOf(root, "visits");
     // Effort can exceed an int on a long run, and the panel reports it as a rate.
     view.nodes = static_cast<long long>(std::llround(doubleOf(root, "nodes")));

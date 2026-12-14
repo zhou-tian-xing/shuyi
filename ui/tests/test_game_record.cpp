@@ -118,8 +118,13 @@ void testSaveLoad() {
     EngineAnalysisView view = evaluated(0.62, 1.5);
     view.visits = 1200;
     view.nodes = 2400000;
+    view.depth = 5;
     view.elapsedMs = 950;
     view.backend = "cuda";
+    view.kind = "mcts_nn";
+    view.mode.clear();
+    view.turn = "red";
+    view.pv = "b2:5,c3:4";
     view.best = moveAt("b2-5");
     CellAnalysisView cell;
     cell.move = moveAt("b2-5");
@@ -180,6 +185,10 @@ void testSaveLoad() {
     check(back.valid, "the analysis survives");
     check(back.visits == 1200 && back.nodes == 2400000 && back.elapsedMs == 950,
           "effort survives");
+    check(back.depth == 5, "depth survives");
+    check(back.kind == "mcts_nn" && back.mode.empty() && back.turn == "red" &&
+              back.pv == "b2:5,c3:4",
+          "the engine, its mode, the turn and the line survive");
     check(std::fabs(back.winrate - 0.62) < 1e-9 && back.hasScore &&
               std::fabs(back.averageScore - 1.5) < 1e-9,
           "the verdict survives");
@@ -395,6 +404,43 @@ void testPlayers() {
     check(half.redName().empty() && half.blackName().empty(), "loading forgets the old names");
 }
 
+// A traditional search has no win rate.  Saving it must not turn the view's
+// default 0.5 into a number the engine never sent, while the fields it did send
+// (best, line, depth, mode) have to survive a round trip.
+void testSaveSearchOnlyAnalysis() {
+    GameRecord record;
+    const int first = record.play(0, moveAt("a4-2"));
+    EngineAnalysisView view = evaluated(0.5, 1.0);
+    view.kind = "shuyi_prob";
+    view.mode = "v4";
+    view.turn = "black";
+    view.depth = 4;
+    view.visits = 1500;
+    view.nodes = 1500;
+    view.elapsedMs = 18;
+    view.pv = "b2:5,c3:4";
+    view.best = moveAt("b2-5");
+    record.setAnalysis(first, view);
+
+    const std::string text = record.save(Ruleset::NoPass);
+    check(text.find("#node a4:2 wr ") == std::string::npos,
+          "a search-only analysis does not write a win rate it never had");
+    check(text.find("engine shuyi_prob") != std::string::npos, "the engine name is saved");
+    check(text.find("mode v4") != std::string::npos, "the traditional mode is saved");
+    check(text.find("depth 4") != std::string::npos, "the search depth is saved");
+    check(text.find("pv b2:5,c3:4") != std::string::npos, "the principal variation is saved");
+
+    GameRecord loaded;
+    Ruleset ruleset = Ruleset::NoPass;
+    std::string error;
+    check(loaded.load(text, &ruleset, &error), "a search-only record loads back");
+    const EngineAnalysisView& back = loaded.node(loaded.childrenOf(loaded.root()).front()).analysis;
+    check(back.valid && back.kind == "shuyi_prob" && back.mode == "v4" && back.depth == 4,
+          "the search-only analysis keeps its engine and depth");
+    check(back.pv == "b2:5,c3:4" && back.best == moveAt("b2-5"),
+          "the line and best move keep the search panel populated");
+}
+
 } // namespace
 
 int main() {
@@ -412,6 +458,7 @@ int main() {
     testErase();
     step("save/load");
     testSaveLoad();
+    testSaveSearchOnlyAnalysis();
     step("passes");
     testPasses();
     step("move verdict");

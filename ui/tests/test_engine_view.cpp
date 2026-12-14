@@ -332,6 +332,28 @@ void testHoverOwnership() {
     check(!plain.hasHoverOwnership, "and carries no map");
 }
 
+void testSearchOnlyAnalysis() {
+    // A traditional alpha-beta search publishes best/PV/nodes/depth/score and
+    // nothing else.  The parser must keep those fields and must not turn the
+    // missing MCTS data into a zero-valued candidate or cell.
+    const char* payload =
+        R"({"engine":"shuyi_prob","mode":"v4","turn":"red","backend":"cpu",)"
+        R"("visits":1500,"nodes":1500,"depth":4,"proven":false,"has_score":true,)"
+        R"("score":1.636,"best":"b2:9","elapsed_ms":18,)"
+        R"("pv":["b2:9","f4:1","g3:2","d3:1"]})";
+    EngineAnalysisView view;
+    std::string error;
+    check(parseAnalysis(payload, view, &error), "search-only info parses");
+    check(view.valid && view.best.cell == sq("b2") && view.best.number == 9, "best move");
+    check(view.mode == "v4", "engine mode");
+    check(view.nodes == 1500 && view.visits == 1500, "search amount");
+    check(view.depth == 4, "search depth");
+    check(view.hasScore && view.averageScore == 1.636, "search score");
+    check(view.pv == "b2:9,f4:1,g3:2,d3:1", "principal variation");
+    check(view.candidates.empty(), "no invented candidate rows");
+    check(rankAnalysisCells(view, Position{}).empty(), "no invented board cells");
+}
+
 void testBrokenInput() {    EngineAnalysisView view;
     std::string error;
     check(!parseAnalysis("{\"engine\":", view, &error), "truncated JSON must fail");
@@ -361,6 +383,7 @@ int main() {
     testAnalysisReplaces();
     testOwnership();
     testHoverOwnership();
+    testSearchOnlyAnalysis();
     testBrokenInput();
     testMoveTokens();
     if (failures == 0) std::printf("engine view tests passed\n");

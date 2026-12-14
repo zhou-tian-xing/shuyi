@@ -293,14 +293,21 @@ void GameRecord::writeAnalysis(std::string& out, int node, const std::string& pa
     if (view.valid) {
         out += "#node ";
         out += path;
-        out += " wr ";
-        out += fixed(view.winrate, 4);
+        // A traditional search never published a win rate, so the file must not
+        // write the view's 0.5 default as if it had.  `wr` is optional on read.
+        const bool hasWinrate = view.kind != "shuyi_prob";
+        if (hasWinrate) {
+            out += " wr ";
+            out += fixed(view.winrate, 4);
+        }
         out += " visits ";
         out += std::to_string(view.visits);
         out += " proven ";
         out += view.proven ? "1" : "0";
         out += " nodes ";
         out += std::to_string(view.nodes);
+        out += " depth ";
+        out += std::to_string(view.depth);
         out += " ms ";
         out += std::to_string(view.elapsedMs);
         out += " best ";
@@ -310,6 +317,26 @@ void GameRecord::writeAnalysis(std::string& out, int node, const std::string& pa
         if (!view.backend.empty()) {
             out += " backend ";
             out += view.backend;
+        }
+        // The engine's identity and its own mode, so a record re-opened later is
+        // still drawn the way that engine's numbers can be drawn (a traditional
+        // search has no win-rate curve to show).  Additive: an older reader
+        // ignores keys it does not know.
+        if (!view.kind.empty()) {
+            out += " engine ";
+            out += view.kind;
+        }
+        if (!view.mode.empty()) {
+            out += " mode ";
+            out += view.mode;
+        }
+        if (!view.turn.empty()) {
+            out += " turn ";
+            out += view.turn;
+        }
+        if (!view.pv.empty()) {
+            out += " pv ";
+            out += view.pv;
         }
         out += '\n';
         for (int cell = 0; cell < kCells; ++cell) {
@@ -581,6 +608,10 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
             view.proven = value == "1";
         } else if (key == "nodes") {
             if (!parseInteger(value, &view.nodes)) return fail("bad node count: " + value);
+        } else if (key == "depth") {
+            long long depth = 0;
+            if (!parseInteger(value, &depth)) return fail("bad depth: " + value);
+            view.depth = static_cast<int>(std::clamp<long long>(depth, 0, 1LL << 20));
         } else if (key == "ms") {
             if (!parseInteger(value, &view.elapsedMs)) return fail("bad elapsed time: " + value);
         } else if (key == "best") {
@@ -599,6 +630,14 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
             }
         } else if (key == "backend") {
             view.backend = value;
+        } else if (key == "engine") {
+            view.kind = value;
+        } else if (key == "mode") {
+            view.mode = value;
+        } else if (key == "turn") {
+            view.turn = value;
+        } else if (key == "pv") {
+            view.pv = value;
         }
         // An unknown key is skipped: a newer writer may add fields.
     }
