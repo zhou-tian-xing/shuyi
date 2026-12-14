@@ -72,6 +72,19 @@ endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+# The protocol front end.  It is the same search as the tools, with the line
+# protocol of protocol/ENGINE_PROTOCOL.md in front of it, so the UI can use it
+# as a separate process.  It publishes only the search's own numbers: best
+# move, PV, nodes, depth and score.
+add_executable(shuyi_prob_engine src/protocol_main.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(shuyi_prob_engine PRIVATE shuyi_prob Threads::Threads)
+if(MSVC)
+    target_compile_options(shuyi_prob_engine PRIVATE /W4)
+else()
+    target_compile_options(shuyi_prob_engine PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(SHUYI_PROB_TOOLS)
     add_executable(prob_bench tools/prob_bench.cpp)
     target_link_libraries(prob_bench PRIVATE shuyi_prob)
@@ -107,4 +120,15 @@ if(SHUYI_PROB_TESTS)
     target_compile_definitions(shuyi_prob_tests PRIVATE
         SHUYI_PROB_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME shuyi_prob_tests COMMAND shuyi_prob_tests)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME shuyi_prob_engine_protocol
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/prob_engine_smoke.py
+                    $<TARGET_FILE:shuyi_prob_engine>)
+    endif()
 endif()
+
+install(TARGETS shuyi_prob_engine RUNTIME DESTINATION . COMPONENT prob)
+install(FILES README.md DESTINATION . COMPONENT prob)

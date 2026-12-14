@@ -51,6 +51,7 @@ cmake --build build -j 8
 
 | 可执行文件 | 用途 |
 | --- | --- |
+| `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e` |
 | `shuyi_prob_tests` | 估值、搜索、残局的单元测试（41 个测试，62837 条断言） |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
 | `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
@@ -79,6 +80,34 @@ cmake --build build -j 8
   --red v4 --black policy \
   --games 20 --time-ms 300 --opening-plies 4 --seed 20261214 \
   --out build/shuyi_prob/match.jsonl
+```
+
+## 作为主 UI 的引擎
+
+`shuyi_prob_engine` 是同一套搜索的行协议前端（`protocol/ENGINE_PROTOCOL.md`）：
+
+```bash
+cmake --build build/shuyi_prob --target shuyi_prob_engine
+# UI 的 引擎 → 传统引擎 → V0 / V4 / V4-E
+```
+
+它只发布深度优先搜索真正有的东西：
+
+```json
+{"engine":"shuyi_prob","mode":"v4","turn":"red","visits":1500,"nodes":1500,
+ "depth":4,"has_score":true,"score":1.636,"best":"b2:9","elapsed_ms":18,
+ "pv":["b2:9","f4:1","g3:2","d3:1"]}
+```
+
+没有 `winrate`、没有 `moves`、没有 `cells`。`capabilities` 明确写
+`display=search`，主 UI 因此显示“最优着法 / 主变 / 搜索量 / 层数 / 分值”的
+搜索面板，而不是空的 MCTS 面板；`modes=v0,v4,v4e` 让 UI 生成三个模式项，
+`stateless=1` 说明每次 `analyze` 都从头搜索，`visits` 是本次的节点上限。
+
+协议冒烟：
+
+```bash
+python shuyi_prob/tests/prob_engine_smoke.py build/shuyi_prob/shuyi_prob_engine.exe
 ```
 
 `prob_match` 的 `--red` / `--black` 接受：

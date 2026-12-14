@@ -62,7 +62,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `name` | `ShuyiEngine` | |
 | `version` | e.g. `0.3.0` | |
 | `list_commands` | space separated names | |
-| `capabilities` | `engine=shuyi_engine proto=2 cuda=0\|1 backend=cpu\|cuda rulesets=classic,blocking,nopass visits=1 stream=1 json=1 model=0\|1 a_input=0\|1 ownership=0\|1` | probe before choosing a binary |
+| `capabilities` | `engine=shuyi_engine proto=2 cuda=0\|1 backend=cpu\|cuda rulesets=classic,blocking,nopass visits=1 stream=1 json=1 model=0\|1 a_input=0\|1 ownership=0\|1` | probe before choosing a binary; optional keys `display=search`, `modes=…`, `mode=…`, `stateless=1` are described below |
 | `boardsize <n>` | empty | only 9 is accepted; anything else is an error |
 | `ruleset [classic\|blocking\|nopass]` | the active rule set | only before the first move; `nopass` is the product default |
 | `clear_board` | empty | resets the position and the tree |
@@ -73,6 +73,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `report` | `done visits=N` | the analysis the tree already holds for this position, published without a simulation; `visits=0` when it holds none |
 | `stop` | `stopped` | ends a running search; the tree is kept |
 | `set_engine <random\|mcts\|mcts_nn>` | the name | rebuilds the search, keeps the position |
+| `set_mode <name>` | the name | a mode of a traditional engine (`v0`, `v4`, `v4e` for `shuyi_prob`); unknown names are an error. Rebuilds the search, keeps the position |
 | `set_backend <cpu\|cuda\|auto>` | the backend actually used | `cuda` fails on a CPU build |
 | `set_model <path>` | the path, plus `(no A input: v3 model)` when the file predates A conditioning | validated and rule-set checked before use |
 | `set_visits <n>` | `n` or `off` | default budget only; does not touch the tree |
@@ -163,7 +164,8 @@ cannot be read); a front end must keep whatever numbers it already had.
 
 | Field | Meaning |
 |---|---|
-| `engine` | `random`, `mcts` or `mcts_nn` |
+| `engine` | `random`, `mcts`, `mcts_nn` or `shuyi_prob` |
+| `mode` | the traditional engine's own mode (`v0`, `v4`, `v4e`); absent for engines without one |
 | `turn` | side to move for this analysis (`red`/`black`); all values are from its point of view |
 | `backend` | which forward actually ran: `cpu` or `cuda` |
 | `nn` | network name, empty without one |
@@ -183,6 +185,44 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `hover` | the move `hover_ownership` answers for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
 | `hover_ownership` | the same 81 numbers for the position **after** `hover` (see below) |
 | `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score of the position, before the A term -- from the side to move, and over the moves the search kept rather than along the single line `score` reports |
+
+### Search-only engines
+
+`winrate`, `moves`, `cells`, `ownership` and `hover_ownership` are MCTS fields.
+A depth-first alpha-beta search has no tree and no per-cell value, so an engine may
+omit all of them.  It must then put `display=search` in `capabilities`, and its
+analysis carries exactly what it knows:
+
+```json
+{
+  "engine": "shuyi_prob",
+  "mode": "v4",
+  "turn": "red",
+  "backend": "cpu",
+  "visits": 1500,
+  "nodes": 1500,
+  "depth": 4,
+  "proven": false,
+  "has_score": true,
+  "score": 1.636,
+  "best": "b2:9",
+  "elapsed_ms": 18,
+  "pv": ["b2:9", "f4:1", "g3:2", "d3:1"]
+}
+```
+
+A front end must not derive a win rate from `score`, invent a candidate list from
+`pv`, or draw a cell for every legal move: those are different questions, and the
+engine did not answer them.  `display=search` is the signal to draw the search's
+own panel (best move, PV, nodes, depth, score) instead of an empty MCTS panel.
+`modes=` lists the modes `set_mode` accepts and `mode=` is the active one.
+
+A search-only engine may also report `stateless=1`: each `analyze` starts from
+nothing, so a `visits` budget is a cap for **that call**, not a total the position
+holds.  `report` then answers only for the last completed search on the current
+position, and `done visits=0` means there is no cached result.  A front end that
+extends an analysis by asking for a larger total must not assume the old nodes are
+still in a tree.
 
 `ownership` is a *search* result, like `winrate` and `score`, and it moves with the
 search: every node keeps the map its own evaluation produced, and the published

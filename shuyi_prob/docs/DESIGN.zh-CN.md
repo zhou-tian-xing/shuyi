@@ -506,3 +506,36 @@ ctest --test-dir build/shuyi_prob --output-on-failure
   V4-E 的差异都在噪声范围内。
 - 对 b6c96 的失败是实测结论，不应被 V4 对 V0 的胜利掩盖。
 - 概率模型是启发式近似，不是真实最优对弈下的终局分布；`P` 不是胜率。
+
+## 11. 协议前端与主 UI
+
+`shuyi_prob_engine` 把同一套 `Searcher` 包进行协议（`protocol/ENGINE_PROTOCOL.md`），
+不复制搜索、不复制估值：
+
+| 模式 | 配置 |
+| --- | --- |
+| `v0` | `EvalMode::Probability`, `gamma=0`, `synergyEarlyOnly=false` |
+| `v4` | `EvalMode::Probability`, `gamma=6`, `synergyEarlyOnly=false` |
+| `v4e` | `EvalMode::Probability`, `gamma=6`, `synergyEarlyOnly=true` |
+
+`set_mode` 重建评估参数；`set_a` 重建；`set_visits` 是本次搜索的节点上限；
+`set_time` 只在 `genmove` 且没有节点预算时生效。`report` 返回当前局面最近一次
+完成的搜索，没有则 `done visits=0`。引擎不保留树，`capabilities` 写
+`stateless=1`，所以每次 `analyze` 都是独立搜索。
+
+发布的 JSON 只有深度优先搜索真的有的字段：
+
+```json
+{"engine":"shuyi_prob","mode":"v4","turn":"red","backend":"cpu",
+ "visits":1500,"nodes":1500,"depth":4,"proven":false,"has_score":true,
+ "score":1.636,"best":"b2:9","elapsed_ms":18,
+ "pv":["b2:9","f4:1","g3:2","d3:1"]}
+```
+
+没有 `winrate`、`moves`、`cells`、`ownership`。`capabilities` 的
+`display=search` 是给前端的硬信号：主 UI 据此显示“最优着法 / 主变 / 搜索量 /
+层数 / 分值”的搜索面板，不画胜率、目差、候选列表、ownership 或走势图；
+棋盘只标最优点。棋谱的 `#node` 行同时保存 `engine` / `mode` / `turn` / `pv` /
+`depth`，传统引擎的分析不写 `wr`，重新打开时仍按搜索面板显示。
+
+这不是把 MCTS 面板“藏起来”：面板里根本没有那些数字，画出来就是前端自己造的。
