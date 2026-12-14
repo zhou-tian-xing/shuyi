@@ -2135,6 +2135,7 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     // `opts` is this group's copy: same run, but its own A.
     auto work = [&](Evaluator& ev, Options opts) {
         try {
+            ev.setA(opts.komi);
 #ifdef _OPENMP
             if (groups > 1) {
                 // The outer groups already provide the parallelism; give each one a
@@ -2201,7 +2202,6 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
                 std::cerr << "cannot load model for group " << g << ": " << error << "\n";
                 return 1;
             }
-            ev->setA(aForGroup(g));
             extra.push_back(std::move(ev));
         }
         std::vector<std::thread> workers;
