@@ -260,6 +260,19 @@ public:
                 }
             }
         }
+        if (!absolute && !nodesEmpty() && rootValid_ && rootKey_ == position.key()) {
+            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+                const Edge& edge = edges_[firstEdge_[root_] + i];
+                if (edge.child < 0 || edge.visits == 0 || !(edge.move == move)) continue;
+                // The search already answered this question: use the child's own
+                // map rather than a fresh guess, so a mark the board draws and the
+                // hover over it cannot tell two different stories.
+                expectedOwnership(edge.child, child, map);
+                for (float& value : map) value = -value;
+                out = map;
+                return true;
+            }
+        }
         if (!absolute) {
             if (!options_.nnOverride || !options_.nnOverride->ownership) return false;
             if (!options_.nnOverride->ownership(child, options_.aValue, map)) return false;
@@ -270,22 +283,84 @@ public:
         return true;
     }
 
-    // The per-cell ownership map the analysis publishes for `position`.  Kept for
-    // the position it was computed for: `report` runs on every navigation step,
-    // and on a CPU build the extra forward is far from free.  Deliberately off the
-    // search's path -- the search never ranks a move by ownership -- so a front
-    // end that does not draw it pays nothing.
+    // What the search believes the board will look like at the end: the average
+    // that turns the children's values into the number in 目差, applied to who owns
+    // each cell.  A node averages its children, each child's map read in this
+    // node's frame (-x: the child's prediction is made from the other side to move)
+    // and weighted by the visits that went through the edge.  A node with no
+    // searched child answers with its own network map, or with the board when the
+    // game is over -- so a solved subtree, which holds nothing but terminal leaves,
+    // publishes the exact final board, and a move nobody searched publishes the
+    // network's guess.  The weights are the visits, so the map follows them.
+    void expectedOwnership(int node, const Position& position,
+                           std::array<float, kCells>& out) const {
+        if (terminal_[node] || position.gameOver()) {
+            const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
+            for (int cell = 0; cell < kCells; ++cell) {
+                out[cell] = static_cast<float>(position.scoreCell(cell)) * sign;
+            }
+            return;
+        }
+        std::array<double, kCells> sum{};
+        double weight = 0.0;
+        for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
+            const Edge& edge = edges_[firstEdge_[node] + i];
+            if (edge.child < 0 || edge.visits == 0) continue;
+            Position child = position;
+            if (!child.play(edge.move)) continue;
+            std::array<float, kCells> map{};
+            expectedOwnership(edge.child, child, map);
+            const double visits = edge.visits;
+            for (int cell = 0; cell < kCells; ++cell) sum[cell] -= visits * map[cell];
+            weight += visits;
+        }
+        if (weight > 0.0) {
+            for (int cell = 0; cell < kCells; ++cell) {
+                out[cell] = static_cast<float>(sum[cell] / weight);
+            }
+            return;
+        }
+        if (nodeOwnershipValid_[node]) {
+            const float* stored = nodeOwnership_.data() + static_cast<std::size_t>(node) * kCells;
+            std::copy(stored, stored + kCells, out.begin());
+            return;
+        }
+        // Never evaluated, and nothing under it was either: ask the network about
+        // this position.  Rare enough (a proven node the search stopped at, or a
+        // model that keeps the head off the evaluation path) to pay a forward.
+        if (options_.nnOverride && options_.nnOverride->ownership &&
+            options_.nnOverride->ownership(position, options_.aValue, out)) {
+            return;
+        }
+        out.fill(0.0f);
+    }
+
+    // The per-cell ownership map the analysis publishes for `position`: the
+    // search's answer when there is a tree rooted here, the network's own guess
+    // otherwise.  Kept for the position *and* the visits it was computed at -- the
+    // map has to move with the search, and a fixed answer for a changing tree is
+    // what made this row disagree with 目差 in the first place.
     void ensureOwnership(const Position& position) const {
         if (!reportOwnership_) return;
-        if (ownershipValid_ && ownershipKey_ == position.key()) return;
+        const std::uint64_t key = position.key();
+        const bool rooted = !nodesEmpty() && rootValid_ && rootKey_ == key;
+        const std::uint32_t spent = rooted ? visits_[root_] : 0;
+        if (ownershipValid_ && ownershipKey_ == key && ownershipVisits_ == spent) return;
         ownershipValid_ = false;
-        ownershipKey_ = position.key();
+        ownershipKey_ = key;
+        ownershipVisits_ = spent;
         if (!canReportOwnership()) return;
-        // A finished game is already solved: the board says who owns what, and
-        // asking the network about it would be a prediction of a fact.
+        if (rooted && spent > 0 && edgeCount_[root_] > 0) {
+            expectedOwnership(root_, position, ownershipMap_);
+            ownershipValid_ = true;
+            return;
+        }
+        // No search: a finished game is still solved -- the board says who owns
+        // what, and in the frame the map is published in, from the side to move.
         if (position.gameOver()) {
+            const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
             for (int cell = 0; cell < kCells; ++cell) {
-                ownershipMap_[cell] = static_cast<float>(position.scoreCell(cell));
+                ownershipMap_[cell] = static_cast<float>(position.scoreCell(cell)) * sign;
             }
             ownershipValid_ = true;
             return;
@@ -359,6 +434,7 @@ public:
             // is still the answer: re-solving it would be the work this branch
             // exists to avoid.
             Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot();
+            ensureOwnership(position);
             attachOwnership(held, position.key());
             if (request.onUpdate) request.onUpdate(held);
             return held;
@@ -411,6 +487,10 @@ public:
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count() >=
                 reportInterval) {
                 lastReport = now;
+                // The map is a search result like the win rate, so it is refreshed
+                // with it: a front end drawing "predicted ownership" during an
+                // analysis watches the regions firm up with the visits.
+                ensureOwnership(position);
                 if (request.onUpdate) request.onUpdate(snapshot());
             }
             if (timeLimit > 0 &&
@@ -419,6 +499,7 @@ public:
             }
         } while (true);
 
+        ensureOwnership(position);
         proveBestMoves(position, true);
         // The search ran and could not finish the proof (or could not make the
         // margin exact).  With one more ply left, the tree is a sampling tool and
@@ -475,6 +556,10 @@ private:
         provenScore_.push_back(0.0);
         scoreExact_.push_back(0);
         symmetry_.push_back(symmetry ? symmetry : 1);
+        // 324 bytes a node, and only for a model that can answer at all: a headless
+        // model pays nothing for a field nothing will read.
+        if (canReportOwnership()) nodeOwnership_.resize(nodeOwnership_.size() + kCells, 0.0f);
+        nodeOwnershipValid_.push_back(0);
         return index;
     }
 
@@ -494,6 +579,8 @@ private:
         provenScore_.clear();
         scoreExact_.clear();
         symmetry_.clear();
+        nodeOwnership_.clear();
+        nodeOwnershipValid_.clear();
         edges_.clear();
         root_ = newNode(-1, Move{}, false);
         rootKey_ = 0;
@@ -578,13 +665,16 @@ private:
                                            double* valueOut, bool* hasValue,
                                            double* scoreOut = nullptr,
                                            bool* hasScore = nullptr,
-                                           bool* complete = nullptr) const {
+                                           bool* complete = nullptr,
+                                           std::array<float, kCells>* ownershipOut = nullptr,
+                                           bool* hasOwnershipOut = nullptr) const {
         std::vector<Move> moves = position.searchMoves();
         priors.assign(moves.size(), 1.0f / static_cast<float>(std::max<std::size_t>(1, moves.size())));
         searchable.assign(moves.size(), 1);
         representatives.clear();
         transforms.assign(moves.size(), 0);
         if (complete) *complete = false;
+        if (hasOwnershipOut) *hasOwnershipOut = false;
         if (moves.empty()) return moves;
 
         // A forced pass has no policy entry; keep its prior at 1 (it is the only
@@ -611,6 +701,14 @@ private:
                 *hasScore = (useFasterNn_ && options_.nnOverride->hasScoreHead)
                                 ? options_.nnOverride->hasScoreHead()
                                 : nn_.hasScoreHead();
+            }
+            // The map comes with the value: the ownership head is one convolution
+            // on the trunk this forward already ran.  It is stored per node because
+            // the published map is the visit-weighted average of these, which is
+            // what makes it move when the search moves.
+            if (ownershipOut && hasOwnershipOut && output.hasOwnership) {
+                *ownershipOut = output.ownership;
+                *hasOwnershipOut = true;
             }
             // The head predicts the game's *raw* margin, not the total: that is
             // the target the trainer feeds it (the shard's score byte, "final raw
@@ -835,16 +933,24 @@ private:
         double value = 0.0;
         bool hasValue = false;
         bool complete = false;
+        std::array<float, kCells> ownership{};
+        bool hasOwnership = false;
         // Detect the symmetry of *this* position.  Deriving it from the parent's
         // group plus the move is a nice shortcut but it is one more invariant to
         // trust; the direct check is 8 x 81 comparisons and cannot be wrong.
         symmetry_[node] = position.symmetryMask();
         std::vector<Move> moves = selectExpansionMoves(node, position, symmetry_[node], priors,
                                                        searchable, representatives, transforms, &value,
-                                                       &hasValue, scoreOut, hasScore, &complete);
+                                                       &hasValue, scoreOut, hasScore, &complete,
+                                                       &ownership, &hasOwnership);
         if (moves.empty()) {
             terminal_[node] = 1;
             return false;
+        }
+        if (hasOwnership && nodeOwnership_.size() >= (static_cast<std::size_t>(node) + 1) * kCells) {
+            std::copy(ownership.begin(), ownership.end(),
+                      nodeOwnership_.begin() + static_cast<std::size_t>(node) * kCells);
+            nodeOwnershipValid_[node] = 1;
         }
         complete_[node] = complete ? 1 : 0;
         if (node == root_ && !rootNoiseApplied_ && options_.rootDirichletAlpha > 0.0) {
@@ -1703,11 +1809,14 @@ private:
     PolicyValueNet nn_;
     // Per-cell ownership, published with an analysis only when a front end asked
     // for it (protocol: `set_ownership`).  `ownershipKey_` is the position the
-    // cached map belongs to; a snapshot of any other position must not reuse it.
+    // cached map belongs to and `ownershipVisits_` the number of visits the tree
+    // had when it was computed: the map is a search result, so a cache that
+    // outlived new visits would be the old fixed answer again.
     bool reportOwnership_ = false;
     mutable std::array<float, kCells> ownershipMap_{};
     mutable bool ownershipValid_ = false;
     mutable std::uint64_t ownershipKey_ = 0;
+    mutable std::uint32_t ownershipVisits_ = 0;
 
     // SoA node arrays.
     std::vector<Move> nodeMove_;
@@ -1737,6 +1846,14 @@ private:
     std::vector<std::uint8_t> scoreExact_;
     // Bitmask of the symmetries that map this node's position onto itself.
     std::vector<std::uint8_t> symmetry_;
+    // The network's ownership map at each node, in that node's own frame: kCells
+    // floats per node.  It comes with the node's evaluation (one convolution on a
+    // trunk that was computed anyway), and `expectedOwnership` averages these down
+    // the tree by visits -- a map that had to be recomputed per node is what made
+    // the published one ignore the search.  A model without the 3-class head
+    // leaves the flags at zero and pays only the empty vector.
+    std::vector<float> nodeOwnership_;
+    std::vector<std::uint8_t> nodeOwnershipValid_;
     std::vector<Edge> edges_;
     int root_ = 0;
     // Root width for the current search: the opening width at the start, then

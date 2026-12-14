@@ -75,6 +75,14 @@ struct NnOutput {
     // when the model carries a score head (SHUYINN3 flags bit 0).
     float expectedScore = 0.0f;
     float value = 0.5f;
+    // Per-cell ownership, +1 where the side to move is expected to control the
+    // cell at the end and -1 where the opponent is.  `hasOwnership` is false for
+    // every model without the 3-class head.  It rides on this call rather than on
+    // `NnOverride::ownership` because the search keeps one map per node (it
+    // averages them by visits), and a second forward per node would double the
+    // cost of a search that draws ownership.
+    std::array<float, kCells> ownership{};
+    bool hasOwnership = false;
 };
 
 // Feature construction, free functions because every architecture reads the same

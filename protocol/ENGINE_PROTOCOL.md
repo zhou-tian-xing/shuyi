@@ -180,15 +180,27 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
-| `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score (`score` minus the A term) |
+| `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score of the position, before the A term -- from the side to move, and over the moves the search kept rather than along the single line `score` reports |
 
-`ownership` is a *position* property, not a move property: it comes from the
-network's per-cell head, evaluated on the position the analysis describes, and it
-does not move when the search changes its mind. It is sent only when the front
+`ownership` is a *search* result, like `winrate` and `score`, and it moves with the
+search: every node keeps the map its own evaluation produced, and the published
+map is the average of a node's children over the visits that went through each
+edge, recursively -- the same weighting that turns the children's values into the
+number in `score`. A node the search never expanded answers with the network's own
+map for that position, so the field is there before the first visit and for moves
+nobody looked at; a *finished* position answers with the board itself. The sum of
+the map is an expectation over that visit distribution, so it equals `score` minus
+the A term when the search has one line to weigh (a solved position, or a single
+root move) and otherwise also weighs the moves the search rejected -- `score` is
+the number of the line it would play, this row is the average over the ones it
+considered. It is sent only when the front
 end turned `set_ownership` on and the loaded network carries the head
 (`capabilities` reports `ownership=1`); a front end must read a missing field as
-"no map", never as a board of zeros. Asking for it costs the engine one more
-forward per reported position, which is why it is a switch rather than a default.
+"no map", never as a board of zeros. The ownership head is a convolution on the
+trunk every node evaluation already computes, so a search that draws this map
+costs what a search without it costs; only a position with no tree to read (the
+first report on a fresh position, a hover over a move nobody played) pays one
+forward of its own.
 
 A **solved** position is answered by the solver instead: its value is exact, so
 the final board is a fact rather than a forecast, and there is more than one of
@@ -205,7 +217,9 @@ definition, and its map is the board itself.
 position the move is played **from**: +1 means the side to move *here* is expected
 to control the cell at the end, so a front end can paint it on the board it is
 looking at without flipping signs. A child that is finished or solvable is
-answered by the solver; the rest by the network's head. It is a reading command:
+answered by the solver, a child the search has already reached is answered by that
+node's own map -- the board and the pointer then agree -- and anything else by the
+network's head. It is a reading command:
 the move is not played, no visit is spent and the tree survives, but like every
 command that runs the engine it joins a running search first. It answers only
 while `set_ownership` is on; with the switch off the reply is an error, because

@@ -72,8 +72,8 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
     auto ownValues = std::make_shared<std::vector<float>>(kCells);
 
     auto hook = std::make_shared<NnOverride>();
-    hook->evaluate = [net, planes, globals, logits, board](const Position& position,
-                                                           double aValue) {
+    hook->evaluate = [net, planes, globals, logits, board, ownValues](const Position& position,
+                                                                     double aValue) {
         for (int cell = 0; cell < kCells; ++cell) {
             (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
         }
@@ -82,15 +82,24 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
                      net->globalFeatures(), globals->data());
         float value = 0.5f;
         float score = 0.0f;
-        net->evaluate(planes->data(), globals->data(), 1, logits->data(), &value, &score);
+        net->evaluate(planes->data(), globals->data(), 1, logits->data(), &value, &score,
+                      ownValues->data());
         NnOutput out;
         for (int i = 0; i < kNbtftPolicy; ++i) out.policy[i] = (*logits)[static_cast<std::size_t>(i)];
         out.value = value;
         out.expectedScore = score;
+        // The head ran on the trunk the forward already had, so the search gets the
+        // map for the node it just expanded rather than for a second forward.
+        if (net->hasOwnership()) {
+            for (int cell = 0; cell < kCells; ++cell) {
+                out.ownership[cell] = (*ownValues)[static_cast<std::size_t>(cell)];
+            }
+            out.hasOwnership = true;
+        }
         return out;
     };
-    // Ownership is a second entry point, not a field of the call above: a front
-    // end that does not draw it never pays for the extra forward.
+    // Positions the search never evaluated -- a hover over a move nobody played --
+    // still need a map, and those pay one forward of their own.
     hook->hasOwnership = [net] { return net->hasOwnership(); };
     hook->ownership = [net, planes, globals, board, ownValues](
                           const Position& position, double aValue,

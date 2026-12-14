@@ -434,6 +434,208 @@ void testSolvedOwnershipFrame() {
     }
 }
 
+// A model whose ownership head says one thing per position, derived from the
+// position's key.  That is what makes "the published map follows the tree"
+// testable: the root's own answer is a different vector from the average of the
+// answers the search actually visited.
+std::array<float, kCells> ownershipField(const Position& position) {
+    std::array<float, kCells> map{};
+    std::uint64_t hash = position.key() ^ 0x9E3779B97F4A7C15ULL;
+    for (int cell = 0; cell < kCells; ++cell) {
+        hash = hash * 6364136223846793005ULL + 1442695040888963407ULL;
+        map[cell] =
+            static_cast<float>(static_cast<double>((hash >> 40) & 0xFFFFFFu) / 8388608.0) - 1.0f;
+    }
+    return map;
+}
+
+std::shared_ptr<NnOverride> fieldOwnershipHook() {
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [](const Position& position, double) {
+        NnOutput out;
+        out.policy.fill(1.0f / static_cast<float>(kNnPolicy));
+        out.value = 0.5f;
+        out.expectedScore = 0.0f;
+        out.ownership = ownershipField(position);
+        out.hasOwnership = true;
+        return out;
+    };
+    hook->hasOwnership = [] { return true; };
+    hook->ownership = [](const Position& position, double, std::array<float, kCells>& out) {
+        out = ownershipField(position);
+        return true;
+    };
+    return hook;
+}
+
+// Predicted ownership is a search result, not a one-shot evaluation of the root:
+// the wash has to be the map's value average over the tree, so it changes when the
+// visits move instead of staying at the position's own prediction.
+void testTreeOwnershipFollowsSearch() {
+    Position position;
+    position.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 2024;
+    for (int i = 0; i < 20; ++i) {
+        const std::vector<Move> moves = position.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        position.play(moves[seed % moves.size()]);
+    }
+
+    EngineOptions options = optionsFor(777);
+    options.nnOverride = fieldOwnershipHook();
+    options.reportOwnership = true;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+
+    SearchRequest request;
+    request.visits = 64;
+    engine->search(position, request);
+    const Analysis small = engine->report(position);
+    CHECK(small.valid);
+    CHECK(small.hasOwnership);
+    const std::array<float, kCells> staticMap = ownershipField(position);
+    double away = 0.0;
+    for (int cell = 0; cell < kCells; ++cell) {
+        CHECK(std::isfinite(small.ownership[cell]));
+        CHECK(small.ownership[cell] >= -1.0f && small.ownership[cell] <= 1.0f);
+        away += std::fabs(small.ownership[cell] - staticMap[cell]);
+    }
+    CHECK(away > 1.0);   // the root's own prediction is not what the tree believes
+
+    request.visits = 512;
+    engine->search(position, request);
+    const Analysis large = engine->report(position);
+    CHECK(large.hasOwnership);
+    double moved = 0.0;
+    for (int cell = 0; cell < kCells; ++cell) {
+        moved += std::fabs(large.ownership[cell] - small.ownership[cell]);
+    }
+    CHECK(moved > 0.5);   // more visits, different map
+
+    // And it is a function of the tree, not of the clock: two reports with no
+    // search in between must agree exactly.
+    const Analysis again = engine->report(position);
+    for (int cell = 0; cell < kCells; ++cell) {
+        CHECK(again.ownership[cell] == large.ownership[cell]);
+    }
+}
+
+// The row is published from the side to move, like the win rate and the margin.  A
+// head that always answers "the side to move controls every cell" is frame
+// consistent, so averaging it down a tree of any depth has to give it back
+// unchanged -- read in the wrong frame it would arrive negated.
+void testTreeOwnershipFrame() {
+    const float v = 0.6f;
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [v](const Position& position, double) {
+        NnOutput out;
+        out.policy.fill(1.0f / static_cast<float>(kNnPolicy));
+        out.value = 0.5f;
+        out.expectedScore = 0.0f;
+        out.ownership.fill(position.sideToMove() == Player::Red ? v : -v);
+        out.hasOwnership = true;
+        return out;
+    };
+    hook->hasOwnership = [] { return true; };
+    hook->ownership = [v](const Position& position, double, std::array<float, kCells>& out) {
+        out.fill(position.sideToMove() == Player::Red ? v : -v);
+        return true;
+    };
+
+    Position position;
+    position.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 8080;
+    for (int i = 0; i < 16; ++i) {
+        const std::vector<Move> moves = position.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        position.play(moves[seed % moves.size()]);
+    }
+
+    EngineOptions options = optionsFor(424);
+    options.nnOverride = hook;
+    options.reportOwnership = true;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    for (const int visits : {32, 400}) {
+        SearchRequest request;
+        request.visits = visits;
+        engine->search(position, request);
+        const Analysis analysis = engine->report(position);
+        CHECK(analysis.hasOwnership);
+        const float expected = position.sideToMove() == Player::Red ? v : -v;
+        for (int cell = 0; cell < kCells; ++cell) {
+            CHECK(std::fabs(analysis.ownership[cell] - expected) < 1e-5f);
+        }
+    }
+}
+
+// With one root move the average has a single term, so the published map has to be
+// exactly that move's map read in the board's frame.  The whole test is the
+// normalisation and the sign: any weighting bug, a missing negation or a forgotten
+// division shows up here.
+void testTreeOwnershipSingleEdge() {
+    Position position;
+    position.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 606;
+    for (int i = 0; i < 14; ++i) {
+        const std::vector<Move> moves = position.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        position.play(moves[seed % moves.size()]);
+    }
+
+    EngineOptions options = optionsFor(5);
+    options.nnOverride = fieldOwnershipHook();
+    options.reportOwnership = true;
+    options.mctsRootWidth = 1;   // one move searched: one term in the average
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    SearchRequest request;
+    request.visits = 128;
+    const Analysis analysis = engine->search(position, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.hasOwnership);
+    CHECK(analysis.cells.size() == 1);
+    std::array<float, kCells> child{};
+    CHECK(engine->ownershipAfter(position, analysis.best, child));
+    for (int cell = 0; cell < kCells; ++cell) {
+        CHECK(std::fabs(analysis.ownership[cell] - child[cell]) < 1e-6f);
+    }
+}
+
+// Hovering a mark the search played reads that node, not a fresh one-shot guess of
+// the same position: the board and the pointer must not tell two stories.
+void testHoverOwnershipUsesTheTree() {
+    Position position;
+    position.setRuleset(Ruleset::NoPass);
+    std::uint64_t seed = 31337;
+    for (int i = 0; i < 18; ++i) {
+        const std::vector<Move> moves = position.legalMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        position.play(moves[seed % moves.size()]);
+    }
+
+    EngineOptions options = optionsFor(99);
+    options.nnOverride = fieldOwnershipHook();
+    options.reportOwnership = true;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    SearchRequest request;
+    request.visits = 512;
+    const Analysis analysis = engine->search(position, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.best.valid());
+
+    std::array<float, kCells> hover{};
+    CHECK(engine->ownershipAfter(position, analysis.best, hover));
+    Position child = position;
+    CHECK(child.play(analysis.best));
+    const std::array<float, kCells> oneShot = ownershipField(child);
+    double away = 0.0;
+    for (int cell = 0; cell < kCells; ++cell) away += std::fabs(hover[cell] - oneShot[cell]);
+    CHECK(away > 0.5);
+}
+
+
 // A solved position has no tree, but the hover preview still has to show what
 // happens next -- the network path publishes one line per cell and this is the same
 // promise.  Every line must start with its own move and every move in it must be a
@@ -1291,6 +1493,10 @@ int runEngineTests() {    testEngineKinds();
     testEndgameOwnership();
     testSolvedLinePreview();
     testSolvedOwnershipFrame();
+    testTreeOwnershipFollowsSearch();
+    testTreeOwnershipFrame();
+    testTreeOwnershipSingleEdge();
+    testHoverOwnershipUsesTheTree();
     testExactEndgamePublished();
     testSymmetryReport();
     testVisitBudget();

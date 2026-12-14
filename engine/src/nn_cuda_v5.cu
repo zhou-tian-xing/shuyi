@@ -1105,35 +1105,18 @@ bool CudaNbtftNet::hasOwnership() const { return impl_ && impl_->ready && impl_-
 bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, float* ownershipOut) {
     Impl& d = *impl_;
     if (!d.ready || batch <= 0 || !d.w.hasOwnership || !ownershipOut) return false;
-    // The ordinary forward, which leaves the trunk in dTok (it saves it there
-    // before the heads normalise dA in place), then the ownership head on that.
+    // The ordinary forward with the head attached to it; `evaluate` saves the
+    // trunk before the heads normalise dA in place, and the ownership head reads
+    // that copy.
     std::vector<float> logits(static_cast<std::size_t>(batch) * 729);
     std::vector<float> value(static_cast<std::size_t>(batch));
     std::vector<float> score(static_cast<std::size_t>(batch));
-    evaluate(x, globals, batch, logits.data(), value.data(), score.data());
-    if (d.batch != batch) return false;
-    const int C = d.channels;
-    const long long cells = d.n;
-    cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
-                    cudaMemcpyDeviceToDevice, d.stream);
-    affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) / kBlock),
-                       kBlock, 0, d.stream>>>(d.dA, d.dOwnScale, d.dOwnBias, C, cells);
-    d.conv(d.dA, C, kOwnFileRows, 1, d.dOwnW, d.dOwnB, d.dOwnCell, 0);
-    ownershipValueKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0, d.stream>>>(
-        d.dOwnCell, d.dOwnValue, cells);
-    cudaMemcpyAsync(d.hOwnValue, d.dOwnValue,
-                    static_cast<std::size_t>(batch) * kCells * sizeof(float),
-                    cudaMemcpyDeviceToHost, d.stream);
-    if (cudaStreamSynchronize(d.stream) != cudaSuccess) {
-        std::fprintf(stderr, "cuda v5 ownership failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return false;
-    }
-    std::memcpy(ownershipOut, d.hOwnValue, static_cast<std::size_t>(batch) * kCells * sizeof(float));
-    return true;
+    evaluate(x, globals, batch, logits.data(), value.data(), score.data(), ownershipOut);
+    return d.ready && d.batch == batch;
 }
 
 void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, float* logitsOut,
-                            float* valueOut, float* scoreOut) {
+                            float* valueOut, float* scoreOut, float* ownershipOut) {
     Impl& d = *impl_;
     if (!d.ready || batch <= 0) return;
     std::string error;
@@ -1244,6 +1227,25 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
                                                          d.dValScoreW, d.w.valScoreB[0], d.dValue,
                                                          d.dScore, batch);
 
+    // ---- ownership head ----------------------------------------------------
+    // Also on the saved trunk, so the map arrives with the value instead of for a
+    // second forward: the search keeps one per node and averages them by visits.
+    // Skipped entirely when nobody asked, which is what keeps a model with the
+    // head as cheap to search with as one without it.
+    if (ownershipOut && d.w.hasOwnership) {
+        cudaMemcpyAsync(d.dA, d.dTok, static_cast<std::size_t>(C) * cells * sizeof(float),
+                        cudaMemcpyDeviceToDevice, d.stream);
+        affineMishKernel<<<static_cast<int>((static_cast<long long>(C) * cells + kBlock - 1) /
+                                            kBlock),
+                           kBlock, 0, d.stream>>>(d.dA, d.dOwnScale, d.dOwnBias, C, cells);
+        d.conv(d.dA, C, kOwnFileRows, 1, d.dOwnW, d.dOwnB, d.dOwnCell, 0);
+        ownershipValueKernel<<<static_cast<int>((cells + kBlock - 1) / kBlock), kBlock, 0,
+                               d.stream>>>(d.dOwnCell, d.dOwnValue, cells);
+        cudaMemcpyAsync(d.hOwnValue, d.dOwnValue,
+                        static_cast<std::size_t>(batch) * kCells * sizeof(float),
+                        cudaMemcpyDeviceToHost, d.stream);
+    }
+
     cudaMemcpyAsync(d.hLogits, d.dLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
     cudaMemcpyAsync(d.hValue, d.dValue, static_cast<std::size_t>(batch) * sizeof(float),
@@ -1257,6 +1259,10 @@ void CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     std::memcpy(logitsOut, d.hLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float));
     std::memcpy(valueOut, d.hValue, static_cast<std::size_t>(batch) * sizeof(float));
     if (scoreOut) std::memcpy(scoreOut, d.hScore, static_cast<std::size_t>(batch) * sizeof(float));
+    if (ownershipOut && d.w.hasOwnership) {
+        std::memcpy(ownershipOut, d.hOwnValue,
+                    static_cast<std::size_t>(batch) * kCells * sizeof(float));
+    }
 }
 
 // Debug hook: evaluate() leaves the trunk activation in dA, so running a full

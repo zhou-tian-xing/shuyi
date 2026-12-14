@@ -746,6 +746,15 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     }
     out.value = 1.0f / (1.0f + std::exp(-v));
     out.expectedScore = std::tanh(sc) * kScoreScale;
+
+    // ---- ownership head ----------------------------------------------------
+    // The search keeps this map per node and averages it by visits, so it has to
+    // come with the value: a separate forward per node would cost a whole trunk
+    // for a head that is one convolution on the trunk already in `s.trunk`.
+    if (hasOwnership_) {
+        ownershipHeadLocked(s.trunk.data(), out.ownership);
+        out.hasOwnership = true;
+    }
     return out;
 }
 
@@ -766,6 +775,8 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     out.policy = result.policy;
     out.value = result.value;
     out.expectedScore = result.expectedScore;
+    out.ownership = result.ownership;
+    out.hasOwnership = result.hasOwnership;
     return out;
 }
 
@@ -778,15 +789,22 @@ bool NbtftNet::ownership(const float* planes, const float* globals,
 
 bool NbtftNet::ownershipLocked(const float* planes, const float* globals,
                                std::array<float, kCells>& out) const {
+    if (!hasOwnership_) return false;
+    NbtftScratch& s = scratch_;
+    s.trunk.resize(static_cast<std::size_t>(channels_) * kPlane);
+    trunkFeaturesLocked(planes, globals, s.trunk.data());
+    ownershipHeadLocked(s.trunk.data(), out);
+    return true;
+}
+
+void NbtftNet::ownershipHeadLocked(const float* trunk, std::array<float, kCells>& out) const {
     NbtftScratch& s = scratch_;
     const int C = channels_;
-    s.trunk.resize(static_cast<std::size_t>(C) * kPlane);
-    trunkFeaturesLocked(planes, globals, s.trunk.data());
     // The head normalises the trunk with its own folded BatchNorm and applies
     // Mish, exactly as the policy and value heads do.
     s.b.resize(static_cast<std::size_t>(C) * kPlane);
     for (int c = 0; c < C; ++c) {
-        const float* src = s.trunk.data() + static_cast<std::size_t>(c) * kPlane;
+        const float* src = trunk + static_cast<std::size_t>(c) * kPlane;
         float* dst = s.b.data() + static_cast<std::size_t>(c) * kPlane;
         const float scale = ownScale_[c], bias = ownBias_[c];
         for (int i = 0; i < kPlane; ++i) dst[i] = mish(src[i] * scale + bias);
@@ -805,7 +823,6 @@ bool NbtftNet::ownershipLocked(const float* planes, const float* globals,
         const float eTheirs = std::exp(theirs - peak);
         out[cell] = (eMine - eTheirs) / (eMine + eNeutral + eTheirs);
     }
-    return true;
 }
 
 bool NbtftNet::ownership(const Position& position, double aValue,
@@ -844,8 +861,10 @@ std::shared_ptr<NnOverride> nbtftOverride(const std::string& path, std::string* 
     hook->evaluate = [net](const Position& position, double aValue) {
         return net->evaluate(position, aValue);
     };
-    // Ownership rides on the same seam but not on the same call: the search never
-    // asks for it unless a front end draws it (see NnOverride::ownership).
+    // Ownership rides on the same seam but not on the same call: the node's map
+    // comes back from `evaluate` (the head is a convolution on the trunk it just
+    // computed), and `ownership` answers for the positions the search never
+    // reached -- a hover over a move nobody has played.
     hook->hasOwnership = [net] { return net->hasOwnership(); };
     hook->ownership = [net](const Position& position, double aValue,
                             std::array<float, kCells>& out) {

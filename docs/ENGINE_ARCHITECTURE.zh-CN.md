@@ -116,16 +116,25 @@ edgePrior[]       NN 先验 / 均匀先验
   policy target、终局胜负作为 value target；GPU 版还写终局 raw score 供可选分数头使用。
   `training/train_model.py` 训练并导出 C++ 二进制权重。
 - `info` 行携带 `nn=文件名`；v3 模型报 `a_input=0`，v4 模型报 `a_input=1`。
-- 逐格 ownership 头不在搜索的评估路径上：`NbtftNet::ownership`（CUDA 是
-  `CudaNbtftNet::ownership`）单独跑一次主干加这个头，按预测的三分类（对方/中立/我方）
-  算每格 `p(我方) − p(对方)`。`set_ownership 1` 之后分析对象才带 `ownership` 数组，
-  `capabilities` 报 `ownership=0|1`；搜索本身从不按它排序。
+- 逐格 ownership 头跟着节点评估一起算：v5 的 `NbtftNet::evaluate`（CUDA 是
+  `CudaNbtftNet::evaluate`）在主干之外多做一次 `1x1` 卷积，按三分类（对方/中立/我方）
+  算每格 `p(我方) − p(对方)`，所以搜索多存的只是每节点 81 个浮点数，不是整趟前向。
+  `set_ownership 1` 之后分析对象才带 `ownership` 数组，`capabilities` 报 `ownership=0|1`；
+  搜索本身从不按它排序。
+- 发布出去的那张图是**搜索结果**，和胜率、目差一样：每个节点留住自己评估出来的图，
+  `expectedOwnership` 按每条边的访问次数把子节点的图（翻到父节点视角）加权平均，一层层
+  往上收。没有展开过的节点就用网络对这一手的图，终局节点直接用盘面 —— 所以求解过的
+  子树（底下只剩终局）算出来就是精确的终局盘面，而一个访问都没花到的着法给的是网络的
+  猜测。权重就是访问数，所以搜索一变图就跟着变；`report` 和搜索过程中的 `info` 都带它。
+- 没有树可读的位置（刚载入、悬停到一个没搜过的着法）才单独跑一次前向：`NbtftNet::ownership`
+  / `CudaNbtftNet::ownership`。
 - 求解出来的局面不用网络那张图：`solveEndgameOwnership`（`engine/src/endgame.cpp`）
   从解出发，每一步在所有同样最优的着法里等概率展开，把终局的逐格控制平均起来，
   所以 81 个数仍然精确加总为贴目前的终局分差。展开太宽（几乎每手都同分）或超预算时
   退化成任意一条最优线，和仍然是精确的。终局局面直接就是盘面自己的逐格分。
 - `ownership_after <a1..i9> <1..9>` 回答「落这一手之后」的同一张图，符号已经翻到
-  下这一手的那一方（前端的棋盘不用自己改号）；不改棋盘、不花访问、不动搜索树，
+  下这一手的那一方（前端的棋盘不用自己改号）；求解得动就交给求解器，搜索里已经有这个
+  子节点就读那个节点的图，都没有才问网络。不改棋盘、不花访问、不动搜索树，
   但和所有要读引擎的命令一样会先 `stopAndJoin`。
 - 求解局面没有树可读线，`solveEndgameLine` 于是自己走：`cells[].pv` 的第一手是这一格
   （不管好坏），之后是最优着法一直走到终局；整批线共用一个预算（`kSolvedLineNodes` /

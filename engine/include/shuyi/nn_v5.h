@@ -121,6 +121,9 @@ struct NbtftOutput {
     // Expected terminal raw score from the side to move, in points.  Same
     // convention as NnOutput::expectedScore: the head predicts tanh(s/kScoreScale).
     float expectedScore = 0.0f;
+    // Per-cell ownership when the file has the 3-class head; false otherwise.
+    std::array<float, kCells> ownership{};
+    bool hasOwnership = false;
 };
 
 class CudaNbtftNet;   // nn_cuda_v5.h: uploads these weights once
@@ -183,10 +186,11 @@ public:
     // values sum to the position's expected final score in points, from the side
     // to move and before the A term.
     //
-    // A separate entry point from `evaluate` on purpose: the search never ranks a
-    // move by ownership, so this must not cost every leaf an extra head, and the
-    // forward the parity test pins stays byte for byte the same.  It does run the
-    // trunk again, which is the whole cost of the call.
+    // `evaluate` already carries this map: the head is a 1x1 convolution on the
+    // trunk it had just computed, so a node costs 81 extra numbers and not the
+    // 3x3 blocks and attention of a second forward.  These entry points stay for
+    // the positions the search never evaluated -- what the board looks like after
+    // a move nobody has searched -- and they do pay a whole trunk.
     // Returns false when the file has no 3-class head (an older model, or one
     // trained before ownership became terminal control).
     bool ownership(const float* planes, const float* globals,
@@ -201,6 +205,9 @@ private:
     NbtftOutput evaluateLocked(const float* planes, const float* globals) const;
     bool ownershipLocked(const float* planes, const float* globals,
                          std::array<float, kCells>& out) const;
+    // The head itself, on a trunk the caller already has (`channels() * kCells`
+    // floats, channel-major).
+    void ownershipHeadLocked(const float* trunk, std::array<float, kCells>& out) const;
     void trunkFeaturesLocked(const float* planes, const float* globals, float* out) const;
 
     int channels_ = 256;

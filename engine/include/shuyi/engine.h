@@ -29,9 +29,11 @@ struct NnOverride {
     // Per-cell ownership of a position, when the active model has the 3-class
     // head: +1 where the side to move is expected to control the cell at the end,
     // -1 where the opponent is.  A front end that draws it asks the search for it
-    // (`Engine::setReportOwnership`); the search never ranks a move by it, and
-    // computing it costs one more forward, so a caller that does not want it must
-    // not pay for it.
+    // (`Engine::setReportOwnership`); the search never ranks a move by it.
+    // `evaluate` already carries the map for the node it expands -- the head is a
+    // convolution on the trunk it just computed -- so this entry point is for the
+    // positions the search never evaluated: a hover over a move nobody played, or
+    // a position with no tree at all.  Those do pay a forward.
     std::function<bool(const Position&, double aValue, std::array<float, kCells>&)> ownership;
     std::function<bool()> hasOwnership;
     // The v5 trunk loads without a PolicyValueNet behind it, so the two facts
