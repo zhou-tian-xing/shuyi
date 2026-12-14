@@ -84,6 +84,9 @@ tests/a_value_smoke.py     驱动窗口检查设置与 A值（ctest: shuyi_ui_a_
 └──────────────┘
 ```
 
+横条紧贴在行棋方下面，走势图固定在面板底部；横条按分值 [-5,+5] 放置红黑分界，
+走势图只画分值曲线，不画胜率。
+
 规则：
 
 * 只有 `capabilities` 带 `display=search` 的引擎走这块面板；MCTS 的界面完全不变。
