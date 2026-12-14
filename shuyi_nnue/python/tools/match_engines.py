@@ -35,7 +35,8 @@ from shuyi_nnue.board import Board  # noqa: E402
 
 class EngineProcess:
     def __init__(self, exe: str, kind: str, model: str | None, nodes: int, visits: int,
-                 time_ms: int, ruleset: str, komi: float, name: str, objective: str = ""):
+                 time_ms: int, ruleset: str, komi: float, name: str, objective: str = "",
+                 mode: str = ""):
         self.name = name
         self.proc = subprocess.Popen(
             [str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -44,6 +45,10 @@ class EngineProcess:
         self.move_ms: list[float] = []
         for command in (f"ruleset {ruleset}", f"set_engine {kind}"):
             self.command(command)
+        if mode:
+            # Traditional engines (shuyi_prob) pick V0/V4/V4E through set_mode;
+            # the NNUE engine has no modes and ignores this.
+            self.command(f"set_mode {mode}")
         if model:
             self.command(f"set_model {model}")
         if kind == "mcts_nn" or kind == "mcts":
@@ -159,6 +164,10 @@ def main() -> int:
     parser.add_argument("--b-visits", type=int, default=512)
     parser.add_argument("--a-objective", default="", choices=("", "score", "win"))
     parser.add_argument("--b-objective", default="", choices=("", "score", "win"))
+    parser.add_argument("--a-mode", default="",
+                        help="set_mode for a traditional engine (v0/v4/v4e); empty for none")
+    parser.add_argument("--b-mode", default="",
+                        help="set_mode for a traditional engine (v0/v4/v4e); empty for none")
     parser.add_argument("--b-nodes", type=int, default=0,
                         help="NNUE node budget for B; 0 means use --b-visits, which "
                              "is what an mcts opponent expects")
@@ -180,10 +189,12 @@ def main() -> int:
     for game in range(args.games):
         a_is_red = (game % 2) == 0
         a = EngineProcess(args.a_exe, args.a, args.a_model, args.a_nodes, args.a_nodes,
-                          args.time_ms, args.ruleset, args.komi, "A", args.a_objective)
+                          args.time_ms, args.ruleset, args.komi, "A", args.a_objective,
+                          args.a_mode)
         b_nodes = args.b_nodes if args.b_nodes > 0 else args.b_visits
         b = EngineProcess(args.b_exe, args.b, args.b_model, b_nodes,
-                          b_nodes, args.time_ms, args.ruleset, args.komi, "B", args.b_objective)
+                          b_nodes, args.time_ms, args.ruleset, args.komi, "B", args.b_objective,
+                          args.b_mode)
         try:
             opening: list[tuple[int, int]] = []
             if args.opening_plies > 0:

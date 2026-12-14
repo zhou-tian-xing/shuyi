@@ -374,6 +374,7 @@ def main() -> int:
 
     start = time.time()
     smoothed = None
+    best_loss = None
     for epoch in range(args.epochs):
         model.train()
         order = train_idx[rng.permutation(len(train_idx))]
@@ -408,11 +409,22 @@ def main() -> int:
                       flush=True)
 
         sample = val_idx if args.val_limit <= 0 else val_idx[: args.val_limit]
-        report(f"epoch {epoch} ({time.time() - start:.0f}s)", evaluate(sample))
+        totals = evaluate(sample)
+        report(f"epoch {epoch} ({time.time() - start:.0f}s)", totals)
 
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        export.write_model(out_path, export.arrays_from_torch(model))
+        arrays = export.arrays_from_torch(model)
+        # The end of the run is not always the best epoch (val loss turns at
+        # some point), so keep every epoch and mark the best one; `--out` still
+        # receives the last epoch, as before.
+        export.write_model(out_path, arrays)
+        export.write_model(out_path.with_name(f"{out_path.stem}_e{epoch}{out_path.suffix}"),
+                           arrays)
+        if best_loss is None or totals[0] < best_loss:
+            best_loss = totals[0]
+            export.write_model(
+                out_path.with_name(f"{out_path.stem}_best{out_path.suffix}"), arrays)
 
     final = Path(args.out)
     export.write_model(final, export.arrays_from_torch(model))
