@@ -262,7 +262,12 @@ bool Net::load(const std::string& path, std::string* error) {
     if (context < 1 || context > kContextMax) return fail("unexpected context width");
     const int cellIdDim = static_cast<int>((h.flags >> 16) & 0xFF);
     if (cellIdDim < 0 || cellIdDim > kCellIdMax) return fail("unexpected cell-id width");
-    if (std::fabs(h.featureScale - kFeatureScale) > 1e-3f) return fail("unexpected feature scale");
+    if (trunk) {
+        if (h.featureScale < 1.0f || h.featureScale > 4096.0f)
+            return fail("unexpected feature scale");
+    } else if (std::fabs(h.featureScale - kFeatureScale) > 1e-3f) {
+        return fail("unexpected feature scale");
+    }
     const bool spatial = h.version == kVersionSpatial;
     const int hidden1 = static_cast<int>(h.hidden1);
     const int hidden2 = static_cast<int>(h.hidden2);
@@ -291,6 +296,7 @@ bool Net::load(const std::string& path, std::string* error) {
     codebook_.resize(static_cast<std::size_t>(h.codebookSize) * kChannels);
     hidden1_ = hidden1;
     hidden2_ = hidden2;
+    codebookUnit_ = trunk ? 1.0f / h.featureScale : 1.0f / kFeatureScale;
     trunkBlocks_ = trunk ? static_cast<int>(trunkBlocks) : 0;
     trunkFilm_ = trunk ? static_cast<int>(trunkFilm) : 0;
     trunkInit_ = false;
@@ -443,23 +449,21 @@ void Net::convBlock(int block, int cell, const float* in, float* out) const {
         if (nx < 0 || nx >= 9 || ny < 0 || ny >= 9) continue;
         const float* src = in + static_cast<std::size_t>(ny * 9 + nx) * kChannels;
         const float* w = trunkDw_.data() + dwBase + static_cast<std::size_t>(off) * kChannels;
-        for (int k = 0; k < kChannels; ++k) dw[k] += src[k] * w[k];
+        simd::axpyF32(dw, src, w, kChannels);
     }
     for (int k = 0; k < kChannels; ++k) dw[k] = dw[k] > 0.0f ? dw[k] : 0.0f;
     const float* pwW = trunkPw_.data() + pwBase;
     // out = in[cell] + relu(pointwise(relu(depthwise(in))))
-    for (int k = 0; k < kChannels; ++k) {
-        float acc = trunkPwB_[pwBBase + k];
-        const float* w = pwW + static_cast<std::size_t>(k) * kChannels;
-        for (int j = 0; j < kChannels; ++j) acc += dw[j] * w[j];
-        if (acc < 0.0f) acc = 0.0f;
-        out[static_cast<std::size_t>(cell) * kChannels + k] =
-            in[static_cast<std::size_t>(cell) * kChannels + k] + acc;
-    }
+    alignas(32) float pw[kChannels];
+    simd::gemvF32(pw, pwW, dw, trunkPwB_.data() + pwBBase, kChannels, kChannels);
+    const float* residual = in + static_cast<std::size_t>(cell) * kChannels;
+    float* dst = out + static_cast<std::size_t>(cell) * kChannels;
+    for (int k = 0; k < kChannels; ++k)
+        dst[k] = residual[k] + (pw[k] > 0.0f ? pw[k] : 0.0f);
 }
 
-void Net::syncTrunk(const Features& features, const float* globals) const {
-    const float unit = featureUnit();
+void Net::updateConv(const Features& features) const {
+    const float unit = codebookUnit_;
     int changed[kCells];
     int n = 0;
     const bool full = !trunkInit_;
@@ -519,7 +523,155 @@ void Net::syncTrunk(const Features& features, const float* globals) const {
                 if (mark2[c]) convBlock(1, c, h1_[0], h2_[0]);
         }
     }
+}
+
+void Net::applyChanged(const Features& features, const int* changed, int n) const {
+    const float unit = codebookUnit_;
+    for (int i = 0; i < n; ++i) {
+        const int c = changed[i];
+        const std::int16_t* src = codebook_.data() +
+                                  static_cast<std::size_t>(features.pattern(c)) * kChannels;
+        for (int k = 0; k < kChannels; ++k) eGrid_[c][k] = static_cast<float>(src[k]) * unit;
+    }
+    bool mark1[kCells] = {};
+    for (int i = 0; i < n; ++i) {
+        const int cx = changed[i] % 9;
+        const int cy = changed[i] / 9;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int x = cx + dx;
+                const int y = cy + dy;
+                if (x >= 0 && x < 9 && y >= 0 && y < 9) mark1[y * 9 + x] = true;
+            }
+    }
+    for (int c = 0; c < kCells; ++c)
+        if (mark1[c]) convBlock(0, c, eGrid_[0], h1_[0]);
+    if (trunkBlocks_ >= 2) {
+        bool mark2[kCells] = {};
+        for (int c = 0; c < kCells; ++c) {
+            if (!mark1[c]) continue;
+            const int cx = c % 9;
+            const int cy = c / 9;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int x = cx + dx;
+                    const int y = cy + dy;
+                    if (x >= 0 && x < 9 && y >= 0 && y < 9) mark2[y * 9 + x] = true;
+                }
+        }
+        for (int c = 0; c < kCells; ++c)
+            if (mark2[c]) convBlock(1, c, h1_[0], h2_[0]);
+    }
+}
+
+void Net::pushTrunk(const Features& features) const {
+    if (trunkBlocks_ == 0) return;
+    int changed[5];
+    int n = 0;
+    for (int c = 0; c < kCells; ++c) {
+        const int idx = features.pattern(c);
+        if (idx != lastPattern_[c]) {
+            if (n < 5) changed[n] = c;
+            ++n;
+        }
+    }
+    TrunkUndo snap;
+    if (!trunkInit_ || n == 0 || n > 5) {
+        // Not a single-stone change we can snapshot; keep the state usable now
+        // and let the next prepare rebuild from scratch after the undo.
+        trunkUndo_.push_back(snap);
+        updateConv(features);
+        return;
+    }
+    bool mark1[kCells] = {};
+    for (int i = 0; i < n; ++i) {
+        const int cx = changed[i] % 9;
+        const int cy = changed[i] / 9;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int x = cx + dx;
+                const int y = cy + dy;
+                if (x >= 0 && x < 9 && y >= 0 && y < 9) mark1[y * 9 + x] = true;
+            }
+    }
+    bool mark2[kCells] = {};
+    if (trunkBlocks_ >= 2) {
+        for (int c = 0; c < kCells; ++c) {
+            if (!mark1[c]) continue;
+            const int cx = c % 9;
+            const int cy = c / 9;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int x = cx + dx;
+                    const int y = cy + dy;
+                    if (x >= 0 && x < 9 && y >= 0 && y < 9) mark2[y * 9 + x] = true;
+                }
+        }
+    }
+    int m1 = 0;
+    int m2 = 0;
+    for (int c = 0; c < kCells; ++c) {
+        if (mark1[c]) ++m1;
+        if (mark2[c]) ++m2;
+    }
+    if (m1 > 21 || m2 > 45) {
+        trunkUndo_.push_back(snap);
+        updateConv(features);
+        return;
+    }
+    snap.restore = true;
+    snap.nChanged = n;
+    for (int i = 0; i < n; ++i) snap.changed[i] = changed[i];
+    snap.nH1 = 0;
+    for (int c = 0; c < kCells; ++c) {
+        if (!mark1[c]) continue;
+        snap.h1Cells[snap.nH1] = c;
+        std::memcpy(snap.oldH1[snap.nH1], h1_[c], sizeof(float) * kChannels);
+        ++snap.nH1;
+    }
+    snap.nH2 = 0;
+    for (int c = 0; c < kCells; ++c) {
+        if (!mark2[c]) continue;
+        snap.h2Cells[snap.nH2] = c;
+        std::memcpy(snap.oldH2[snap.nH2], h2_[c], sizeof(float) * kChannels);
+        ++snap.nH2;
+    }
+    trunkUndo_.push_back(snap);
+    for (int i = 0; i < n; ++i) lastPattern_[changed[i]] = features.pattern(changed[i]);
+    applyChanged(features, changed, n);
+}
+
+void Net::popTrunk(const Features& features) const {
+    if (trunkBlocks_ == 0 || trunkUndo_.empty()) return;
+    TrunkUndo snap = std::move(trunkUndo_.back());
+    trunkUndo_.pop_back();
+    if (!snap.restore) {
+        trunkInit_ = false;
+        return;
+    }
+    const float unit = codebookUnit_;
+    for (int i = 0; i < snap.nChanged; ++i) {
+        const int c = snap.changed[i];
+        lastPattern_[c] = features.pattern(c);
+        const std::int16_t* src = codebook_.data() +
+                                  static_cast<std::size_t>(features.pattern(c)) * kChannels;
+        for (int k = 0; k < kChannels; ++k) eGrid_[c][k] = static_cast<float>(src[k]) * unit;
+    }
+    for (int i = 0; i < snap.nH1; ++i)
+        std::memcpy(h1_[snap.h1Cells[i]], snap.oldH1[i], sizeof(float) * kChannels);
+    for (int i = 0; i < snap.nH2; ++i)
+        std::memcpy(h2_[snap.h2Cells[i]], snap.oldH2[i], sizeof(float) * kChannels);
+}
+
+void Net::resetTrunkState() const {
+    trunkInit_ = false;
+    trunkUndo_.clear();
+}
+
+void Net::syncTrunk(const Features& features, const float* globals) const {
+    updateConv(features);
     const float(*trunk)[kChannels] = (trunkBlocks_ >= 2) ? h2_ : h1_;
+    const float unit = codebookUnit_;
     if (trunkFilm_ == 2) {
         // Global gain/shift on the trunk output.  Its input is the pooled view
         // of E (mean, regions, max, globals), which the incremental feature
@@ -539,15 +691,15 @@ void Net::syncTrunk(const Features& features, const float* globals) const {
                 regions[g * kChannels + k] = static_cast<float>(grp[k]) * invGroup;
         }
         for (int k = 0; k < kChannels; ++k) peak[k] = -1e30f;
-        for (int c = 0; c < kCells; ++c)
-            for (int k = 0; k < kChannels; ++k)
-                if (eGrid_[c][k] > peak[k]) peak[k] = eGrid_[c][k];
+        for (int c = 0; c < kCells; ++c) simd::maxF32(peak, eGrid_[c], kChannels);
         std::memcpy(globs, globals, sizeof(float) * kGlobals);
         alignas(32) float filmOut[2 * kChannels];
         simd::gemvF32(filmOut, filmW_.data(), base, filmB_.data(), 2 * kChannels, valueInput_);
+        alignas(32) float mul[kChannels];
+        for (int k = 0; k < kChannels; ++k) mul[k] = 1.0f + filmOut[k];
+        const float* add = filmOut + kChannels;
         for (int c = 0; c < kCells; ++c)
-            for (int k = 0; k < kChannels; ++k)
-                feat_[c][k] = trunk[c][k] * (1.0f + filmOut[k]) + filmOut[kChannels + k];
+            simd::affineF32(feat_[c], trunk[c], mul, add, kChannels);
     } else {
         for (int c = 0; c < kCells; ++c)
             for (int k = 0; k < kChannels; ++k) feat_[c][k] = trunk[c][k];
@@ -559,20 +711,14 @@ void Net::buildTrunkContext(const float* globals, float* ctx) const {
     float* regions = ctx + kChannels;
     float* peak = regions + kGroups * kChannels;
     float* globs = peak + kChannels;
-    for (int k = 0; k < kChannels; ++k) {
-        mean[k] = 0.0f;
-        peak[k] = -1e30f;
-    }
-    for (int g = 0; g < kGroups; ++g)
-        for (int k = 0; k < kChannels; ++k) regions[g * kChannels + k] = 0.0f;
+    std::memset(mean, 0, sizeof(float) * kChannels);
+    std::memset(regions, 0, sizeof(float) * kGroups * kChannels);
+    for (int k = 0; k < kChannels; ++k) peak[k] = -1e30f;
     for (int c = 0; c < kCells; ++c) {
         const int g = pattern::groupOf(c);
-        for (int k = 0; k < kChannels; ++k) {
-            const float v = feat_[c][k];
-            mean[k] += v;
-            regions[g * kChannels + k] += v;
-            if (v > peak[k]) peak[k] = v;
-        }
+        simd::addF32(mean, feat_[c], kChannels);
+        simd::addF32(regions + g * kChannels, feat_[c], kChannels);
+        simd::maxF32(peak, feat_[c], kChannels);
     }
     for (int k = 0; k < kChannels; ++k) mean[k] *= 1.0f / 81.0f;
     for (int g = 0; g < kGroups; ++g)
@@ -600,10 +746,10 @@ void Net::prepareTrunk(const Features& features, const float* globals, NodeEval&
     }
     for (int g = 0; g < kGroups; ++g) {
         alignas(32) float acc[kChannels];
-        for (int k = 0; k < kChannels; ++k) acc[k] = 0.0f;
+        std::memset(acc, 0, sizeof(acc));
         for (int c = 0; c < kCells; ++c) {
             if (pattern::groupOf(c) != g) continue;
-            for (int k = 0; k < kChannels; ++k) acc[k] += feat_[c][k];
+            simd::addF32(acc, feat_[c], kChannels);
         }
         for (int k = 0; k < kChannels; ++k) acc[k] *= 1.0f / 9.0f;
         node.regionScore[g] = simd::dotF32(acc, regionW_.data(), kChannels);
@@ -638,8 +784,8 @@ bool Net::save(const std::string& path, std::string* error) const {
     const std::uint32_t hidden2 = static_cast<std::uint32_t>(hidden2_);
     const std::uint32_t globals = kGlobals;
     const std::uint32_t flags = packFlags(context_, cellIdDim_);
-    const float featureScale = kFeatureScale;
-    const float policyScale = kFeatureScale * 1024.0f;
+    const float featureScale = trunkBlocks_ > 0 ? 1.0f / codebookUnit_ : kFeatureScale;
+    const float policyScale = featureScale * 1024.0f;
     const std::uint32_t valueInput = static_cast<std::uint32_t>(valueInput_);
     const std::uint32_t trunkBlocks = static_cast<std::uint32_t>(trunkBlocks_);
     const std::uint32_t trunkFilm = static_cast<std::uint32_t>(trunkFilm_);

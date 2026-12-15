@@ -164,6 +164,7 @@ TEST_CASE(trunkIncrementalMatchesRebuild) {
         if (move == kMovePass) continue;
         board.play(move);
         features.refresh(board, moveCell(move));
+        a.pushTrunk(features);  // the search's hot path: snapshot + advance
         float childGlobals[kGlobals];
         buildGlobals(board, 1, childGlobals);
         NodeEval child;
@@ -178,6 +179,7 @@ TEST_CASE(trunkIncrementalMatchesRebuild) {
             CHECK(std::fabs(child.cell[c] - childRef.cell[c]) < 1e-4f);
         board.undo();
         features.refresh(board, moveCell(move));
+        a.popTrunk(features);  // restore the snapshot; no convolutions on undo
         float backGlobals[kGlobals];
         buildGlobals(board, 1, backGlobals);
         NodeEval back;

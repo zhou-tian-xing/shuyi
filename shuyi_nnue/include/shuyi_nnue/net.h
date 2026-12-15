@@ -151,8 +151,15 @@ public:
     void numberLogits(const Features& features, const NodeEval& node, int cell,
                       float* out) const;
     // The next prepare/valueOnly rebuilds the whole spatial trunk instead of
-    // diffing against the last board.  Used by the incremental-vs-rebuild test.
-    void resetTrunkState() const { trunkInit_ = false; }
+    // diffing against the last board; the undo stack is cleared as well.
+    void resetTrunkState() const;
+    // Engine hot path, called right after Features::refresh of a played move:
+    // advance the trunk by the cells that changed and remember how to undo it.
+    // The alpha-beta edge then pays the convolutions once, not once per
+    // evaluation and not a full rebuild per leaf.
+    void pushTrunk(const Features& features) const;
+    // Restore the trunk state saved by the matching pushTrunk.
+    void popTrunk(const Features& features) const;
 
 private:
     void rebuildDerived();
@@ -161,6 +168,8 @@ private:
     // v5: keep the per-cell trunk output in step with `features` and fill
     // `feat_[c]` with the (optionally globally scaled) spatial feature of c.
     void syncTrunk(const Features& features, const float* globals) const;
+    void updateConv(const Features& features) const;
+    void applyChanged(const Features& features, const int* changed, int n) const;
     void buildTrunkContext(const float* globals, float* ctx) const;
     void prepareTrunk(const Features& features, const float* globals, NodeEval& node) const;
     void convBlock(int block, int cell, const float* in, float* out) const;
@@ -202,6 +211,9 @@ private:
     // v5 spatial trunk.
     int hidden1_ = kHidden1;
     int hidden2_ = kHidden2;
+    // Codebook unit of a v5 file (the header carries 1/256 there, finer than
+    // the 1/32 the int16 policy dots of v2 needed).
+    float codebookUnit_ = 1.0f / kFeatureScale;
     int trunkBlocks_ = 0;
     int trunkFilm_ = 0;  // 0 none, 2 post-trunk global gain/shift
     std::vector<float> filmW_, filmB_;                 // [2C][valueInput], [2C]
@@ -218,6 +230,19 @@ private:
     mutable float h1_[kCells][kChannels]{};
     mutable float h2_[kCells][kChannels]{};
     mutable float feat_[kCells][kChannels]{};
+    // Per-move undo record: the rows of h1/h2 that `pushTrunk` overwrote.
+    struct TrunkUndo {
+        bool restore = false;
+        int nChanged = 0;
+        int changed[5] = {};
+        int nH1 = 0;
+        int h1Cells[21] = {};
+        float oldH1[21][kChannels] = {};
+        int nH2 = 0;
+        int h2Cells[45] = {};
+        float oldH2[45][kChannels] = {};
+    };
+    mutable std::vector<TrunkUndo> trunkUndo_;
 };
 
 }  // namespace shuyi::nnue

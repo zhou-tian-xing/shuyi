@@ -264,7 +264,9 @@ int Searcher::buildMoves(Board& board, int ply, int cellWidth, std::uint16_t ttM
 }
 
 int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, bool pvNode) {
-    if ((++nodes_ & 2047) == 0) checkLimits();
+    // Check the clock often enough that a slow evaluation cannot overshoot the
+    // move budget by more than a few tens of milliseconds.
+    if ((++nodes_ & 511) == 0) checkLimits();
     if (stopped_) return 0;
 
     if (board.gameOver()) return terminalValue(board);
@@ -365,6 +367,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
         board.play(move);
         const int cell = moveCell(move);
         features_.refresh(board, cell);
+        net_->pushTrunk(features_);
 
         int value;
         if (i == 0) {
@@ -379,6 +382,7 @@ int Searcher::negamax(Board& board, int depth, int alpha, int beta, int ply, boo
 
         board.undo();
         features_.refresh(board, cell);
+        net_->popTrunk(features_);
         if (stopped_) return 0;
 
         if (value > best) {
@@ -433,6 +437,7 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
     tt_.newSearch();
 
     features_.reset(board, net_->codebook());
+    net_->resetTrunkState();
     for (int i = 0; i < kMaxPly; ++i) {
         frames_[i].hasEval = false;
         frames_[i].killers[0] = kMoveNone;
@@ -508,7 +513,10 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
             const std::uint16_t move = rootMoves_[i];
             const std::int64_t nodesBefore = nodes_;
             board.play(move);
-            if (move != kMovePass) features_.refresh(board, moveCell(move));
+            if (move != kMovePass) {
+                features_.refresh(board, moveCell(move));
+                net_->pushTrunk(features_);
+            }
             int value;
             if (i == 0) {
                 value = -negamax(board, depth - 1, -beta, -alpha, 1, true);
@@ -517,7 +525,10 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
                 if (value > alpha) value = -negamax(board, depth - 1, -beta, -alpha, 1, true);
             }
             board.undo();
-            if (move != kMovePass) features_.refresh(board, moveCell(move));
+            if (move != kMovePass) {
+                features_.refresh(board, moveCell(move));
+                net_->popTrunk(features_);
+            }
             if (stopped_) {
                 completed = false;
                 break;

@@ -119,6 +119,61 @@ __attribute__((target("avx2"))) std::int32_t dotI16Avx2(const std::int16_t* a, c
     return out;
 }
 
+void axpyF32Scalar(float* acc, const float* x, const float* w, int n) {
+    for (int i = 0; i < n; ++i) acc[i] += x[i] * w[i];
+}
+
+__attribute__((target("avx2,fma"))) void axpyF32Avx2(float* acc, const float* x, const float* w,
+                                                    int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(acc + i, _mm256_fmadd_ps(_mm256_loadu_ps(x + i),
+                                                  _mm256_loadu_ps(w + i),
+                                                  _mm256_loadu_ps(acc + i)));
+    for (; i < n; ++i) acc[i] += x[i] * w[i];
+}
+
+void affineF32Scalar(float* dst, const float* src, const float* mul, const float* add, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = src[i] * mul[i] + add[i];
+}
+
+__attribute__((target("avx2,fma"))) void affineF32Avx2(float* dst, const float* src,
+                                                      const float* mul, const float* add,
+                                                      int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(_mm256_loadu_ps(src + i),
+                                                  _mm256_loadu_ps(mul + i),
+                                                  _mm256_loadu_ps(add + i)));
+    for (; i < n; ++i) dst[i] = src[i] * mul[i] + add[i];
+}
+
+void addF32Scalar(float* dst, const float* src, int n) {
+    for (int i = 0; i < n; ++i) dst[i] += src[i];
+}
+
+__attribute__((target("avx2"))) void addF32Avx2(float* dst, const float* src, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i),
+                                                _mm256_loadu_ps(src + i)));
+    for (; i < n; ++i) dst[i] += src[i];
+}
+
+void maxF32Scalar(float* dst, const float* src, int n) {
+    for (int i = 0; i < n; ++i)
+        if (src[i] > dst[i]) dst[i] = src[i];
+}
+
+__attribute__((target("avx2"))) void maxF32Avx2(float* dst, const float* src, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, _mm256_max_ps(_mm256_loadu_ps(dst + i),
+                                                _mm256_loadu_ps(src + i)));
+    for (; i < n; ++i)
+        if (src[i] > dst[i]) dst[i] = src[i];
+}
+
 #endif  // SHUYI_NNUE_X86
 
 bool detectAvx2() {
@@ -134,15 +189,27 @@ const bool gAvx2 = detectAvx2();
 using GemvFn = void (*)(float*, const float*, const float*, const float*, int, int);
 using DotF32Fn = float (*)(const float*, const float*, int);
 using DotI16Fn = std::int32_t (*)(const std::int16_t*, const std::int16_t*, int);
+using AxpyFn = void (*)(float*, const float*, const float*, int);
+using AffineFn = void (*)(float*, const float*, const float*, const float*, int);
+using AddFn = void (*)(float*, const float*, int);
+using MaxFn = void (*)(float*, const float*, int);
 
 #if defined(SHUYI_NNUE_X86)
 const GemvFn kGemv = gAvx2 ? gemvF32Avx2 : gemvF32Scalar;
 const DotF32Fn kDotF32 = gAvx2 ? dotF32Avx2 : dotF32Scalar;
 const DotI16Fn kDotI16 = gAvx2 ? dotI16Avx2 : dotI16Scalar;
+const AxpyFn kAxpy = gAvx2 ? axpyF32Avx2 : axpyF32Scalar;
+const AffineFn kAffine = gAvx2 ? affineF32Avx2 : affineF32Scalar;
+const AddFn kAdd = gAvx2 ? addF32Avx2 : addF32Scalar;
+const MaxFn kMax = gAvx2 ? maxF32Avx2 : maxF32Scalar;
 #else
 const GemvFn kGemv = gemvF32Scalar;
 const DotF32Fn kDotF32 = dotF32Scalar;
 const DotI16Fn kDotI16 = dotI16Scalar;
+const AxpyFn kAxpy = axpyF32Scalar;
+const AffineFn kAffine = affineF32Scalar;
+const AddFn kAdd = addF32Scalar;
+const MaxFn kMax = maxF32Scalar;
 #endif
 
 }  // namespace
@@ -152,6 +219,16 @@ void gemvF32(float* y, const float* W, const float* x, const float* bias, int ro
 }
 
 float dotF32(const float* a, const float* b, int n) { return kDotF32(a, b, n); }
+
+void axpyF32(float* acc, const float* x, const float* w, int n) { kAxpy(acc, x, w, n); }
+
+void affineF32(float* dst, const float* src, const float* mul, const float* add, int n) {
+    kAffine(dst, src, mul, add, n);
+}
+
+void addF32(float* dst, const float* src, int n) { kAdd(dst, src, n); }
+
+void maxF32(float* dst, const float* src, int n) { kMax(dst, src, n); }
 
 std::int32_t dotI16(const std::int16_t* a, const std::int16_t* b, int n) {
     return kDotI16(a, b, n);

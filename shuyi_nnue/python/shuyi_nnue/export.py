@@ -35,6 +35,10 @@ VERSION_TRUNK = 5  # v5 reads the spatial trunk output (float policy weights)
 CONTEST = 18
 VALUE_INPUT_SPATIAL = 28 * 32 + 18 + 24  # 938: pooled blocks + ledger + globals
 VALUE_INPUT_TRUNK = 11 * 32 + 24  # 376: mean + 9 region means + max + globals
+# v5 stores the codebook at a finer unit than the int16 policy dot of v2 needed:
+# the spatial trunk is float, so the only quantisation left is the codebook
+# itself, and 1/32 was visibly coarser than the trained features.
+V5_FEATURE_SCALE = 256.0
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
@@ -80,8 +84,8 @@ class Arrays:
         return self.codebook.shape[1]
 
 
-def quantize_codebook(weights: np.ndarray) -> np.ndarray:
-    return np.clip(np.rint(weights.astype(np.float64) * FEATURE_SCALE),
+def quantize_codebook(weights: np.ndarray, scale: float = FEATURE_SCALE) -> np.ndarray:
+    return np.clip(np.rint(weights.astype(np.float64) * scale),
                    -CODEBOOK_CLAMP, CODEBOOK_CLAMP).astype(np.int16)
 
 
@@ -186,12 +190,12 @@ def write_trunk_model(path: str | Path, model) -> None:
     with torch.no_grad():
         codebook = (model.codebook.weight if hasattr(model.codebook, "weight")
                     else model.codebook.table())
-        codebook = quantize_codebook(codebook.detach().cpu().numpy())
+        codebook = quantize_codebook(codebook.detach().cpu().numpy(), V5_FEATURE_SCALE)
         flags = 1 | (context << 8)
         header = struct.pack(
             "<8sIIIIIIIIffIIII",
             MAGIC, VERSION_TRUNK, channels, CODEBOOK_SIZE, 9, hidden1, hidden2,
-            int(model.globals_dim), flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE,
+            int(model.globals_dim), flags, V5_FEATURE_SCALE, V5_FEATURE_SCALE * POLICY_SCALE,
             value_input, int(model.trunk_blocks), film, 0,
         )
         assert len(header) == HEADER_SIZE

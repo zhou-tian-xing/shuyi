@@ -71,7 +71,8 @@ def main() -> int:
     with torch.no_grad():
         table = (model.codebook.weight if hasattr(model.codebook, "weight")
                  else model.codebook.table()).detach().cpu().numpy()
-    quantised = export.quantize_codebook(table).astype(np.float32) / export.FEATURE_SCALE
+    quantised = (export.quantize_codebook(table, export.V5_FEATURE_SCALE).astype(np.float32)
+                 / export.V5_FEATURE_SCALE)
 
     class QuantisedTable(torch.nn.Module):
         def __init__(self, values):
