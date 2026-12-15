@@ -76,6 +76,7 @@ void applyLimitOverrides(SearchLimits& limits) {
     readLimit(limits.movesPerDepth, "SHUYI_NNUE_MOVES_PER_DEPTH");
     readLimit(limits.movesMax, "SHUYI_NNUE_MOVES_MAX");
     readLimit(limits.rootCells, "SHUYI_NNUE_ROOT_CELLS");
+    readLimit(limits.rootMoveLimit, "SHUYI_NNUE_ROOT_MOVES");
     readLimit(limits.exactPlies, "SHUYI_NNUE_EXACT_PLIES");
 }
 
@@ -496,6 +497,9 @@ SearchResult Searcher::search(Board& board, const SearchLimits& limits) {
                          [](const auto& a, const auto& b) { return a.first > b.first; });
         rootMoves_.clear();
         for (const auto& entry : scored) rootMoves_.push_back(entry.second);
+        if (limits_.rootMoveLimit > 0 &&
+            rootMoves_.size() > static_cast<std::size_t>(limits_.rootMoveLimit))
+            rootMoves_.resize(static_cast<std::size_t>(limits_.rootMoveLimit));
     }
     const int rootCount = static_cast<int>(rootMoves_.size());
     rootScores_.assign(rootCount, -kScoreInf);

@@ -219,7 +219,10 @@ def main() -> int:
             b.close()
         red_win = 1 if total > 0 else (-1 if total < 0 else 0)
         if red_win == 0:
-            outcome = 0.0
+            # A drawn total (P + A = 0, reachable at an integer A) is half a
+            # point for either side; scoring it 0.0 counted every draw as an A
+            # loss and printed it under "loses".
+            outcome = 0.5
         else:
             outcome = 1.0 if (red_win > 0) == a_is_red else 0.0
         scores.append(outcome)

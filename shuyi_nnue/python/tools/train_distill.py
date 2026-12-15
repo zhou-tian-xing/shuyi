@@ -225,6 +225,12 @@ def main() -> int:
     parser.add_argument("--torch-in", default="",
                         help="torch checkpoint (.pt) from a --trunk-blocks run; use with "
                              "--eval-only or to initialise a prototype")
+    parser.add_argument("--hand-shuffle", type=float, default=0.0,
+                        help="fraction of training rows whose 18 hand counts are "
+                             "replaced by another row's.  The hands follow from the "
+                             "board, so the value target is untouched; the network "
+                             "just cannot lean on the self-play hand style, which is "
+                             "what failed to transfer to V0 games")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -351,19 +357,27 @@ def main() -> int:
     total_steps = steps_per_epoch * args.epochs
     warmed = 0
 
-    def batch_inputs(batch: np.ndarray):
+    def batch_inputs(batch: np.ndarray, shuffle: bool = True):
         b = boards[batch]
         idx_t = torch.from_numpy(indices[batch].astype(np.int64)).to(device)
-        g = torch.from_numpy(globals_batch(b, sides[batch], plies[batch], raw[batch],
-                                          a_half[batch])).to(device)
+        g_np = globals_batch(b, sides[batch], plies[batch], raw[batch], a_half[batch])
+        if shuffle and args.hand_shuffle > 0.0 and len(batch) > 1:
+            # Extra rows, not replacements: the board still explains the target.
+            # Done on the host: a device-side `mask.any()` would sync the GPU
+            # every step, and this was a third of the step time.
+            mask = np.random.random(len(batch)) < args.hand_shuffle
+            if mask.any():
+                perm = np.random.permutation(len(batch))
+                g_np[mask, :18] = g_np[perm[mask], :18]
+        g = torch.from_numpy(g_np).to(device)
         legal = torch.from_numpy(legal_masks(b, sides[batch]).reshape(len(batch), POLICY)).to(device)
         if args.spatial:
             contest = torch.from_numpy(export.contest_from_boards(b)).to(device)
             return idx_t, g, contest, legal
         return idx_t, g, None, legal
 
-    def loss_and_stats(batch: np.ndarray):
-        idx_t, g, contest, legal = batch_inputs(batch)
+    def loss_and_stats(batch: np.ndarray, shuffle: bool = True):
+        idx_t, g, contest, legal = batch_inputs(batch, shuffle)
         out = model(idx_t, g, contest)
         if args.target == "cell":
             legal = legal.reshape(len(batch), CELLS, 9).any(dim=2)
@@ -407,7 +421,9 @@ def main() -> int:
             chunks = 0
             for begin in range(0, len(sample), args.batch):
                 batch = sample[begin : begin + args.batch]
-                for i, v in enumerate(loss_and_stats(batch)):
+                # Validation must not shuffle hands: the metric has to be the
+                # one the exported net sees on a real board.
+                for i, v in enumerate(loss_and_stats(batch, shuffle=False)):
                     totals[i] += float(v)
                 chunks += 1
         return [v / max(1, chunks) for v in totals]

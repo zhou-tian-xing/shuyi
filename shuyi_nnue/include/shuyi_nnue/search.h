@@ -39,6 +39,10 @@ struct SearchLimits {
     int maxTimeMs = 0;          // 0 = no clock
     // Root shortlist: cells, not moves.  0 means "every legal move".
     int rootCells = 40;
+    // Cap on the root moves actually searched after ordering.  Each kept cell
+    // brings ~5 legal numbers, so rootCells=20 is ~100 root moves: the root is
+    // where most of a 300 ms search goes.  0 means no cap.
+    int rootMoveLimit = 0;
     // Interior shortlist: cellsBase + cellsPerDepth * (depth - 1), capped.
     int cellsBase = 10;
     int cellsPerDepth = 3;
@@ -62,7 +66,8 @@ struct SearchLimits {
 // Environment overrides for tuning runs: SHUYI_NNUE_CELLS_BASE,
 // SHUYI_NNUE_CELLS_PER_DEPTH, SHUYI_NNUE_CELLS_MAX, SHUYI_NNUE_MOVES_BASE,
 // SHUYI_NNUE_MOVES_PER_DEPTH, SHUYI_NNUE_MOVES_MAX, SHUYI_NNUE_ROOT_CELLS,
-// SHUYI_NNUE_EXACT_PLIES.  Unset or unparsable variables leave the field alone.
+// SHUYI_NNUE_ROOT_MOVES, SHUYI_NNUE_EXACT_PLIES.  Unset or unparsable variables
+// leave the field alone.
 void applyLimitOverrides(SearchLimits& limits);
 
 struct RootMoveInfo {
