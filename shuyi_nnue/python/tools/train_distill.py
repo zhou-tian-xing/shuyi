@@ -206,6 +206,25 @@ def main() -> int:
                         help="positions of the validation split to score; 0 scores all")
     parser.add_argument("--min-codebook-count", type=int, default=1,
                         help="zero codebook rows that fewer than this many positions touch")
+    parser.add_argument("--trunk-blocks", type=int, default=0,
+                        help="depthwise-separable 3x3 blocks over the 9x9 pattern grid; "
+                             "0 keeps the pooled-only student (the exported formats)")
+    parser.add_argument("--hidden1", type=int, default=64,
+                        help="value head hidden width (prototypes only; the exported "
+                             "formats fix it at 64)")
+    parser.add_argument("--hidden2", type=int, default=32,
+                        help="value head second hidden width (prototypes only)")
+    parser.add_argument("--trunk-film", choices=("pre", "post", "none"), default="pre",
+                        help="where the global gain/shift acts: on the pattern grid before "
+                             "the convolutions, on their output (cheap to keep incremental), "
+                             "or not at all")
+    parser.add_argument("--win-target", choices=("rootvalue", "outcome", "blend"),
+                        default="rootvalue",
+                        help="target for the win head: the shard's searched rootValue, "
+                             "the terminal outcome derived from the final score, or their mean")
+    parser.add_argument("--torch-in", default="",
+                        help="torch checkpoint (.pt) from a --trunk-blocks run; use with "
+                             "--eval-only or to initialise a prototype")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -245,7 +264,20 @@ def main() -> int:
 
     score_target = torch.from_numpy(np.clip(
         corpus[args.score_field][:n_all].astype(np.float32), -40, 40))
-    win_target = torch.from_numpy(corpus["win"][:n_all].astype(np.float32))
+    root_target = torch.from_numpy(corpus["win"][:n_all].astype(np.float32))
+    # The final total is P + A from the mover's perspective and A is a half
+    # point, so it is never exactly zero in this corpus; keep 0.5 for the
+    # symmetric case anyway (a gate match at an integer A can draw).
+    outcome_target = torch.where(
+        score_target > 0.5, torch.ones_like(score_target),
+        torch.where(score_target < -0.5, torch.zeros_like(score_target),
+                    torch.full_like(score_target, 0.5)))
+    if args.win_target == "rootvalue":
+        win_target = root_target
+    elif args.win_target == "outcome":
+        win_target = outcome_target
+    else:
+        win_target = 0.5 * (root_target + outcome_target)
     if sparse:
         # int32 keeps the top-48 table at 8 bytes per entry per position;
         # gather wants int64, and that cast is cheaper per batch than for
@@ -276,10 +308,25 @@ def main() -> int:
 
     model = ShuyiNnue(context=args.context, attn=args.attn,
                       cell_mlp=args.cell_mlp, cell_id=args.cell_id,
-                      spatial=bool(args.spatial), codebook=args.codebook,
+                      spatial=bool(args.spatial) and not args.trunk_blocks,
+                      codebook=args.codebook,
                       codebook_state=args.codebook_state,
-                      codebook_hidden=args.codebook_hidden)
-    if args.resume:
+                      codebook_hidden=args.codebook_hidden,
+                      trunk_blocks=args.trunk_blocks,
+                      trunk_film=args.trunk_film,
+                      hidden1=args.hidden1, hidden2=args.hidden2)
+    if not args.trunk_blocks and (args.hidden1 != 64 or args.hidden2 != 32):
+        raise SystemExit("--hidden1/--hidden2 only apply to --trunk-blocks prototypes; "
+                         "the SHUYINUE formats fix the value head at 64/32")
+    if args.torch_in:
+        blob = torch.load(args.torch_in, map_location="cpu", weights_only=False)
+        model = ShuyiNnue(**blob["config"])
+        model.load_state_dict(blob["state"])
+        # The checkpoint knows which codebook it trained; keep the optimiser
+        # branch (table vs mapping) consistent with it.
+        args.codebook = model.codebook_mode
+        print(f"loaded torch checkpoint {args.torch_in}", flush=True)
+    elif args.resume:
         load_weights_into(model, args.resume)
         print(f"resumed from {args.resume}", flush=True)
     model = model.to(device)
@@ -346,12 +393,17 @@ def main() -> int:
             top1_hit = (torch.argmax(masked, dim=1) == target_top).float().mean()
             top5_hit = (top5 == target_top[:, None]).any(dim=1).float().mean()
             score_mae = (out["score"] - score_target[batch].to(device)).abs().mean()
-        return total, policy, value, win, top1_hit, top5_hit, score_mae
+        with torch.no_grad():
+            win_root = F.binary_cross_entropy_with_logits(
+                out["win"], root_target[batch].to(device))
+            win_outcome = F.binary_cross_entropy_with_logits(
+                out["win"], outcome_target[batch].to(device))
+        return total, policy, value, win, top1_hit, top5_hit, score_mae, win_root, win_outcome
 
     def evaluate(sample: np.ndarray) -> list[float]:
         model.eval()
         with torch.no_grad():
-            totals = [0.0] * 7
+            totals = [0.0] * 9
             chunks = 0
             for begin in range(0, len(sample), args.batch):
                 batch = sample[begin : begin + args.batch]
@@ -363,13 +415,14 @@ def main() -> int:
     def report(tag: str, totals: list[float]) -> None:
         print(f"{tag}: val loss {totals[0]:.4f} policy {totals[1]:.4f} "
               f"value {totals[2]:.4f} win {totals[3]:.4f} | top1 {totals[4]:.3f} "
-              f"top5 {totals[5]:.3f} scoreMAE {totals[6]:.2f}", flush=True)
+              f"top5 {totals[5]:.3f} scoreMAE {totals[6]:.2f} | "
+              f"BCE(root) {totals[7]:.4f} BCE(outcome) {totals[8]:.4f}", flush=True)
 
     if args.eval_only:
         # One yardstick for every checkpoint: the same held-out games, whether
         # or not the model was trained on this corpus.
         sample = val_idx if args.val_limit <= 0 else val_idx[: args.val_limit]
-        report(f"eval {args.resume or 'scratch'}", evaluate(sample))
+        report(f"eval {args.torch_in or args.resume or 'scratch'}", evaluate(sample))
         return 0
 
     start = time.time()
@@ -382,7 +435,7 @@ def main() -> int:
         steps = 0
         for begin in range(0, len(order), args.batch):
             batch = order[begin : begin + args.batch]
-            total, policy, value, win, t1, t5, mae = loss_and_stats(batch)
+            total, policy, value, win, t1, t5, mae, _, _ = loss_and_stats(batch)
             lr_scale = max(0.05, 0.5 * (1.0 + math.cos(math.pi * warmed / max(1, total_steps))))
             bases = ((args.lr,) if args.codebook == "mapping"
                      else (args.codebook_lr, args.lr))
@@ -414,6 +467,18 @@ def main() -> int:
 
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        if args.trunk_blocks:
+            # A spatial trunk has no SHUYINUE file format yet; keep torch
+            # checkpoints so the prototype can be probed before any C++ work.
+            def save_ckpt(path: Path) -> None:
+                torch.save({"config": model.config_dict(), "state": model.state_dict(),
+                            "epoch": epoch}, path)
+            save_ckpt(out_path)
+            save_ckpt(out_path.with_name(f"{out_path.stem}_e{epoch}{out_path.suffix}"))
+            if best_loss is None or totals[0] < best_loss:
+                best_loss = totals[0]
+                save_ckpt(out_path.with_name(f"{out_path.stem}_best{out_path.suffix}"))
+            continue
         arrays = export.arrays_from_torch(model)
         # The end of the run is not always the best epoch (val loss turns at
         # some point), so keep every epoch and mark the best one; `--out` still
@@ -427,8 +492,11 @@ def main() -> int:
                 out_path.with_name(f"{out_path.stem}_best{out_path.suffix}"), arrays)
 
     final = Path(args.out)
-    export.write_model(final, export.arrays_from_torch(model))
-    print(f"wrote {final} ({final.stat().st_size / 1e6:.1f} MB)")
+    if args.trunk_blocks:
+        print(f"wrote {final} (torch checkpoint)")
+    else:
+        export.write_model(final, export.arrays_from_torch(model))
+        print(f"wrote {final} ({final.stat().st_size / 1e6:.1f} MB)")
     return 0
 
 

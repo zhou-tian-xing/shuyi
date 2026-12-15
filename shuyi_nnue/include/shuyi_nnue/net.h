@@ -84,6 +84,14 @@ constexpr int kContestOffset = kColOffset + 9 * kChannels;   // 896
 constexpr int kGlobalsOffset = kContestOffset + kContest;    // 914
 constexpr int kValueInput = kGlobalsOffset + kGlobals;       // 938
 constexpr int kValueInputLegacy = 10 * kChannels + kGlobals;  // 344
+// v5: the value head reads the pooled spatial trunk, which adds the per-channel
+// maximum over the board to mean + region means (the cheap "is there a threat
+// anywhere" statistic).  The pattern grid itself is mixed by depthwise-separable
+// 3x3 blocks before the heads see it.
+constexpr int kValueInputTrunk = 11 * kChannels + kGlobals;  // 376
+constexpr int kHidden1Max = 128;
+constexpr int kHidden2Max = 64;
+constexpr int kTrunkMax = 2;
 constexpr int kHidden1 = 64;
 constexpr int kHidden2 = 32;
 constexpr int kContext = 8;  // default width of the global modulation vector
@@ -126,6 +134,8 @@ public:
     bool save(const std::string& path, std::string* error = nullptr) const;
     // Deterministic weights, for tests and for searching with a random net.
     void initRandom(std::uint64_t seed);
+    // Deterministic v5 weights with a spatial trunk, for the incremental test.
+    void initRandomTrunk(std::uint64_t seed, int blocks = 2, int film = 2);
     void initZero();
     bool loaded() const { return loaded_; }
 
@@ -140,16 +150,28 @@ public:
     // Per-number logits for one cell, given the node it belongs to.
     void numberLogits(const Features& features, const NodeEval& node, int cell,
                       float* out) const;
+    // The next prepare/valueOnly rebuilds the whole spatial trunk instead of
+    // diffing against the last board.  Used by the incremental-vs-rebuild test.
+    void resetTrunkState() const { trunkInit_ = false; }
 
 private:
     void rebuildDerived();
     void buildContext(const Features& features, const float* globals, float* ctx) const;
     void valueFromContext(const float* ctx, NetOut& out) const;
+    // v5: keep the per-cell trunk output in step with `features` and fill
+    // `feat_[c]` with the (optionally globally scaled) spatial feature of c.
+    void syncTrunk(const Features& features, const float* globals) const;
+    void buildTrunkContext(const float* globals, float* ctx) const;
+    void prepareTrunk(const Features& features, const float* globals, NodeEval& node) const;
+    void convBlock(int block, int cell, const float* in, float* out) const;
 
     bool loaded_ = false;
     std::vector<std::int16_t> codebook_;
 
     std::vector<std::int16_t> cellW_;
+    // v5 carries the policy weights as float (the spatial features are float,
+    // so there is nothing to gain from the int16 quantisation there).
+    std::vector<float> cellWf_, numWf_, modWf_;
     float cellB_ = 0.0f;
     std::vector<float> cellPos_;
     std::vector<std::int16_t> numW_;
@@ -176,6 +198,26 @@ private:
     std::vector<float> vW1_, vB1_, vW2_, vB2_, vW3_, vW4_;
     float vB3_ = 0.0f;
     float vB4_ = 0.0f;
+
+    // v5 spatial trunk.
+    int hidden1_ = kHidden1;
+    int hidden2_ = kHidden2;
+    int trunkBlocks_ = 0;
+    int trunkFilm_ = 0;  // 0 none, 2 post-trunk global gain/shift
+    std::vector<float> filmW_, filmB_;                 // [2C][valueInput], [2C]
+    std::vector<float> trunkDw_, trunkDwB_;            // per block: [9][C], [C]
+    std::vector<float> trunkPw_, trunkPwB_;            // per block: [C][C], [C]
+    // The trunk state follows the last board the net was asked about.  The
+    // engine is single-threaded per Net; a second board (new search, undo, the
+    // opponent's reply) is picked up by diffing the 81 pattern indices, so the
+    // state is correct even if the caller jumps.  A jump of more than a few
+    // cells falls back to a full rebuild.
+    mutable bool trunkInit_ = false;
+    mutable std::int32_t lastPattern_[kCells]{};
+    mutable float eGrid_[kCells][kChannels]{};
+    mutable float h1_[kCells][kChannels]{};
+    mutable float h2_[kCells][kChannels]{};
+    mutable float feat_[kCells][kChannels]{};
 };
 
 }  // namespace shuyi::nnue

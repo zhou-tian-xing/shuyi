@@ -45,6 +45,7 @@ import arch_nbtft  # noqa: E402
 import train_model  # noqa: E402
 from shuyi_nnue import export, patterns  # noqa: E402
 from shuyi_nnue.board import Board, raw_scores  # noqa: E402
+from shuyi_nnue.model import ShuyiNnue  # noqa: E402
 
 TEACHER = (REPO / "runs/training/tf2-b12c336nbt2-nopass-20261208/gen_021/models"
                   / "tf2-b12c336nbt2-s1212587-d23511651.bin")
@@ -164,10 +165,33 @@ def binary_metrics(pred: np.ndarray, won: np.ndarray) -> str:
             f"sign-wrong {wrong.mean():.2f} confident-wrong {confident_wrong.mean():.2f}")
 
 
+def within_side_corr(pred: np.ndarray, target: np.ndarray, sides: np.ndarray) -> float:
+    """Correlation after removing each side's mean.
+
+    The alpha-beta search orders siblings, which all have the same side to move,
+    so a constant "side-to-move" bias is harmless; what matters is whether the
+    head ranks positions of one side correctly.  The plain correlation mixes the
+    two and is dominated by how well the colour prior transfers.
+    """
+    a = pred.astype(np.float64).copy()
+    b = target.astype(np.float64).copy()
+    for sd in (0, 1):
+        m = sides == sd
+        if m.any():
+            a[m] -= a[m].mean()
+            b[m] -= b[m].mean()
+    if a.std() == 0 or b.std() == 0:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--match", default=str(REPO / "build/shuyi_nnue/runs/match_gate_v2m32b_v0.json"))
     parser.add_argument("--model", default=str(REPO / "build/shuyi_nnue/runs/nnue_v2m32b_best.bin"))
+    parser.add_argument("--torch-model", default="",
+                        help="torch checkpoint from a --trunk-blocks training run "
+                             "(takes precedence over --model)")
     parser.add_argument("--teacher", default=str(TEACHER))
     parser.add_argument("--komi", type=float, default=1.0)
     parser.add_argument("--stride", type=int, default=1, help="evaluate every Nth ply")
@@ -201,14 +225,29 @@ def main() -> int:
           f"|m|>=8: {(np.abs(final_mover) >= 8).mean():.2f}")
 
     # Student.
-    arrays = export.read_model(args.model)
     idx, g, _ = student_batch(positions, 2.0 * args.komi)
-    contest = None
-    if arrays.spatial:
-        boards = np.stack([p["flat"] for p in positions])
-        contest = export.contest_from_boards(boards)
-    out = export.numpy_forward(arrays, idx, g, contest)
-    s_win, s_score, s_num = out["win"], out["score"], out["num"].reshape(-1, POLICY)
+    if args.torch_model:
+        model = ShuyiNnue.from_checkpoint(args.torch_model)
+        contest = None
+        if model.spatial:
+            boards = np.stack([p["flat"] for p in positions])
+            contest = export.contest_from_boards(boards)
+        with torch.no_grad():
+            out = model(torch.from_numpy(idx.astype(np.int64)), torch.from_numpy(g),
+                        None if contest is None else torch.from_numpy(contest))
+        # ShuyiNnue.forward returns the win *logit* (the loss is BCE-with-logits);
+        # the exported numpy_forward already applies the sigmoid.  Normalise here.
+        s_win = torch.sigmoid(out["win"]).numpy()
+        s_score = out["score"].numpy()
+        s_num = out["num"].reshape(-1, POLICY).numpy()
+    else:
+        arrays = export.read_model(args.model)
+        contest = None
+        if arrays.spatial:
+            boards = np.stack([p["flat"] for p in positions])
+            contest = export.contest_from_boards(boards)
+        out = export.numpy_forward(arrays, idx, g, contest)
+        s_win, s_score, s_num = out["win"], out["score"], out["num"].reshape(-1, POLICY)
     # Legal mask.
     legal = np.zeros((len(positions), POLICY), dtype=bool)
     for i, p in enumerate(positions):
@@ -238,11 +277,15 @@ def main() -> int:
         fm = final_mover[mask]
         print(f"  final mover mean {fm.mean():+.2f} std {fm.std():.2f}  mover-win {w.mean():.2f}")
         print(f"  student win : {binary_metrics(s_win[mask], w)}")
+        print(f"  student within-side: win corr {within_side_corr(s_win[mask], w, sides[mask]):+.3f} "
+              f"score corr {within_side_corr(s_score[mask], fm, sides[mask]):+.3f}")
         print(f"  student score: MAE {np.abs(s_score[mask] - fm).mean():.2f} "
               f"corr {np.corrcoef(s_score[mask], fm)[0, 1]:+.3f} "
               f"mean {s_score[mask].mean():+.2f} std {s_score[mask].std():.2f}")
         if t_win is not None:
             print(f"  teacher win : {binary_metrics(t_win[mask], w)}")
+            print(f"  teacher within-side: win corr {within_side_corr(t_win[mask], w, sides[mask]):+.3f} "
+                  f"score corr {within_side_corr(t_score[mask], fm, sides[mask]):+.3f}")
             print(f"  teacher score: MAE {np.abs(t_score[mask] - fm).mean():.2f} "
                   f"corr {np.corrcoef(t_score[mask], fm)[0, 1]:+.3f} "
                   f"mean {t_score[mask].mean():+.2f} std {t_score[mask].std():.2f}")

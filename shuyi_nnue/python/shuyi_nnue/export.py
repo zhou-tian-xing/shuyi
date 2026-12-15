@@ -31,8 +31,10 @@ MAGIC = b"SHUYINUE"
 VERSION = 2
 VERSION_CELL_ID = 3  # v3 appends the per-cell identity query
 VERSION_SPATIAL = 4  # v4 appends rows, columns and the number ledger
+VERSION_TRUNK = 5  # v5 reads the spatial trunk output (float policy weights)
 CONTEST = 18
 VALUE_INPUT_SPATIAL = 28 * 32 + 18 + 24  # 938: pooled blocks + ledger + globals
+VALUE_INPUT_TRUNK = 11 * 32 + 24  # 376: mean + 9 region means + max + globals
 HEADER_SIZE = 64
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
@@ -156,6 +158,87 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
         if cell_id_dim:
             put_i16(arrays.cell_id)
             put_f32(arrays.cell_key)
+
+
+def write_trunk_model(path: str | Path, model) -> None:
+    """Write the v5 file for a `ShuyiNnue` trained with a spatial trunk.
+
+    v5 is a clean break from the quantised v2 layout: the spatial features are
+    float, so the policy weights are stored as float too and the codebook alone
+    keeps its int16 unit.  The header carries the trunk depth and where the
+    global film acts; the engine refuses a pre-trunk film because that would
+    change all 81 cells on every move and give up the incremental update.
+    """
+    import torch
+
+    if not getattr(model, "trunk_blocks", 0):
+        raise ValueError("write_trunk_model needs a model trained with --trunk-blocks > 0")
+    channels = int(model.channels)
+    hidden1 = int(model.hidden1)
+    hidden2 = int(model.hidden2)
+    value_input = int(model.value_inputs)
+    assert value_input == 11 * channels + int(model.globals_dim), value_input
+    assert channels == 32, "the engine's pattern width is fixed at 32"
+    context = int(model.context)
+    film = {"none": 0, "pre": 1, "post": 2}[model.trunk_film]
+    if film == 1:
+        raise ValueError("v5 cannot express a pre-trunk film; use --trunk-film post")
+    with torch.no_grad():
+        codebook = (model.codebook.weight if hasattr(model.codebook, "weight")
+                    else model.codebook.table())
+        codebook = quantize_codebook(codebook.detach().cpu().numpy())
+        flags = 1 | (context << 8)
+        header = struct.pack(
+            "<8sIIIIIIIIffIIII",
+            MAGIC, VERSION_TRUNK, channels, CODEBOOK_SIZE, 9, hidden1, hidden2,
+            int(model.globals_dim), flags, FEATURE_SCALE, FEATURE_SCALE * POLICY_SCALE,
+            value_input, int(model.trunk_blocks), film, 0,
+        )
+        assert len(header) == HEADER_SIZE
+        with open(path, "wb") as handle:
+            handle.write(header)
+
+            def put_f(a):
+                handle.write(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+
+            def put_scalar(v):
+                handle.write(struct.pack("<f", float(v)))
+
+            handle.write(np.ascontiguousarray(codebook, dtype=np.int16).tobytes())
+            put_f(model.cell_w.detach().cpu().numpy())
+            put_scalar(model.cell_b.detach().cpu())
+            put_f(model.cell_pos.detach().cpu().numpy())
+            put_f(model.num_w.detach().cpu().numpy())
+            put_f(model.num_b.detach().cpu().numpy())
+            put_f(model.num_pos.detach().cpu().numpy())
+            put_f(model.reg_w.detach().cpu().numpy())
+            put_f(model.mod_w.detach().cpu().numpy())          # [context][C]
+            put_f(model.mod_h.weight.detach().cpu().numpy())   # [context][valueInput]
+            put_f(model.mod_h.bias.detach().cpu().numpy())
+            put_f(model.num_ctx.detach().cpu().numpy())        # [9][valueInput]
+            put_f(model.v1.weight.detach().cpu().numpy())      # [h1][valueInput]
+            put_f(model.v1.bias.detach().cpu().numpy())
+            put_f(model.v2.weight.detach().cpu().numpy())      # [h2][h1]
+            put_f(model.v2.bias.detach().cpu().numpy())
+            put_f(model.v3.weight.detach().cpu().numpy())
+            put_scalar(model.v3.bias.detach().cpu())
+            put_f(model.v4.weight.detach().cpu().numpy())
+            put_scalar(model.v4.bias.detach().cpu())
+            if film:
+                put_f(model.film.weight.detach().cpu().numpy())  # [2C][valueInput]
+                put_f(model.film.bias.detach().cpu().numpy())
+            # The engine reads one block of each tensor across all blocks:
+            # [dw of every block][dw bias][pointwise of every block][pw bias].
+            for block in model.trunk:
+                # depthwise: [channel][3][3] -> [offset][channel] (row-major offsets)
+                dw = block.depthwise.weight.detach().cpu().numpy()[:, 0, :, :]
+                put_f(np.ascontiguousarray(dw.reshape(channels, 9).T))
+            for block in model.trunk:
+                put_f(block.depthwise.bias.detach().cpu().numpy())
+            for block in model.trunk:
+                put_f(block.pointwise.weight.detach().cpu().numpy()[:, :, 0, 0])
+            for block in model.trunk:
+                put_f(block.pointwise.bias.detach().cpu().numpy())
 
 
 def read_model(path: str | Path) -> Arrays:

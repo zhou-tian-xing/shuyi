@@ -114,3 +114,76 @@ TEST_CASE(netFeatureScaleMatchesFormat) {
     CHECK(kRowOffset == 10 * kChannels);
     CHECK(kGlobalsOffset + kGlobals == kValueInput);
 }
+
+TEST_CASE(trunkIncrementalMatchesRebuild) {
+    // A v5 net keeps the spatial trunk incrementally: a move changes at most
+    // five cells' cross patterns, so only the cells whose 3x3 neighbourhood
+    // intersects a change are recomputed.  `a` syncs from the previous board;
+    // `b` is reset and rebuilt from scratch for every position.  They must
+    // agree, including after an undo, and the leaf path must match prepare.
+    const int blocks = 2;
+    const std::uint64_t seed = 20261215u;
+    Net a;
+    a.initRandomTrunk(seed, blocks, 2);
+    Net b;
+    b.initRandomTrunk(seed, blocks, 2);
+    Board board;
+    board.reset(shuyi::Ruleset::NoPass);
+    Features features;
+    features.reset(board, a.codebook());
+    std::mt19937 rng(31u);
+    for (int ply = 0; ply < 40; ++ply) {
+        float globals[kGlobals];
+        buildGlobals(board, 1, globals);
+        NodeEval na;
+        a.prepare(features, globals, na);
+
+        Features fb;
+        fb.reset(board, b.codebook());
+        b.resetTrunkState();
+        NodeEval nb;
+        b.prepare(fb, globals, nb);
+        CHECK(std::fabs(na.score - nb.score) < 1e-4f);
+        CHECK(std::fabs(na.win - nb.win) < 1e-5f);
+        for (int c = 0; c < kCells; ++c) {
+            CHECK(std::fabs(na.cell[c] - nb.cell[c]) < 1e-4f);
+            float la[9];
+            float lb[9];
+            a.numberLogits(features, na, c, la);
+            b.numberLogits(fb, nb, c, lb);
+            for (int n = 0; n < 9; ++n) CHECK(std::fabs(la[n] - lb[n]) < 1e-4f);
+        }
+        NetOut leaf;
+        a.valueOnly(features, globals, leaf);
+        CHECK(std::fabs(leaf.score - na.score) < 1e-5f);
+
+        std::uint16_t moves[kMaxMoves + 2];
+        const int n = board.searchMoves(moves);
+        if (n == 0) break;
+        const std::uint16_t move = moves[rng() % n];
+        if (move == kMovePass) continue;
+        board.play(move);
+        features.refresh(board, moveCell(move));
+        float childGlobals[kGlobals];
+        buildGlobals(board, 1, childGlobals);
+        NodeEval child;
+        a.prepare(features, childGlobals, child);
+        Features fc;
+        fc.reset(board, b.codebook());
+        b.resetTrunkState();
+        NodeEval childRef;
+        b.prepare(fc, childGlobals, childRef);
+        CHECK(std::fabs(child.score - childRef.score) < 1e-4f);
+        for (int c = 0; c < kCells; ++c)
+            CHECK(std::fabs(child.cell[c] - childRef.cell[c]) < 1e-4f);
+        board.undo();
+        features.refresh(board, moveCell(move));
+        float backGlobals[kGlobals];
+        buildGlobals(board, 1, backGlobals);
+        NodeEval back;
+        a.prepare(features, backGlobals, back);
+        CHECK(std::fabs(back.score - na.score) < 1e-4f);
+        for (int c = 0; c < kCells; ++c)
+            CHECK(std::fabs(back.cell[c] - na.cell[c]) < 1e-4f);
+    }
+}

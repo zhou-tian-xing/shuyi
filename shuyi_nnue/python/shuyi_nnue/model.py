@@ -93,12 +93,39 @@ class CrossMapping(nn.Module):
         return self.lookup(index)
 
 
+class SpatialBlock(nn.Module):
+    """One depthwise-separable 3x3 block over the 9x9 grid of pattern features.
+
+    Depthwise + pointwise is the cheapest spatial mixing that can be updated
+    incrementally in the engine: a move changes at most five cells' pattern
+    embeddings, so a 3x3 layer only has to recompute the 21 cells around them
+    (and 25 for the next layer), each at C*9 + C*C multiply-adds.  A full 3x3
+    convolution at the same width would be 3x more expensive per changed cell
+    and still only sees one more ring.
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.depthwise = nn.Conv2d(channels, channels, 3, padding=1, groups=channels)
+        self.pointwise = nn.Conv2d(channels, channels, 1)
+        nn.init.kaiming_normal_(self.depthwise.weight, nonlinearity="relu")
+        nn.init.zeros_(self.depthwise.bias)
+        # Start near the identity so a freshly initialised trunk does not have
+        # to re-learn E before the heads see anything useful.
+        nn.init.normal_(self.pointwise.weight, std=0.05 / channels ** 0.5)
+        nn.init.zeros_(self.pointwise.bias)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return h + torch.relu(self.pointwise(torch.relu(self.depthwise(h))))
+
+
 class ShuyiNnue(nn.Module):
     def __init__(self, channels: int = CHANNELS, hidden1: int = HIDDEN1,
                  hidden2: int = HIDDEN2, globals_dim: int = GLOBALS, groups: int = GROUPS,
                  context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0,
                  spatial: bool = False, codebook: str = "table",
-                 codebook_state: int = 16, codebook_hidden: int = 64):
+                 codebook_state: int = 16, codebook_hidden: int = 64,
+                 trunk_blocks: int = 0, trunk_film: str = "pre"):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -111,9 +138,25 @@ class ShuyiNnue(nn.Module):
         self.cell_id_dim = cell_id
         self.spatial = spatial
         self.codebook_mode = codebook
+        self.codebook_state = codebook_state
+        self.codebook_hidden = codebook_hidden
+        self.trunk_blocks = trunk_blocks
+        self.trunk_film = trunk_film if trunk_blocks else "none"
+        # A spatial trunk replaces the v4 row/column/ledger inputs: the whole
+        # point is that the value head reads the layout through H[c] instead of
+        # through extra pooled summaries.
+        if trunk_blocks:
+            spatial = False
+            self.spatial = False
         # v4 feeds rows, columns and the number ledger after the pooled blocks.
-        self.value_inputs = (28 * channels + CONTEST + globals_dim if spatial
-                             else 10 * channels + globals_dim)
+        if trunk_blocks:
+            # mean + 9 region means + max over the board + globals.  The max is
+            # the cheap "is there a threat anywhere" statistic; mean/regions
+            # alone cannot say that one cell is decisive.
+            self.value_inputs = 11 * channels + globals_dim
+        else:
+            self.value_inputs = (28 * channels + CONTEST + globals_dim if spatial
+                                 else 10 * channels + globals_dim)
         if codebook == "mapping":
             self.codebook = CrossMapping(channels, codebook_state, codebook_hidden)
         else:
@@ -183,6 +226,34 @@ class ShuyiNnue(nn.Module):
         self.v3 = nn.Linear(hidden2, 1)
         self.v4 = nn.Linear(hidden2, 1)
 
+        # Optional spatial trunk: FiLM conditioning of the pattern grid by the
+        # global summary, then `trunk_blocks` depthwise-separable 3x3 blocks.
+        # The heads read H[c] (81 cells) instead of the raw pattern embedding,
+        # so their per-cell scores finally carry a spatial context.
+        if trunk_blocks:
+            if self.trunk_film in ("pre", "post"):
+                self.film = nn.Linear(self.value_inputs, 2 * channels)
+                nn.init.zeros_(self.film.weight)
+                nn.init.zeros_(self.film.bias)
+            self.trunk = nn.ModuleList(SpatialBlock(channels) for _ in range(trunk_blocks))
+
+    def config_dict(self) -> dict:
+        return dict(channels=self.channels, hidden1=self.hidden1, hidden2=self.hidden2,
+                    globals_dim=self.globals_dim, groups=self.groups,
+                    context=self.context, attn=self.attn, cell_mlp=self.cell_mlp,
+                    cell_id=self.cell_id_dim, spatial=self.spatial,
+                    codebook=self.codebook_mode, codebook_state=self.codebook_state,
+                    codebook_hidden=self.codebook_hidden, trunk_blocks=self.trunk_blocks,
+                    trunk_film=self.trunk_film)
+
+    @classmethod
+    def from_checkpoint(cls, path):
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+        model = cls(**blob["config"])
+        model.load_state_dict(blob["state"])
+        model.eval()
+        return model
+
     def regions(self, e: torch.Tensor) -> torch.Tensor:
         b = e.shape[0]
         c = e.shape[2]
@@ -193,17 +264,47 @@ class ShuyiNnue(nn.Module):
         e = self.codebook(indices)  # B, 81, C
         b = e.shape[0]
         c = self.channels
-        mean = e.mean(dim=1)
-        regions = self.regions(e)  # B, 9, C
-        pooled = [mean, regions.reshape(b, self.groups * c)]
-        if self.spatial:
-            if contest is None:
-                raise ValueError("a spatial model needs the number ledger")
-            grid = e.reshape(b, 9, 9, c)
-            rows = grid.mean(dim=2).reshape(b, 9 * c)
-            cols = grid.mean(dim=1).reshape(b, 9 * c)
-            pooled += [rows, cols, contest]
-        ctx = torch.cat(pooled + [globals_], dim=1)
+        if self.trunk_blocks:
+            grid = e.reshape(b, 9, 9, c).permute(0, 3, 1, 2)
+            if self.trunk_film == "pre":
+                # Condition the pattern grid on the global summary, then mix space.
+                base = torch.cat([e.mean(dim=1),
+                                  self.regions(e).reshape(b, self.groups * c),
+                                  e.max(dim=1).values, globals_], dim=1)
+                scale, shift = self.film(base).chunk(2, dim=-1)
+                h = grid * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
+            else:
+                h = grid
+            for block in self.trunk:
+                h = block(h)
+            feat = h.permute(0, 2, 3, 1).reshape(b, CELLS, c)
+            if self.trunk_film == "post":
+                # Global gain/shift after the trunk: the convolutions stay purely
+                # local, so in the engine only the cells near a move are
+                # recomputed; the gain is applied where the heads read H and to
+                # the cell/number weights, not to all 81 inputs.
+                base = torch.cat([e.mean(dim=1),
+                                  self.regions(e).reshape(b, self.groups * c),
+                                  e.max(dim=1).values, globals_], dim=1)
+                scale, shift = self.film(base).chunk(2, dim=-1)
+                feat = feat * (1.0 + scale[:, None, :]) + shift[:, None, :]
+            mean = feat.mean(dim=1)
+            regions = self.regions(feat)  # B, 9, C
+            peak = feat.max(dim=1).values
+            ctx = torch.cat([mean, regions.reshape(b, self.groups * c), peak, globals_], dim=1)
+        else:
+            mean = e.mean(dim=1)
+            regions = self.regions(e)  # B, 9, C
+            pooled = [mean, regions.reshape(b, self.groups * c)]
+            if self.spatial:
+                if contest is None:
+                    raise ValueError("a spatial model needs the number ledger")
+                grid = e.reshape(b, 9, 9, c)
+                rows = grid.mean(dim=2).reshape(b, 9 * c)
+                cols = grid.mean(dim=1).reshape(b, 9 * c)
+                pooled += [rows, cols, contest]
+            ctx = torch.cat(pooled + [globals_], dim=1)
+            feat = e
 
         h = torch.relu(self.v1(ctx))
         h = torch.relu(self.v2(h))
@@ -214,7 +315,7 @@ class ShuyiNnue(nn.Module):
         # cell's region mean and its static bias.
         hctx = torch.tanh(self.mod_h(ctx))  # B, context
         w_node = self.cell_w.unsqueeze(0) + hctx @ self.mod_w  # B, C
-        cell = torch.einsum("bck,bk->bc", e, w_node)
+        cell = torch.einsum("bck,bk->bc", feat, w_node)
         cell = cell + self.cell_b + self.cell_pos.unsqueeze(0)
         reg_score = torch.einsum("bgk,k->bg", regions, self.reg_w)
         cell = cell + reg_score[:, CELL_GROUP]
@@ -243,7 +344,7 @@ class ShuyiNnue(nn.Module):
         # Number logits: the cell's own score lifts all of its numbers; the local
         # pattern contributes a per-number differential; the globals shift each
         # number's prior; the per-cell table is the position-specific part.
-        num = torch.einsum("bck,nk->bcn", e, self.num_w)
+        num = torch.einsum("bck,nk->bcn", feat, self.num_w)
         num = num + self.num_b.view(1, 1, 9)
         num = num + self.num_pos.unsqueeze(0)
         num = num + (ctx @ self.num_ctx.t()).unsqueeze(1)
