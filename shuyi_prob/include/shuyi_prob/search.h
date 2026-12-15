@@ -79,6 +79,8 @@ struct SearchStats {
     long long cutoffs = 0;
     long long ttHits = 0;
     long long ttStores = 0;
+    long long ttMoveTries = 0;
+    long long ttMoveCutoffs = 0;
     long long symmetrySkips = 0;
     long long exactNodes = 0;
     bool exactSolved = false;

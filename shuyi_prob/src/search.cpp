@@ -274,6 +274,7 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
             }
         }
         if (present && state_.play(ttMove)) {
+            ++stats_.ttMoveTries;
             const double value = -negamax(depth - 1, -beta, -alpha, ply + 1);
             state_.undo();
             if (stopped_) return 0.0;
@@ -281,6 +282,7 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
             triedTtMove = true;
             if (alpha >= beta) {
                 ++stats_.cutoffs;
+                ++stats_.ttMoveCutoffs;
                 if (limits_.useTT) {
                     int flag = 0;
                     if (best <= alphaOriginal) flag = 2;

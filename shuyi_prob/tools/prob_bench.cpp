@@ -48,6 +48,7 @@ struct Options {
     int reps = 20;
     std::uint32_t seed = 12345;
     bool reference = true;
+    int exactPieces = 8;
 };
 
 bool parseArgs(int argc, char** argv, Options& options) {
@@ -74,6 +75,7 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--a") options.a = std::atof(value("1.0").c_str());
         else if (key == "--gamma") options.gamma = std::atof(value("6.0").c_str());
         else if (key == "--early-only") options.synergyEarlyOnly = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--exact-pieces") options.exactPieces = std::atoi(value("8").c_str());
         else if (key == "--reps") options.reps = std::atoi(value("20").c_str());
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("12345").c_str(), nullptr, 10));
         else if (key == "--no-reference") options.reference = false;
@@ -104,6 +106,26 @@ void randomPosition(State& state, int plies, std::mt19937& rng) {
         if (!state.play(moves[pick])) break;
     }
 }
+
+bool randomPositionAtPlies(State& state, int plies, std::mt19937& rng) {
+    randomPosition(state, plies, rng);
+    return state.board().stones() == plies && !state.board().gameOver();
+}
+
+struct TtAggregate {
+    long long nodes = 0;
+    long long evals = 0;
+    long long ttHits = 0;
+    long long ttStores = 0;
+    long long ttMoveTries = 0;
+    long long ttMoveCutoffs = 0;
+    long long exactNodes = 0;
+    long long depthSum = 0;
+    long long elapsedUs = 0;
+    int positions = 0;
+    int aborted = 0;
+    int exactSolved = 0;
+};
 
 double percentile(std::vector<double> values, double fraction) {
     if (values.empty()) return 0.0;
@@ -140,6 +162,7 @@ int main(int argc, char** argv) {
     limits.maxEvals = options.maxEvals;
     limits.useSymmetry = options.symmetry;
     limits.useTT = options.tt;
+    limits.exactPieces = options.exactPieces;
     limits.eval = params;
     if (!parseOrderMode(options.order, limits.order)) {
         std::fprintf(stderr, "unknown order mode: %s\n", options.order.c_str());
@@ -215,6 +238,8 @@ int main(int argc, char** argv) {
         long long cutoffs = 0;
         long long ttHits = 0;
         long long ttStores = 0;
+        long long ttMoveTries = 0;
+        long long ttMoveCutoffs = 0;
         long long symmetrySkips = 0;
         long long depthSum = 0;
         int searched = 0;
@@ -228,6 +253,8 @@ int main(int argc, char** argv) {
             cutoffs += result.stats.cutoffs;
             ttHits += result.stats.ttHits;
             ttStores += result.stats.ttStores;
+            ttMoveTries += result.stats.ttMoveTries;
+            ttMoveCutoffs += result.stats.ttMoveCutoffs;
             symmetrySkips += result.stats.symmetrySkips;
             depthSum += result.depth;
             ++searched;
@@ -243,9 +270,138 @@ int main(int argc, char** argv) {
                     evals, seconds > 0 ? static_cast<double>(evals) / seconds : 0.0, cutoffs,
                     ttHits, ttStores, symmetrySkips);
         const double hitRate = nodes > 0 ? static_cast<double>(ttHits) / static_cast<double>(nodes) : 0.0;
+        std::printf("search: tt_move_tries=%lld tt_move_cutoffs=%lld\\n",
+                    ttMoveTries, ttMoveCutoffs);
         std::printf("search: avg_depth=%.2f aborted=%d tt_hit_rate=%.3f topk=%d order=%s\n",
                     searched > 0 ? static_cast<double>(depthSum) / searched : 0.0, aborted, hitRate,
                     limits.topK, orderModeName(limits.order));
+    }
+    if (options.mode == "tt") {
+        struct Phase {
+            const char* name;
+            int minRemaining;
+            int maxRemaining;
+        };
+        const Phase phases[] = {
+            {"opening 54-41", 41, 54},
+            {"middle 40-25", 25, 40},
+            {"late 24-13", 13, 24},
+            {"endgame 12-9", 9, 12},
+            {"endgame 8-5", 5, 8},
+            {"final 4-1", 1, 4},
+        };
+        Searcher offSearcher;
+        Searcher onSearcher;
+        {
+            // The first TT search allocates the table.  Pay that once, outside
+            // the timed phase comparisons.
+            State warm;
+            SearchLimits warmLimits = limits;
+            warmLimits.useTT = true;
+            warmLimits.maxDepth = 1;
+            warmLimits.timeLimitMs = 0;
+            warmLimits.exactPieces = 0;
+            (void)onSearcher.search(warm, warmLimits);
+        }
+        for (const Phase& phase : phases) {
+            std::vector<State> phasePositions;
+            phasePositions.reserve(static_cast<std::size_t>(options.positions));
+            int attempts = 0;
+            const int maxAttempts = std::max(100, options.positions * 200);
+            while (static_cast<int>(phasePositions.size()) < options.positions &&
+                   attempts < maxAttempts) {
+                ++attempts;
+                const int remaining = phase.minRemaining +
+                    static_cast<int>(rng() % static_cast<unsigned>(phase.maxRemaining - phase.minRemaining + 1));
+                const int plies = nnue::kTotalMoves - remaining;
+                State state;
+                if (!randomPositionAtPlies(state, plies, rng)) continue;
+                phasePositions.push_back(state);
+            }
+            if (phasePositions.empty()) {
+                std::printf("tt phase=%s remaining=%d..%d positions=0 attempts=%d\n",
+                            phase.name, phase.minRemaining, phase.maxRemaining, attempts);
+                continue;
+            }
+
+            SearchLimits off = limits;
+            off.useTT = false;
+            SearchLimits on = limits;
+            on.useTT = true;
+            TtAggregate offAgg;
+            TtAggregate onAgg;
+            int sameBest = 0;
+            double maxScoreDiff = 0.0;
+            for (const State& state : phasePositions) {
+                const auto offStart = std::chrono::steady_clock::now();
+                const SearchResult offResult = offSearcher.search(state, off);
+                const auto offEnd = std::chrono::steady_clock::now();
+                const auto onStart = std::chrono::steady_clock::now();
+                const SearchResult onResult = onSearcher.search(state, on);
+                const auto onEnd = std::chrono::steady_clock::now();
+
+                offAgg.elapsedUs +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(offEnd - offStart).count();
+                onAgg.elapsedUs +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(onEnd - onStart).count();
+                offAgg.nodes += offResult.stats.nodes;
+                onAgg.nodes += onResult.stats.nodes;
+                offAgg.evals += offResult.stats.evals;
+                onAgg.evals += onResult.stats.evals;
+                onAgg.ttHits += onResult.stats.ttHits;
+                onAgg.ttStores += onResult.stats.ttStores;
+                onAgg.ttMoveTries += onResult.stats.ttMoveTries;
+                onAgg.ttMoveCutoffs += onResult.stats.ttMoveCutoffs;
+                offAgg.exactNodes += offResult.stats.exactNodes;
+                onAgg.exactNodes += onResult.stats.exactNodes;
+                if (offResult.stats.exactSolved) ++offAgg.exactSolved;
+                if (onResult.stats.exactSolved) ++onAgg.exactSolved;
+                offAgg.depthSum += offResult.depth;
+                onAgg.depthSum += onResult.depth;
+                ++offAgg.positions;
+                ++onAgg.positions;
+                if (offResult.aborted) ++offAgg.aborted;
+                if (onResult.aborted) ++onAgg.aborted;
+                // With a wall-clock limit the two runs may finish at different
+                // depths, so their scores and best moves are not expected to be
+                // identical.  Only fixed-depth runs are exact comparisons.
+                if (options.timeMs == 0) {
+                    if (offResult.best == onResult.best) ++sameBest;
+                    maxScoreDiff = std::max(maxScoreDiff, std::fabs(offResult.score - onResult.score));
+                }
+            }
+
+            const auto rate = [](const TtAggregate& aggregate, long long value) {
+                return aggregate.elapsedUs > 0
+                    ? static_cast<double>(value) * 1e6 / static_cast<double>(aggregate.elapsedUs)
+                    : 0.0;
+            };
+            const double offSeconds = static_cast<double>(offAgg.elapsedUs) / 1e6;
+            const double onSeconds = static_cast<double>(onAgg.elapsedUs) / 1e6;
+            std::printf("tt   exact: off_solved=%d off_nodes=%lld on_solved=%d on_nodes=%lld\n",
+                        offAgg.exactSolved, offAgg.exactNodes,
+                        onAgg.exactSolved, onAgg.exactNodes);
+            std::printf("tt phase=%s remaining=%d..%d positions=%d attempts=%d\n",
+                        phase.name, phase.minRemaining, phase.maxRemaining,
+                        static_cast<int>(phasePositions.size()), attempts);
+            std::printf("tt   off: nodes=%lld evals=%lld nodes_per_second=%.0f seconds=%.4f "
+                        "avg_depth=%.2f aborted=%d\n",
+                        offAgg.nodes, offAgg.evals, rate(offAgg, offAgg.nodes), offSeconds,
+                        static_cast<double>(offAgg.depthSum) / offAgg.positions, offAgg.aborted);
+            std::printf("tt   on : nodes=%lld evals=%lld nodes_per_second=%.0f seconds=%.4f "
+                        "avg_depth=%.2f aborted=%d tt_hits=%lld tt_stores=%lld "
+                        "tt_move_tries=%lld tt_move_cutoffs=%lld same_best=%d/%d max_score_diff=%.6f\n",
+                        onAgg.nodes, onAgg.evals, rate(onAgg, onAgg.nodes), onSeconds,
+                        static_cast<double>(onAgg.depthSum) / onAgg.positions, onAgg.aborted,
+                        onAgg.ttHits, onAgg.ttStores, onAgg.ttMoveTries, onAgg.ttMoveCutoffs,
+                        sameBest, onAgg.positions, maxScoreDiff);
+            std::printf("tt   gain: nodes_saved=%.1f%% time_saved=%.1f%%\n",
+                        offAgg.nodes > 0
+                            ? 100.0 * static_cast<double>(offAgg.nodes - onAgg.nodes) /
+                                  static_cast<double>(offAgg.nodes)
+                            : 0.0,
+                        offSeconds > 0 ? 100.0 * (offSeconds - onSeconds) / offSeconds : 0.0);
+        }
     }
     return 0;
 }
