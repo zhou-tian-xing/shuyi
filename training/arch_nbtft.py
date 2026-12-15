@@ -179,14 +179,18 @@ class AttentionBlock(nn.Module):
 
     def forward(self, x, global_features=None):
         b, c, h, w = x.shape
-        n = h * w
         if global_features is not None:
             x = x + self.glob_proj(global_features)[:, :, None, None]
         tokens = x.flatten(2).transpose(1, 2)                 # [B, 81, C]
-        normed = self.ln1(tokens)
-        q = self.q(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
-        k = self.k(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
-        v = self.v(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
+        return self.forward_tokens(tokens).transpose(1, 2).reshape(b, c, h, w)
+
+    def project_qkv(self, x):
+        return self.q(x), self.k(x), self.v(x)
+
+    def forward_tokens(self, tokens):
+        b, n, c = tokens.shape
+        q, k, v = (t.reshape(b, n, self.heads, self.unit).transpose(1, 2)
+                   for t in self.project_qkv(self.ln1(tokens)))
         bias = self.bias[:, self.index_r, self.index_c].view(self.heads, n, n)
         if isinstance(self, BottleneckAttention) and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
             # The memory-efficient SDPA kernel requires an aligned attention bias stride.
@@ -198,7 +202,7 @@ class AttentionBlock(nn.Module):
         attended = attention.transpose(1, 2).reshape(b, n, c)
         tokens = tokens + self.out(attended)
         tokens = tokens + self.feed_forward(self.ln2(tokens))
-        return tokens.transpose(1, 2).reshape(b, c, h, w)
+        return tokens
 
 
     def feed_forward(self, x):
@@ -212,8 +216,15 @@ class BottleneckAttention(AttentionBlock):
         self.ln2 = nn.RMSNorm(channels, eps=1e-5)
         self.gate = nn.Linear(channels, 3 * channels)
 
+    def project_qkv(self, x):
+        layers = (self.q, self.k, self.v)
+        return F.linear(x, torch.cat([layer.weight for layer in layers]),
+                        torch.cat([layer.bias for layer in layers])).chunk(3, dim=-1)
+
     def feed_forward(self, x):
-        return self.ff2(self.ff1(x) * F.silu(self.gate(x)))
+        up, gate = F.linear(x, torch.cat((self.ff1.weight, self.gate.weight)),
+                           torch.cat((self.ff1.bias, self.gate.bias))).chunk(2, dim=-1)
+        return self.ff2(up * F.silu(gate))
 
 
 class NestedTransformer(nn.Module):
@@ -226,10 +237,14 @@ class NestedTransformer(nn.Module):
         self.up = nn.Conv2d(mid, channels, 1)
 
     def forward(self, x, globals_):
-        h = self.down(F.silu(self.down_norm(x.movedim(1, -1))).movedim(-1, 1))
+        tokens = x.flatten(2).transpose(1, 2).contiguous()
+        return self.forward_tokens(tokens, globals_).transpose(1, 2).reshape(x.shape)
+
+    def forward_tokens(self, x, globals_):
+        h = F.linear(F.silu(self.down_norm(x)), self.down.weight.flatten(1), self.down.bias)
         for layer in self.layers:
-            h = layer(h, globals_)
-        return x + self.up(F.silu(self.up_norm(h.movedim(1, -1))).movedim(-1, 1))
+            h = layer.forward_tokens(h + layer.glob_proj(globals_)[:, None, :])
+        return x + F.linear(F.silu(self.up_norm(h)), self.up.weight.flatten(1), self.up.bias)
 
     def file_parameters(self):
         yield self.down_norm.weight
@@ -395,8 +410,14 @@ class NbtftNet(nn.Module):
     def trunk_features(self, x, global_features):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
         h = h + self.stem_global(global_features)[:, :, None, None]
+        if self.nested_transformer:
+            shape = h.shape
+            h = h.flatten(2).transpose(1, 2).contiguous()
+            for block in self.blocks:
+                h = block.forward_tokens(h, global_features)
+            return h.transpose(1, 2).reshape(shape)
         for block in self.blocks:
-            h = block(h, global_features) if isinstance(block, (AttentionBlock, NestedTransformer)) else block(h)
+            h = block(h, global_features) if isinstance(block, AttentionBlock) else block(h)
         return h
 
     def forward(self, x, global_features):

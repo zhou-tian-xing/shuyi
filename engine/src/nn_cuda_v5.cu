@@ -330,6 +330,31 @@ __global__ void splitHeadsKernel(const float* __restrict__ q, const float* __res
     }
 }
 
+__global__ void unpackQkvKernel(const float* packed, const float* bias, float* q, float* k,
+                                float* v, int cells, int heads, int unit) {
+    const int channels = heads * unit;
+    const long long count = static_cast<long long>(cells) * channels;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int c = i % channels;
+        const long long token = i / channels;
+        const long long dst = ((token / kCells * heads + c / unit) * kCells +
+                               token % kCells) * unit + c % unit;
+        const long long src = token * 3 * channels + c;
+        q[dst] = packed[src] + bias[c];
+        k[dst] = packed[src + channels] + bias[c + channels];
+        v[dst] = packed[src + 2 * channels] + bias[c + 2 * channels];
+    }
+}
+
+__global__ void addTokenGlobalsKernel(float* tokens, const float* projection,
+                                      int channels, int batch, long long count) {
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        tokens[i] += projection[i % channels * batch + i / channels / kCells];
+    }
+}
+
 __global__ void mergeHeadsKernel(const float* __restrict__ att, float* __restrict__ t,
                                  int batch, int heads, int unit) {
     const int c = heads * unit;
@@ -591,7 +616,7 @@ struct CudaNbtftNet::Impl {
     struct DAttn {
         float *globW, *globB, *ln1G, *ln1B, *ln2G, *ln2B;
         float *qW, *qB, *kW, *kB, *vW, *vB, *outW, *outB, *ff1W, *ff1B, *ff2W, *ff2B;
-        float *relBias, *gateW, *gateB;
+        float *relBias, *gateW, *gateB, *qkvW, *qkvB;
     };
     std::vector<DNbt> dNbt;
     std::vector<DAttn> dAttn;
@@ -638,7 +663,7 @@ struct CudaNbtftNet::Impl {
     void conv(const float* x, int cin, int cout, int k, const float* wgt, const float* bias,
               float* y, int act);
     void runBlockNbt(const DNbt& block, bool nested);
-    void runBlockAttn(const DAttn& block, float* spatial, int channels);
+    void runBlockAttn(const DAttn& block, float* spatial, int channels, bool tokens = false);
     void runBlockNestedTf(const DNbt& block, int firstLayer);
 };
 
@@ -698,6 +723,8 @@ void CudaNbtftNet::Impl::release() {
         pushUnique(seen, b.ff2B);
         pushUnique(seen, b.gateW);
         pushUnique(seen, b.gateB);
+        pushUnique(seen, b.qkvW);
+        pushUnique(seen, b.qkvB);
         pushUnique(seen, b.relBias);
     }
     dAttn.clear();
@@ -826,7 +853,7 @@ bool CudaNbtftNet::Impl::allocateFor(int requestedBatch, std::string* error) {
               alloc(&dProj, static_cast<long long>(channels) * batch) &&
               alloc(&dA, nc) && alloc(&dB, nc) && alloc(&dC, nm) && alloc(&dD, nm) &&
               alloc(&dMid, nm) &&
-              alloc(&dWide, 2 * nc) && alloc(&dCol, maxCol) &&
+              alloc(&dWide, 3 * nc) && alloc(&dCol, maxCol) &&
               // The stem also uses dTok for transposed input, even on narrow test networks.
               alloc(&dTok, n * std::max(planes, channels)) &&
               alloc(&dTok2, nc) && alloc(&dQ, nc) && alloc(&dK, nc) &&
@@ -924,41 +951,43 @@ void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b, bool nested) {
     (void)nm;
 }
 
-void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b, float* spatial, int C) {
+void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b, float* spatial, int C, bool tokens) {
     const int unit = C / heads;
     const bool gated = b.gateW != nullptr;
     const bool legacy = legacyAttn && !gated;
     const long long nc = static_cast<long long>(C) * n;
     const int cells = static_cast<int>(n);
-    // globals into the residual stream, then tokens + LN
-    addProjFromGlobalsKernel<<<static_cast<int>(((static_cast<long long>(C) * batch) + kBlock - 1) /
-                                                kBlock),
-                               kBlock, 0, stream>>>(spatial, b.globW, b.globB, dGlobalsT, C, globals,
-                                                    batch, cells);
-    toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(spatial, dTok, C,
-                                                                                        cells);
-    toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        spatial, dTok2, C, cells);
-    if (gated)
-        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, dTok2, b.ln1G, C, 1, false);
-    else
+    const int blocks = static_cast<int>((nc + kBlock - 1) / kBlock);
+    const int globalBlocks = (C * batch + kBlock - 1) / kBlock;
+    if (tokens) {
+        projectKernel<<<globalBlocks, kBlock, 0, stream>>>(
+            dProj, b.globW, b.globB, dGlobalsT, C, globals, batch);
+        addTokenGlobalsKernel<<<blocks, kBlock, 0, stream>>>(dTok, dProj, C, batch, nc);
+        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok, dTok2, b.ln1G, C, 1, false);
+    } else {
+        addProjFromGlobalsKernel<<<globalBlocks, kBlock, 0, stream>>>(
+            spatial, b.globW, b.globB, dGlobalsT, C, globals, batch, cells);
+        toTokensKernel<<<blocks, kBlock, 0, stream>>>(spatial, dTok, C, cells);
+        toTokensKernel<<<blocks, kBlock, 0, stream>>>(spatial, dTok2, C, cells);
         layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln1G, b.ln1B, C);
-    // QKV.  The biases are part of the projection: the CPU path and PyTorch add
-    // them, and dropping them here made the CUDA net a different function of the
-    // same weights -- measured on 52 real positions, the shipped s850859 model
-    // disagreed with the CPU by 1.5 policy logits, 0.011 value and 0.35 points of
-    // score before this line existed (2026-12-07).
-    gemm(C, cells, C, b.qW, C, dTok2, C, dQ, C);
-    gemm(C, cells, C, b.kW, C, dTok2, C, dK, C);
-    gemm(C, cells, C, b.vW, C, dTok2, C, dV, C);
-    const int qkvBlocks = static_cast<int>(((static_cast<long long>(C) * cells) + kBlock - 1) / kBlock);
-    if (!legacy) {
-        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dQ, b.qB, C, cells, 0);
-        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dK, b.kB, C, cells, 0);
-        biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dV, b.vB, C, cells, 0);
     }
-    splitHeadsKernel<<<static_cast<int>(((static_cast<long long>(batch) * kCells * C) + kBlock - 1) / kBlock),
-                       kBlock, 0, stream>>>(dQ, dK, dV, dQh, dKh, dVh, batch, heads, unit);
+    if (b.qkvW) {
+        gemm(3 * C, cells, C, b.qkvW, C, dTok2, C, dWide, 3 * C);
+        unpackQkvKernel<<<blocks, kBlock, 0, stream>>>(
+            dWide, b.qkvB, dQh, dKh, dVh, cells, heads, unit);
+    } else {
+        gemm(C, cells, C, b.qW, C, dTok2, C, dQ, C);
+        gemm(C, cells, C, b.kW, C, dTok2, C, dK, C);
+        gemm(C, cells, C, b.vW, C, dTok2, C, dV, C);
+        const int qkvBlocks = static_cast<int>(((static_cast<long long>(C) * cells) + kBlock - 1) / kBlock);
+        if (!legacy) {
+            biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dQ, b.qB, C, cells, 0);
+            biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dK, b.kB, C, cells, 0);
+            biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dV, b.vB, C, cells, 0);
+        }
+        splitHeadsKernel<<<static_cast<int>(((static_cast<long long>(batch) * kCells * C) + kBlock - 1) / kBlock),
+                           kBlock, 0, stream>>>(dQ, dK, dV, dQh, dKh, dVh, batch, heads, unit);
+    }
     // scores per (batch, head)
     const float beta = 0.0f;
     const long long stride = static_cast<long long>(kCells) * unit;
@@ -1002,11 +1031,12 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b, float* spatial, int C) {
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dTok, dQ,
                                                                                          nc);
     // FFN on LN2(tokens)
-    copyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-    if (gated)
-        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, dTok2, b.ln2G, C, 1, false);
-    else
+    if (gated) {
+        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok, dTok2, b.ln2G, C, 1, false);
+    } else {
+        copyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
         layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln2G, b.ln2B, C);
+    }
     const int width = (gated ? 3 : 2) * C;
     const int elements = width * cells;
     const int wideBlocks = (elements + kBlock - 1) / kBlock;
@@ -1030,20 +1060,19 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b, float* spatial, int C) {
     }
     addInPlaceKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dTok, dQ,
                                                                                          nc);
-    fromTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        dTok, dTok2, C, cells);
-    // Copy, do not add.  An nbt block contributes a delta to its input; an
-    // attention block *returns* the whole residual stream, because its first
-    // step already reads the input (and the globals) into the tokens.  Adding
-    // here doubles the block input, which is exactly what a 2.0x trunk diff means.
-    copyAsync(spatial, dTok2, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    if (!tokens)
+        fromTokensKernel<<<blocks, kBlock, 0, stream>>>(dTok, spatial, C, cells);
 }
 
 void CudaNbtftNet::Impl::runBlockNestedTf(const DNbt& block, int firstLayer) {
     const int cells = static_cast<int>(n);
     rmsNormKernel<<<cells, kBlock, 0, stream>>>(dA, dB, block.downNorm, channels, cells, true);
     conv(dB, channels, mid, 1, block.downW, block.downB, dMid, 0);
-    for (int layer = 0; layer < 3; ++layer) runBlockAttn(dAttn[firstLayer + layer], dMid, mid);
+    const int tokenBlocks = (cells * mid + kBlock - 1) / kBlock;
+    toTokensKernel<<<tokenBlocks, kBlock, 0, stream>>>(dMid, dTok, mid, cells);
+    for (int layer = 0; layer < 3; ++layer)
+        runBlockAttn(dAttn[firstLayer + layer], nullptr, mid, true);
+    fromTokensKernel<<<tokenBlocks, kBlock, 0, stream>>>(dTok, dMid, mid, cells);
     rmsNormKernel<<<cells, kBlock, 0, stream>>>(dMid, dC, block.upNorm, mid, cells, true);
     conv(dC, mid, channels, 1, block.upW, block.upB, dB, 0);
     const long long count = n * channels;
@@ -1144,12 +1173,24 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
         upload(copy.ln1B, block.ln1B, "upload ln1B");
         upload(copy.ln2G, block.ln2G, "upload ln2G");
         upload(copy.ln2B, block.ln2B, "upload ln2B");
-        upload(copy.qW, block.qW, "upload qW");
-        upload(copy.qB, block.qB, "upload qB");
-        upload(copy.kW, block.kW, "upload kW");
-        upload(copy.kB, block.kB, "upload kB");
-        upload(copy.vW, block.vW, "upload vW");
-        upload(copy.vB, block.vB, "upload vB");
+        if (d.legacyAttn && block.gateW.empty()) {
+            upload(copy.qW, block.qW, "upload qW");
+            upload(copy.qB, block.qB, "upload qB");
+            upload(copy.kW, block.kW, "upload kW");
+            upload(copy.kB, block.kB, "upload kB");
+            upload(copy.vW, block.vW, "upload vW");
+            upload(copy.vB, block.vB, "upload vB");
+        } else {
+            auto pack = [](const auto& q, const auto& k, const auto& v) {
+                std::vector<float> packed;
+                packed.reserve(q.size() + k.size() + v.size());
+                for (const auto* part : {&q, &k, &v})
+                    packed.insert(packed.end(), part->begin(), part->end());
+                return packed;
+            };
+            upload(copy.qkvW, pack(block.qW, block.kW, block.vW), "upload QKV weights");
+            upload(copy.qkvB, pack(block.qB, block.kB, block.vB), "upload QKV biases");
+        }
         upload(copy.outW, block.outW, "upload outW");
         upload(copy.outB, block.outB, "upload outB");
         upload(copy.ff1W, block.ff1W, "upload ff1W");
