@@ -66,6 +66,8 @@ def v5_shape(header):
     """
     _, _, _, channels, _, blocks, _, kind_bits, _ = struct.unpack(V5_HEADER, header[8:44])
     kinds = [(kind_bits >> (2 * index)) & 0b11 for index in range(blocks)]
+    if kinds and all(kind == 3 for kind in kinds):
+        return "nbt3tf", blocks, channels
     family = "nbt2" if any(kind == 1 for kind in kinds) else "nbt"
     return family, sum(1 for kind in kinds if kind in (0, 1)), channels
 

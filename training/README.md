@@ -98,6 +98,8 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步已完成的代、评测报告和 512 visits 榜。新模型会校验 SHA-256，已有榜单记录冲突时会报错。通用目录拉取仍可用 `pull.py`。
 
+`b8c768nbt3tf` 使用 SHUYINN5 版本 8。主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer。训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
+
 同一条服务器训练链切换架构后，本地会按模型名前缀存入独立目录，沿用原运行后缀和世代编号。比如 `gen_029` 起的 `tf3-b15c512nbt2` 模型会进入 `runs/training/tf3-b15c512nbt2-nopass-20261208/`，该目录有自己的 `generations.jsonl`。已同步到旧目录的世代会在校验模型后迁移。跨架构的评测仍进入共用的 512 visits 榜。
 
 榜单把只和一个对手交手的分支按直接对局分差接到对手的评分上。加入这种分支时，已有模型的点估计保持稳定。有多个对手的部分继续用 Bradley–Terry 拟合。

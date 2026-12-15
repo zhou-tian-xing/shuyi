@@ -23,6 +23,27 @@ def small():
     return arch.NbtftNet(channels=32, mid=16, trunk=("nbt", "tf", "nbt"), heads=4)
 
 
+def test_nested_transformer_format_and_gradients(tmp_path):
+    net = arch.fixed_scale_init(arch.NbtftNet(channels=768, mid=256,
+                                trunk=arch.NESTED_TF_TRUNK, heads=8,
+                                input_planes=40, wide_heads=True)).eval()
+    assert len(net.blocks) == 8
+    assert sum(len(b.layers) for b in net.blocks) == 24
+    assert net.value_head.fc1.in_features == 1048
+    x, g = torch.randn(1, 40, 9, 9), torch.randn(1, 24)
+    outputs = net(x, g)
+    assert [tuple(y.shape) for y in outputs] == [(1, 729), (1,), (1,), (1, 3, 9, 9)]
+    sum(y.square().mean() for y in outputs).backward()
+    for name, parameter in net.named_parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+        assert torch.any(parameter.grad != 0), name
+    path = tmp_path / "nested.bin"
+    arch.save_v5(net, path)
+    with torch.no_grad():
+        for actual, expected in zip(arch.load_v5(path)(x, g), outputs):
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
 def test_wide_heads_round_trip_and_warm_start(tmp_path):
     net = arch.NbtftNet(channels=512, mid=256, trunk=arch.WIDE_TRUNK,
                        input_planes=40, wide_heads=True).eval()

@@ -147,7 +147,7 @@ def sync(client, sftp, run):
         report = Path('runs/eval/v512') / f'{model}__{parent}.json'
         misplaced = local_run != original and (REPO / original / gen / 'models' / weight.name).is_file()
         if (not misplaced and (local_run, gen) in synced
-                and ((REPO / weight).exists() or gen == 'gen_000')):
+                and ((REPO / weight).exists() or (gen == 'gen_000' and 'note' in record))):
             continue  # Legacy entries were already archived under their original names.
         source = sources.get('/root/shuyi/' + report.as_posix(), sources.get(report.as_posix()))
         if source is None:

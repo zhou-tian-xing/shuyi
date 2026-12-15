@@ -191,8 +191,56 @@ class AttentionBlock(nn.Module):
         scores = q @ k.transpose(-2, -1) / self.unit ** 0.5 + bias.unsqueeze(0)
         attended = (torch.softmax(scores, dim=-1) @ v).transpose(1, 2).reshape(b, n, c)
         tokens = tokens + self.out(attended)
-        tokens = tokens + self.ff2(F.mish(self.ff1(self.ln2(tokens))))
+        tokens = tokens + self.feed_forward(self.ln2(tokens))
         return tokens.transpose(1, 2).reshape(b, c, h, w)
+
+
+    def feed_forward(self, x):
+        return self.ff2(F.mish(self.ff1(x)))
+
+
+class BottleneckAttention(AttentionBlock):
+    def __init__(self, channels, heads):
+        super().__init__(channels, heads, ffn=3)
+        self.ln1 = nn.RMSNorm(channels, eps=1e-5)
+        self.ln2 = nn.RMSNorm(channels, eps=1e-5)
+        self.gate = nn.Linear(channels, 3 * channels)
+
+    def feed_forward(self, x):
+        return self.ff2(self.ff1(x) * F.silu(self.gate(x)))
+
+
+class NestedTransformer(nn.Module):
+    def __init__(self, channels, mid, heads):
+        super().__init__()
+        self.down_norm = nn.RMSNorm(channels, eps=1e-5)
+        self.down = nn.Conv2d(channels, mid, 1)
+        self.layers = nn.ModuleList(BottleneckAttention(mid, heads) for _ in range(3))
+        self.up_norm = nn.RMSNorm(mid, eps=1e-5)
+        self.up = nn.Conv2d(mid, channels, 1)
+
+    def forward(self, x, globals_):
+        h = self.down(F.silu(self.down_norm(x.movedim(1, -1))).movedim(-1, 1))
+        for layer in self.layers:
+            h = layer(h, globals_)
+        return x + self.up(F.silu(self.up_norm(h.movedim(1, -1))).movedim(-1, 1))
+
+    def file_parameters(self):
+        yield self.down_norm.weight
+        yield self.down.weight
+        yield self.down.bias
+        yield self.up_norm.weight
+        yield self.up.weight
+        yield self.up.bias
+        for layer in self.layers:
+            yield layer.glob_proj.weight
+            yield layer.glob_proj.bias
+            yield layer.ln1.weight
+            yield layer.ln2.weight
+            for proj in (layer.q, layer.k, layer.v, layer.out, layer.ff1, layer.ff2, layer.gate):
+                yield proj.weight
+                yield proj.bias
+            yield layer.bias
 
 
 class PolicyHead(nn.Module):
@@ -321,11 +369,18 @@ class NbtftNet(nn.Module):
                 blocks.append(NbtBlock(channels, mid))
             elif kind == "nbt2":
                 blocks.append(NestedNbtBlock(channels, mid))
+            elif kind == "nbt3tf":
+                blocks.append(NestedTransformer(channels, mid, heads))
             elif kind == "tf":
                 blocks.append(AttentionBlock(channels, heads))
             else:
                 raise ValueError(f"unknown block kind {kind!r}")
         self.blocks = nn.ModuleList(blocks)
+        self.nested_transformer = "nbt3tf" in self.trunk
+        if self.nested_transformer and (self.trunk != ("nbt3tf",) * 8 or
+                (channels, mid, heads, input_planes, globals_, ownership_classes) != (768, 256, 8, 40, 24, 3)
+                or not wide_heads):
+            raise ValueError("invalid nested Transformer architecture")
         self.wide_heads = wide_heads
         self.policy_head = PolicyHead(channels, globals_, WIDE_POLICY if wide_heads else POLICY_CHANNELS)
         self.value_head = WideValueHead(channels, globals_) if wide_heads else ValueHead(channels, globals_)
@@ -335,7 +390,7 @@ class NbtftNet(nn.Module):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
         h = h + self.stem_global(global_features)[:, :, None, None]
         for block in self.blocks:
-            h = block(h, global_features) if isinstance(block, AttentionBlock) else block(h)
+            h = block(h, global_features) if isinstance(block, (AttentionBlock, NestedTransformer)) else block(h)
         return h
 
     def forward(self, x, global_features):
@@ -359,6 +414,7 @@ def fixed_scale_init(model):
     """
     branches = sum(1 for b in model.blocks if isinstance(b, (NbtBlock, NestedNbtBlock)))
     branches += 2 * sum(1 for b in model.blocks if isinstance(b, AttentionBlock))
+    branches += sum(isinstance(b, NestedTransformer) for b in model.blocks)
     scale = 1.0 / math.sqrt(2.0 * max(1, branches))
     for module in model.modules():
         if isinstance(module, (nn.Conv2d, nn.Linear)):
@@ -372,6 +428,11 @@ def fixed_scale_init(model):
         for block in model.blocks:
             if isinstance(block, (NbtBlock, NestedNbtBlock)):
                 block.up.weight.mul_(scale)
+            elif isinstance(block, NestedTransformer):
+                block.up.weight.mul_(scale)
+                for layer in block.layers:
+                    layer.out.weight.mul_(1 / math.sqrt(6))
+                    layer.ff2.weight.mul_(1 / math.sqrt(6))
             elif isinstance(block, AttentionBlock):
                 block.out.weight.mul_(scale)
                 block.ff2.weight.mul_(scale)
@@ -447,6 +508,8 @@ def macs_per_eval(model):
 HEADER_SIZE = 48
 VERSION = 6
 WIDE_VERSION = 7
+NESTED_TF_VERSION = 8
+NESTED_TF_TRUNK = ("nbt3tf",) * 8
 KIND_NBT = 0
 # Nested bottleneck: same four convolution tensors as KIND_NBT (so the file
 # layout and the reader are unchanged), but the forward pass keeps the bottleneck
@@ -496,7 +559,10 @@ def v5_tensors(model):
     yield "stem.global", _flat(model.stem_global.weight)
     yield "stem.global.bias", _flat(model.stem_global.bias)
     for index, block in enumerate(model.blocks):
-        if isinstance(block, NestedNbtBlock):
+        if isinstance(block, NestedTransformer):
+            for slot, parameter in enumerate(block.file_parameters()):
+                yield f"blocks.{index}.{slot}", _flat(parameter)
+        elif isinstance(block, NestedNbtBlock):
             norms = {"down": block.bn_down, "conv1": block.bn1,
                      "conv2": block.bn2, "up": block.bn_up}
             for name in ("down", "conv1", "conv2", "up"):
@@ -565,13 +631,16 @@ def save_v5(model, path, ruleset=2):
     The header is fixed-width on purpose: a variable-length block list is the
     kind of thing that reads correctly until someone changes a block count.
     """
-    attention = sum(1 for block in model.blocks if isinstance(block, AttentionBlock))
+    attention = sum(3 if isinstance(block, NestedTransformer) else isinstance(block, AttentionBlock)
+                    for block in model.blocks)
     blocks = len(model.blocks)
     if blocks > 16:
         raise ValueError(f"{blocks} blocks does not fit the 2-bit kind field")
     kinds = 0
     for index, block in enumerate(model.blocks):
-        if isinstance(block, AttentionBlock):
+        if isinstance(block, NestedTransformer):
+            kind = 3
+        elif isinstance(block, AttentionBlock):
             kind = KIND_ATTENTION
         elif isinstance(block, NestedNbtBlock):
             kind = KIND_NBT_NESTED
@@ -585,8 +654,9 @@ def save_v5(model, path, ruleset=2):
         flags |= FLAG_TERRITORY
     planes = model.stem_conv.in_channels
     features = CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION
+    version = NESTED_TF_VERSION if model.nested_transformer else WIDE_VERSION if model.wide_heads else VERSION
     header = b"SHUYINN5" + struct.pack(
-        "<IIIIIIII", WIDE_VERSION if model.wide_heads else VERSION, planes, model.stem_global.in_features, model.channels, model.mid,
+        "<IIIIIIII", version, planes, model.stem_global.in_features, model.channels, model.mid,
         blocks, attention, kinds)
     header += struct.pack("<I", flags)
     # The u16 is the head count, not reserved: it decides the size of the
@@ -617,21 +687,21 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if version not in (WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
+    if version not in (NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != (CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
-    _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf"}
+    _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf", 3: "nbt3tf"}
     codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
     kinds_list = [_KIND_NAMES.get(code, "nbt") for code in codes]
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
                         input_planes=planes, globals_=globals_, ownership_classes=classes,
-                        wide_heads=version == WIDE_VERSION)
+                        wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION))
     if (model.channels, model.mid, model.heads, model.trunk, model.stem_global.in_features) != (
             channels, mid, heads, tuple(kinds_list), globals_):
         raise ValueError("model and warm-start trunk or global features differ")
-    if model.wide_heads != (version == WIDE_VERSION):
+    if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION)):
         raise ValueError("model and warm-start head layouts differ")
     offset = [HEADER_SIZE]
 
@@ -665,7 +735,10 @@ def load_v5(path, model=None):
         put(model.stem_global.weight)
         put(model.stem_global.bias)
         for block in model.blocks:
-            if isinstance(block, NestedNbtBlock):
+            if isinstance(block, NestedTransformer):
+                for parameter in block.file_parameters():
+                    put(parameter)
+            elif isinstance(block, NestedNbtBlock):
                 for name in ("down", "conv1", "conv2", "up"):
                     layer = getattr(block, name)
                     put(layer.weight)

@@ -8,7 +8,7 @@ import sys
 import ssh
 
 
-DEFAULT_RUN = "/root/shuyi/runs/training/tf2-b12c336nbt2-nopass-20261208"
+DEFAULT_RUN = "/root/shuyi/runs/training/b8c768nbt3tf-nopass-20261215"
 STATUS = r"""
 set -eu
 cd /root/shuyi_v6
@@ -17,7 +17,7 @@ systemctl show shuyi-training-chain.service -p ActiveState -p SubState -p NResta
 printf '\nGPU 进程\n'
 nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv
 printf '\n最近完成的代\n'
-tail -3 "$RUN/generations.jsonl"
+if [ -s "$RUN/generations.jsonl" ]; then tail -3 "$RUN/generations.jsonl"; fi
 printf '\n训练链进度\n'
 tail -5 "$RUN/oneway.log"
 current=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|training begins|trained:).*/\1/p' "$RUN/oneway.log" | tail -1)

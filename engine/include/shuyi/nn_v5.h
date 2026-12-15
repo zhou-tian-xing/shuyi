@@ -80,11 +80,12 @@ struct NbtftWeights {
     std::vector<float> stemW, stemScale, stemBias, stemGlobalW, stemGlobalB;
     struct Nbt {
         std::vector<float> downW, downB, conv1W, conv1B, conv2W, conv2B, upW, upB;
+        std::vector<float> downNorm, upNorm;
     };
     struct Attn {
         std::vector<float> globW, globB, ln1G, ln1B, ln2G, ln2B;
         std::vector<float> qW, qB, kW, kB, vW, vB, outW, outB, ff1W, ff1B, ff2W, ff2B;
-        std::vector<float> relBias;
+        std::vector<float> relBias, gateW, gateB;
     };
     std::vector<Nbt> nbt;
     std::vector<Attn> attn;
@@ -141,6 +142,7 @@ public:
         std::vector<float> conv1W, conv1B;  // 3x3 mid -> mid
         std::vector<float> conv2W, conv2B;  // 3x3 mid -> mid
         std::vector<float> upW, upB;        // 1x1 mid -> channels
+        std::vector<float> downNorm, upNorm;
     };
 
     struct AttentionBlock {
@@ -148,7 +150,7 @@ public:
         std::vector<float> ln1Gamma, ln1Beta, ln2Gamma, ln2Beta;
         std::vector<float> qW, qB, kW, kB, vW, vB, outW, outB;
         std::vector<float> ff1W, ff1B, ff2W, ff2B;
-        std::vector<float> relBias;         // heads * 17 * 17, indexed (dr+8, dc+8)
+        std::vector<float> relBias, gateW, gateB;         // heads * 17 * 17, indexed (dr+8, dc+8)
     };
 
     bool load(const std::string& path, std::string* error = nullptr);

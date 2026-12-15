@@ -27,6 +27,7 @@ constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
 // with (the buffers below keep its pools), and only 6 is written.
 constexpr std::uint32_t kVersionMeanPool = 6;
 constexpr std::uint32_t kVersionWideHeads = 7;
+constexpr std::uint32_t kVersionNestedTransformer = 8;
 constexpr std::uint32_t kVersionFivePool = 5;
 // Pools in the five-pool head: mean, max, min, std, policy-weighted mean.
 constexpr int kValuePoolsFive = 5;
@@ -46,6 +47,7 @@ constexpr std::uint8_t kFeatureVersion = 1;
 constexpr int kHeaderSize = 48;
 
 constexpr int kMaxChannelsV5 = 512;
+constexpr int kMaxTrunkChannels = 768;
 constexpr int kMaxBlocksV5 = 16;
 constexpr int kRelWidth = 17;   // 9 rows + 9 rows - 1
 // Head widths.  They are constants here rather than header fields because the
@@ -141,6 +143,34 @@ void layerNormRow(float* row, int channels, const std::vector<float>& gamma,
     }
 }
 
+void normalizeRow(float* row, int channels, const std::vector<float>& scale,
+                  const std::vector<float>& bias) {
+    if (!bias.empty()) {
+        layerNormRow(row, channels, scale, bias);
+        return;
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < channels; ++i) sum += row[i] * row[i];
+    const float inv = 1.0f / std::sqrt(sum / channels + 1e-5f);
+    for (int i = 0; i < channels; ++i) row[i] *= inv * scale[i];
+}
+
+void rmsSiluSpatial(const float* from, float* to, int channels,
+                    const std::vector<float>& scale) {
+    for (int t = 0; t < kPlane; ++t) {
+        float sum = 0.0f;
+        for (int c = 0; c < channels; ++c) {
+            const float x = from[c * kPlane + t];
+            sum += x * x;
+        }
+        const float inv = 1.0f / std::sqrt(sum / channels + 1e-5f);
+        for (int c = 0; c < channels; ++c) {
+            const float x = from[c * kPlane + t] * inv * scale[c];
+            to[c * kPlane + t] = x / (1.0f + std::exp(-x));
+        }
+    }
+}
+
 } // namespace
 
 void NbtftNet::clear() {
@@ -190,7 +220,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "truncated header: " + path;
         return false;
     }
-    if (version != kVersionWideHeads && version != kVersionMeanPool &&
+    if (version != kVersionNestedTransformer && version != kVersionWideHeads && version != kVersionMeanPool &&
         version != kVersionFivePool) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
@@ -204,8 +234,16 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "model ruleset out of range: " + path;
         return false;
     }
-    if (channels < 1 || channels > kMaxChannelsV5 || mid < 1 || mid > kMaxChannelsV5 ||
-        blocks < 1 || blocks > kMaxBlocksV5 || attention > blocks) {
+    const bool nestedTf = version == kVersionNestedTransformer;
+    if (nestedTf && (channels != 768 || mid != 256 || heads != 8 ||
+                     blocks != 8 || attention != 24 || kindBits != 0xffff ||
+                     planes != 40 || globals != 24 ||
+                     (flags & (kFlagOwnership | kFlagTerritory)) != (kFlagOwnership | kFlagTerritory))) {
+        if (error) *error = "unsupported nested Transformer shape: " + path;
+        return false;
+    }
+    if (channels < 1 || channels > (nestedTf ? kMaxTrunkChannels : kMaxChannelsV5) || mid < 1 || mid > kMaxChannelsV5 ||
+        blocks < 1 || blocks > kMaxBlocksV5 || (!nestedTf && attention > blocks)) {
         if (error) *error = "unsupported v5 shape: " + path;
         return false;
     }
@@ -221,7 +259,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
 
     clear();
     valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
-    wideHeads_ = version == kVersionWideHeads;
+    wideHeads_ = version == kVersionWideHeads || nestedTf;
     scoreFc1W_.clear();
     scoreFc1B_.clear();
     channels_ = static_cast<int>(channels);
@@ -249,6 +287,11 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
             nbtIndex_.push_back(static_cast<int>(nbt_.size()));
             attnIndex_.push_back(-1);
             nbt_.emplace_back();
+        } else if (nestedTf) {
+            nbtIndex_.push_back(static_cast<int>(nbt_.size()));
+            attnIndex_.push_back(static_cast<int>(attn_.size()));
+            nbt_.emplace_back();
+            attn_.resize(attn_.size() + 3);
         } else if (kind == kKindAttention) {
             nbtIndex_.push_back(-1);
             attnIndex_.push_back(static_cast<int>(attn_.size()));
@@ -274,6 +317,32 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     readFloats(stemBias_, C);
     readFloats(stemGlobalW_, static_cast<std::size_t>(C) * globals_);
     readFloats(stemGlobalB_, C);
+    const auto readAttention = [&](AttentionBlock& block, int C, bool gated) {
+        const int width = (gated ? 3 : 2) * C;
+        readFloats(block.globProjW, static_cast<std::size_t>(C) * globals_);
+        readFloats(block.globProjB, C);
+        readFloats(block.ln1Gamma, C);
+        if (!gated) readFloats(block.ln1Beta, C);
+        readFloats(block.ln2Gamma, C);
+        if (!gated) readFloats(block.ln2Beta, C);
+        readFloats(block.qW, static_cast<std::size_t>(C) * C);
+        readFloats(block.qB, C);
+        readFloats(block.kW, static_cast<std::size_t>(C) * C);
+        readFloats(block.kB, C);
+        readFloats(block.vW, static_cast<std::size_t>(C) * C);
+        readFloats(block.vB, C);
+        readFloats(block.outW, static_cast<std::size_t>(C) * C);
+        readFloats(block.outB, C);
+        readFloats(block.ff1W, static_cast<std::size_t>(width) * C);
+        readFloats(block.ff1B, width);
+        readFloats(block.ff2W, static_cast<std::size_t>(C) * width);
+        readFloats(block.ff2B, C);
+        if (gated) {
+            readFloats(block.gateW, static_cast<std::size_t>(width) * C);
+            readFloats(block.gateB, width);
+        }
+        readFloats(block.relBias, static_cast<std::size_t>(heads_) * kRelWidth * kRelWidth);
+    };
     for (int index = 0; index < static_cast<int>(blocks); ++index) {
         if (kinds_[index] == kKindNbt || kinds_[index] == kKindNbtNested) {
             NbtBlock& block = nbt_[nbtIndex_[index]];
@@ -285,27 +354,18 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
             readFloats(block.conv2B, M);
             readFloats(block.upW, static_cast<std::size_t>(C) * M);
             readFloats(block.upB, C);
+        } else if (nestedTf) {
+            NbtBlock& block = nbt_[nbtIndex_[index]];
+            readFloats(block.downNorm, C);
+            readFloats(block.downW, static_cast<std::size_t>(M) * C);
+            readFloats(block.downB, M);
+            readFloats(block.upNorm, M);
+            readFloats(block.upW, static_cast<std::size_t>(C) * M);
+            readFloats(block.upB, C);
+            for (int layer = 0; layer < 3; ++layer)
+                readAttention(attn_[attnIndex_[index] + layer], M, true);
         } else {
-            AttentionBlock& block = attn_[attnIndex_[index]];
-            readFloats(block.globProjW, static_cast<std::size_t>(C) * globals_);
-            readFloats(block.globProjB, C);
-            readFloats(block.ln1Gamma, C);
-            readFloats(block.ln1Beta, C);
-            readFloats(block.ln2Gamma, C);
-            readFloats(block.ln2Beta, C);
-            readFloats(block.qW, static_cast<std::size_t>(C) * C);
-            readFloats(block.qB, C);
-            readFloats(block.kW, static_cast<std::size_t>(C) * C);
-            readFloats(block.kB, C);
-            readFloats(block.vW, static_cast<std::size_t>(C) * C);
-            readFloats(block.vB, C);
-            readFloats(block.outW, static_cast<std::size_t>(C) * C);
-            readFloats(block.outB, C);
-            readFloats(block.ff1W, static_cast<std::size_t>(2 * C) * C);
-            readFloats(block.ff1B, 2 * C);
-            readFloats(block.ff2W, static_cast<std::size_t>(C) * 2 * C);
-            readFloats(block.ff2B, C);
-            readFloats(block.relBias, static_cast<std::size_t>(heads_) * kRelWidth * kRelWidth);
+            readAttention(attn_[attnIndex_[index]], C, false);
         }
     }
     const int P = wideHeads_ ? 128 : kPolicyChannelsV5;
@@ -379,6 +439,7 @@ NbtftWeights NbtftNet::weights() const {
     out.stemGlobalB = stemGlobalB_;
     for (const NbtBlock& block : nbt_) {
         NbtftWeights::Nbt copy;
+        copy.downNorm = block.downNorm; copy.upNorm = block.upNorm;
         copy.downW = block.downW; copy.downB = block.downB;
         copy.conv1W = block.conv1W; copy.conv1B = block.conv1B;
         copy.conv2W = block.conv2W; copy.conv2B = block.conv2B;
@@ -396,6 +457,7 @@ NbtftWeights NbtftNet::weights() const {
         copy.outW = block.outW; copy.outB = block.outB;
         copy.ff1W = block.ff1W; copy.ff1B = block.ff1B;
         copy.ff2W = block.ff2W; copy.ff2B = block.ff2B;
+        copy.gateW = block.gateW; copy.gateB = block.gateB;
         copy.relBias = block.relBias;
         out.attn.push_back(std::move(copy));
     }
@@ -432,7 +494,6 @@ void NbtftNet::trunkFeaturesLocked(const float* planes, const float* globals, fl
     NbtftScratch& s = scratch_;
     const int C = channels_;
     const int M = mid_;
-    const int unit = C / heads_;
 
     s.a.resize(static_cast<std::size_t>(C) * kPlane);
     s.b.resize(static_cast<std::size_t>(C) * kPlane);
@@ -451,6 +512,149 @@ void NbtftNet::trunkFeaturesLocked(const float* planes, const float* globals, fl
         const float bias = stemBias_[c];
         for (int i = 0; i < kPlane; ++i) row[i] = mish(row[i] * scale + bias) + g;
     }
+
+    const auto attention = [&](float* spatial, const AttentionBlock& block, int C) {
+        const int unit = C / heads_;
+        const bool gated = !block.gateW.empty();
+        const int width = (gated ? 3 : 2) * C;
+        s.tokens.resize(static_cast<std::size_t>(C) * kPlane);
+        // Re-inject the globals here, the way Go's pooling blocks do: the
+        // hand constraint is not a one-time context.
+        for (int c = 0; c < C; ++c) {
+            float g = block.globProjB[c];
+            const float* w = block.globProjW.data() + static_cast<std::size_t>(c) * globals_;
+            for (int i = 0; i < globals_; ++i) g += w[i] * globals[i];
+            float* row = spatial + static_cast<std::size_t>(c) * kPlane;
+            for (int t = 0; t < kPlane; ++t) row[t] += g;
+        }
+        // Channel-major -> token-major, so each cell is one contiguous row.
+        for (int c = 0; c < C; ++c) {
+            const float* src = spatial + static_cast<std::size_t>(c) * kPlane;
+            for (int t = 0; t < kPlane; ++t) s.tokens[t * C + c] = src[t];
+        }
+        // Normalise a copy: s.tokens is the residual and must survive.
+        s.normed.resize(s.tokens.size());
+        std::copy(s.tokens.begin(), s.tokens.end(), s.normed.begin());
+        for (int t = 0; t < kPlane; ++t) {
+            normalizeRow(s.normed.data() + static_cast<std::size_t>(t) * C, C,
+                         block.ln1Gamma, block.ln1Beta);
+        }
+        s.q.resize(s.tokens.size());
+        s.k.resize(s.tokens.size());
+        s.v.resize(s.tokens.size());
+        for (int t = 0; t < kPlane; ++t) {
+            const float* in = s.normed.data() + static_cast<std::size_t>(t) * C;
+            float* q = s.q.data() + static_cast<std::size_t>(t) * C;
+            float* k = s.k.data() + static_cast<std::size_t>(t) * C;
+            float* v = s.v.data() + static_cast<std::size_t>(t) * C;
+            for (int o = 0; o < C; ++o) {
+                q[o] = block.qB[o];
+                k[o] = block.kB[o];
+                v[o] = block.vB[o];
+            }
+            for (int o = 0; o < C; ++o) {
+                float sq = 0.0f, sk = 0.0f, sv = 0.0f;
+                for (int i = 0; i < C; ++i) {
+                    sq += block.qW[static_cast<std::size_t>(o) * C + i] * in[i];
+                    sk += block.kW[static_cast<std::size_t>(o) * C + i] * in[i];
+                    sv += block.vW[static_cast<std::size_t>(o) * C + i] * in[i];
+                }
+                q[o] += sq;
+                k[o] += sk;
+                v[o] += sv;
+            }
+        }
+        s.attended.assign(s.tokens.size(), 0.0f);
+        s.scores.resize(static_cast<std::size_t>(kPlane) * kPlane);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(unit));
+        for (int h = 0; h < heads_; ++h) {
+            const float* bias = block.relBias.data() +
+                                static_cast<std::size_t>(h) * kRelWidth * kRelWidth;
+            for (int i = 0; i < kPlane; ++i) {
+                const int ri = i / kSize, ci = i % kSize;
+                float* row = s.scores.data() + static_cast<std::size_t>(i) * kPlane;
+                float peak = -1e30f;
+                for (int j = 0; j < kPlane; ++j) {
+                    const int rj = j / kSize, cj = j % kSize;
+                    const float* qi = s.q.data() + static_cast<std::size_t>(i) * C + h * unit;
+                    const float* kj = s.k.data() + static_cast<std::size_t>(j) * C + h * unit;
+                    float dot = 0.0f;
+                    for (int u = 0; u < unit; ++u) dot += qi[u] * kj[u];
+                    const float b = bias[(ri - rj + 8) * kRelWidth + (ci - cj + 8)];
+                    const float value = dot * scale + b;
+                    row[j] = value;
+                    peak = std::max(peak, value);
+                }
+                float total = 0.0f;
+                for (int j = 0; j < kPlane; ++j) {
+                    row[j] = std::exp(row[j] - peak);
+                    total += row[j];
+                }
+                const float inv = 1.0f / total;
+                float* dst = s.attended.data() + static_cast<std::size_t>(i) * C + h * unit;
+                for (int u = 0; u < unit; ++u) dst[u] = 0.0f;
+                for (int j = 0; j < kPlane; ++j) {
+                    const float p = row[j] * inv;
+                    const float* vj = s.v.data() + static_cast<std::size_t>(j) * C + h * unit;
+                    for (int u = 0; u < unit; ++u) dst[u] += p * vj[u];
+                }
+            }
+        }
+        // Pre-LN on both branches, no trailing norm:
+        //   x += out(attention(ln1(x)))
+        //   x += ff2(mish(ff1(ln2(x))))
+        // ln2 normalises the *sum*, and its result feeds only the FFN -- the
+        // residual keeps the un-normalised values.
+        for (int t = 0; t < kPlane; ++t) {
+            const float* in = s.attended.data() + static_cast<std::size_t>(t) * C;
+            float* dst = s.tokens.data() + static_cast<std::size_t>(t) * C;
+            for (int o = 0; o < C; ++o) {
+                float sum = block.outB[o];
+                for (int i = 0; i < C; ++i) {
+                    sum += block.outW[static_cast<std::size_t>(o) * C + i] * in[i];
+                }
+                dst[o] += sum;
+            }
+        }
+        s.head.resize(static_cast<std::size_t>(kPlane) * width);
+        for (int t = 0; t < kPlane; ++t) {
+            const float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
+            float* normed = s.attended.data() + static_cast<std::size_t>(t) * C;
+            for (int i = 0; i < C; ++i) normed[i] = row[i];
+            normalizeRow(normed, C, block.ln2Gamma, block.ln2Beta);
+            float* wide = s.head.data() + static_cast<std::size_t>(t) * width;
+            for (int o = 0; o < width; ++o) {
+                float sum = block.ff1B[o];
+                for (int i = 0; i < C; ++i) {
+                    sum += block.ff1W[static_cast<std::size_t>(o) * C + i] * normed[i];
+                }
+                if (gated) {
+                    float gate = block.gateB[o];
+                    for (int i = 0; i < C; ++i)
+                        gate += block.gateW[static_cast<std::size_t>(o) * C + i] * normed[i];
+                    wide[o] = sum * gate / (1.0f + std::exp(-gate));
+                } else {
+                    wide[o] = mish(sum);
+                }
+            }
+        }
+        for (int t = 0; t < kPlane; ++t) {
+            const float* wide = s.head.data() + static_cast<std::size_t>(t) * width;
+            float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
+            for (int o = 0; o < C; ++o) {
+                float sum = block.ff2B[o];
+                for (int i = 0; i < width; ++i) {
+                    sum += block.ff2W[static_cast<std::size_t>(o) * width + i] * wide[i];
+                }
+                row[o] += sum;
+            }
+        }
+        // Back to channel-major.
+        for (int c = 0; c < C; ++c) {
+            float* dst = spatial + static_cast<std::size_t>(c) * kPlane;
+            for (int t = 0; t < kPlane; ++t) dst[t] = s.tokens[t * C + c];
+        }
+    };
 
     for (int index = 0; index < blockCount(); ++index) {
         if (kinds_[index] == kKindNbt || kinds_[index] == kKindNbtNested) {
@@ -475,137 +679,19 @@ void NbtftNet::trunkFeaturesLocked(const float* planes, const float* globals, fl
             }
             conv1x1(s.head.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
             for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
+        } else if (kinds_[index] == 3) {
+            const NbtBlock& block = nbt_[nbtIndex_[index]];
+            rmsSiluSpatial(s.a.data(), s.b.data(), C, block.downNorm);
+            s.mid.resize(static_cast<std::size_t>(M) * kPlane);
+            s.c.resize(s.mid.size());
+            conv1x1(s.b.data(), C, M, block.downW.data(), block.downB.data(), s.mid.data());
+            for (int layer = 0; layer < 3; ++layer)
+                attention(s.mid.data(), attn_[attnIndex_[index] + layer], M);
+            rmsSiluSpatial(s.mid.data(), s.c.data(), M, block.upNorm);
+            conv1x1(s.c.data(), M, C, block.upW.data(), block.upB.data(), s.b.data());
+            for (int i = 0; i < C * kPlane; ++i) s.a[i] += s.b[i];
         } else {
-            const AttentionBlock& block = attn_[attnIndex_[index]];
-            // Re-inject the globals here, the way Go's pooling blocks do: the
-            // hand constraint is not a one-time context.
-            for (int c = 0; c < C; ++c) {
-                float g = block.globProjB[c];
-                const float* w = block.globProjW.data() + static_cast<std::size_t>(c) * globals_;
-                for (int i = 0; i < globals_; ++i) g += w[i] * globals[i];
-                float* row = s.a.data() + static_cast<std::size_t>(c) * kPlane;
-                for (int t = 0; t < kPlane; ++t) row[t] += g;
-            }
-            // Channel-major -> token-major, so each cell is one contiguous row.
-            for (int c = 0; c < C; ++c) {
-                const float* src = s.a.data() + static_cast<std::size_t>(c) * kPlane;
-                for (int t = 0; t < kPlane; ++t) s.tokens[t * C + c] = src[t];
-            }
-            // Normalise a copy: s.tokens is the residual and must survive.
-            s.normed.resize(s.tokens.size());
-            std::copy(s.tokens.begin(), s.tokens.end(), s.normed.begin());
-            for (int t = 0; t < kPlane; ++t) {
-                layerNormRow(s.normed.data() + static_cast<std::size_t>(t) * C, C,
-                             block.ln1Gamma, block.ln1Beta);
-            }
-            s.q.resize(s.tokens.size());
-            s.k.resize(s.tokens.size());
-            s.v.resize(s.tokens.size());
-            for (int t = 0; t < kPlane; ++t) {
-                const float* in = s.normed.data() + static_cast<std::size_t>(t) * C;
-                float* q = s.q.data() + static_cast<std::size_t>(t) * C;
-                float* k = s.k.data() + static_cast<std::size_t>(t) * C;
-                float* v = s.v.data() + static_cast<std::size_t>(t) * C;
-                for (int o = 0; o < C; ++o) {
-                    q[o] = block.qB[o];
-                    k[o] = block.kB[o];
-                    v[o] = block.vB[o];
-                }
-                for (int o = 0; o < C; ++o) {
-                    float sq = 0.0f, sk = 0.0f, sv = 0.0f;
-                    for (int i = 0; i < C; ++i) {
-                        sq += block.qW[static_cast<std::size_t>(o) * C + i] * in[i];
-                        sk += block.kW[static_cast<std::size_t>(o) * C + i] * in[i];
-                        sv += block.vW[static_cast<std::size_t>(o) * C + i] * in[i];
-                    }
-                    q[o] += sq;
-                    k[o] += sk;
-                    v[o] += sv;
-                }
-            }
-            s.attended.assign(s.tokens.size(), 0.0f);
-            s.scores.resize(static_cast<std::size_t>(kPlane) * kPlane);
-            const float scale = 1.0f / std::sqrt(static_cast<float>(unit));
-            for (int h = 0; h < heads_; ++h) {
-                const float* bias = block.relBias.data() +
-                                    static_cast<std::size_t>(h) * kRelWidth * kRelWidth;
-                for (int i = 0; i < kPlane; ++i) {
-                    const int ri = i / kSize, ci = i % kSize;
-                    float* row = s.scores.data() + static_cast<std::size_t>(i) * kPlane;
-                    float peak = -1e30f;
-                    for (int j = 0; j < kPlane; ++j) {
-                        const int rj = j / kSize, cj = j % kSize;
-                        const float* qi = s.q.data() + static_cast<std::size_t>(i) * C + h * unit;
-                        const float* kj = s.k.data() + static_cast<std::size_t>(j) * C + h * unit;
-                        float dot = 0.0f;
-                        for (int u = 0; u < unit; ++u) dot += qi[u] * kj[u];
-                        const float b = bias[(ri - rj + 8) * kRelWidth + (ci - cj + 8)];
-                        const float value = dot * scale + b;
-                        row[j] = value;
-                        peak = std::max(peak, value);
-                    }
-                    float total = 0.0f;
-                    for (int j = 0; j < kPlane; ++j) {
-                        row[j] = std::exp(row[j] - peak);
-                        total += row[j];
-                    }
-                    const float inv = 1.0f / total;
-                    float* dst = s.attended.data() + static_cast<std::size_t>(i) * C + h * unit;
-                    for (int u = 0; u < unit; ++u) dst[u] = 0.0f;
-                    for (int j = 0; j < kPlane; ++j) {
-                        const float p = row[j] * inv;
-                        const float* vj = s.v.data() + static_cast<std::size_t>(j) * C + h * unit;
-                        for (int u = 0; u < unit; ++u) dst[u] += p * vj[u];
-                    }
-                }
-            }
-            // Pre-LN on both branches, no trailing norm:
-            //   x += out(attention(ln1(x)))
-            //   x += ff2(mish(ff1(ln2(x))))
-            // ln2 normalises the *sum*, and its result feeds only the FFN -- the
-            // residual keeps the un-normalised values.
-            for (int t = 0; t < kPlane; ++t) {
-                const float* in = s.attended.data() + static_cast<std::size_t>(t) * C;
-                float* dst = s.tokens.data() + static_cast<std::size_t>(t) * C;
-                for (int o = 0; o < C; ++o) {
-                    float sum = block.outB[o];
-                    for (int i = 0; i < C; ++i) {
-                        sum += block.outW[static_cast<std::size_t>(o) * C + i] * in[i];
-                    }
-                    dst[o] += sum;
-                }
-            }
-            s.head.resize(static_cast<std::size_t>(kPlane) * 2 * C);
-            for (int t = 0; t < kPlane; ++t) {
-                const float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
-                float* normed = s.attended.data() + static_cast<std::size_t>(t) * C;
-                for (int i = 0; i < C; ++i) normed[i] = row[i];
-                layerNormRow(normed, C, block.ln2Gamma, block.ln2Beta);
-                float* wide = s.head.data() + static_cast<std::size_t>(t) * 2 * C;
-                for (int o = 0; o < 2 * C; ++o) {
-                    float sum = block.ff1B[o];
-                    for (int i = 0; i < C; ++i) {
-                        sum += block.ff1W[static_cast<std::size_t>(o) * C + i] * normed[i];
-                    }
-                    wide[o] = mish(sum);
-                }
-            }
-            for (int t = 0; t < kPlane; ++t) {
-                const float* wide = s.head.data() + static_cast<std::size_t>(t) * 2 * C;
-                float* row = s.tokens.data() + static_cast<std::size_t>(t) * C;
-                for (int o = 0; o < C; ++o) {
-                    float sum = block.ff2B[o];
-                    for (int i = 0; i < 2 * C; ++i) {
-                        sum += block.ff2W[static_cast<std::size_t>(o) * 2 * C + i] * wide[i];
-                    }
-                    row[o] += sum;
-                }
-            }
-            // Back to channel-major.
-            for (int c = 0; c < C; ++c) {
-                float* dst = s.a.data() + static_cast<std::size_t>(c) * kPlane;
-                for (int t = 0; t < kPlane; ++t) dst[t] = s.tokens[t * C + c];
-            }
+            attention(s.a.data(), attn_[attnIndex_[index]], C);
         }
     }
     std::copy(s.a.begin(), s.a.begin() + static_cast<std::size_t>(C) * kPlane, out);
@@ -693,7 +779,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     const int direct = wideHeads_ ? C : 0;
     const int globalOffset = direct + valuePools_ * kValueChannels;
     const int zn = globalOffset + globals_;
-    std::array<float, kMaxChannelsV5 + 256 + kResGlobalFeatures> z{};
+    std::array<float, kMaxTrunkChannels + 256 + kResGlobalFeatures> z{};
     for (int c = 0; c < direct; ++c) {
         const float* row = s.b.data() + static_cast<std::size_t>(c) * kPlane;
         float sum = 0.0f;

@@ -44,8 +44,10 @@ def main(argv=None):
     weights = checkpoint["model"]
     wide_heads = "value_head.score_fc1.weight" in weights
     if wide_heads:
-        args.channels, args.mid, args.heads = arch_nbtft.WIDE_CHANNELS, arch_nbtft.WIDE_MID, 8
-        trunk = arch_nbtft.WIDE_TRUNK
+        nested_tf = "blocks.0.down_norm.weight" in weights
+        args.channels = 768 if nested_tf else arch_nbtft.WIDE_CHANNELS
+        args.mid, args.heads = 256, 8
+        trunk = arch_nbtft.NESTED_TF_TRUNK if nested_tf else arch_nbtft.WIDE_TRUNK
     model = arch_nbtft.NbtftNet(channels=args.channels, mid=args.mid, trunk=trunk,
                                 heads=args.heads,
                                 input_planes=weights["stem_conv.weight"].shape[1],

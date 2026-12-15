@@ -874,6 +874,7 @@ def main(argv=None):
     parser.add_argument("--micro-batch", type=int, default=0,
                         help="Split each optimizer batch into smaller forward/backward passes")
     parser.add_argument("--wide-heads", action="store_true", help="Train the 512/256, 15-block NBT/TF architecture")
+    parser.add_argument("--nested-tf", action="store_true", help="Train the 768/256 nested Transformer")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--min-lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -946,12 +947,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.batch < 1 or not 0 <= args.micro_batch <= args.batch:
         parser.error("--batch must be positive and --micro-batch must be in [0, batch]")
-    if args.wide_heads:
+    if args.wide_heads or args.nested_tf:
         if args.arch != "nbtft" or args.input_planes != 40 or not args.a_cond:
-            parser.error("--wide-heads requires --arch nbtft --input-planes 40 --a-cond")
-        args.channels, args.mid, args.heads_nbt = arch_nbtft.WIDE_CHANNELS, arch_nbtft.WIDE_MID, 8
-        args.trunk = ",".join(arch_nbtft.WIDE_TRUNK)
-        args.blocks = len(arch_nbtft.WIDE_TRUNK)
+            parser.error("expanded architectures require --arch nbtft --input-planes 40 --a-cond")
+        args.wide_heads = True
+        args.channels = 768 if args.nested_tf else arch_nbtft.WIDE_CHANNELS
+        args.mid, args.heads_nbt = 256, 8
+        trunk = arch_nbtft.NESTED_TF_TRUNK if args.nested_tf else arch_nbtft.WIDE_TRUNK
+        args.trunk = ",".join(trunk)
+        args.blocks = len(trunk)
     if args.input_planes == arch_nbtft.CONTROL_PLANES and args.arch != "nbtft":
         parser.error("40 input planes require --arch nbtft")
 

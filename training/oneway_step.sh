@@ -75,7 +75,20 @@ input_planes=37
 wide_args=()
 init_args=(--init-model "$MODEL" --freeze-bn)
 wide_prefix=
-if [[ -s "$RUN/wide_arch_from" ]]; then
+if [[ -s "$RUN/nested_tf_from" ]]; then
+    read -r wide_from < "$RUN/nested_tf_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$wide_from" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${wide_from#gen_} )); then
+        wide_args=(--nested-tf)
+        wide_prefix=b8c768nbt3tf
+        micro_batch="${NESTED_TF_MICRO_BATCH:-64}"
+        if (( 10#${GEN#gen_} == 10#${wide_from#gen_} )); then
+            init_args=()
+            LR="${WIDE_COLD_LR:-1e-3}"
+            MIN_LR="${WIDE_COLD_MIN_LR:-1e-5}"
+        fi
+    fi
+elif [[ -s "$RUN/wide_arch_from" ]]; then
     read -r wide_from < "$RUN/wide_arch_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$wide_from" =~ ^gen_[0-9]+$ ]] &&
        (( 10#${GEN#gen_} >= 10#${wide_from#gen_} )); then

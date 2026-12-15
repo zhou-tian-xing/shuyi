@@ -4,6 +4,11 @@ set -euo pipefail
 REPO=/root/shuyi_v6
 cd "$REPO"
 RUN="${RUN:?set RUN to the training run directory}"
+if [[ ! -s "$RUN/generations.jsonl" ]]; then
+    export MODEL="${MODEL:?set MODEL to the initial teacher}"
+    test -s "$MODEL"
+    GEN=gen_000 bash training/oneway_step.sh
+fi
 latest_completed() {
     .venv/bin/python - "$RUN/generations.jsonl" <<'PY'
 import json, sys

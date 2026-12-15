@@ -31,7 +31,7 @@ namespace {
 
 constexpr int kBlock = 256;
 constexpr float kScoreScale = 30.0f;
-constexpr int kMaxChannels = 512;
+constexpr int kMaxChannels = 768;
 
 void checkCuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -273,6 +273,37 @@ __global__ void layerNormKernel(float* __restrict__ t, const float* __restrict__
     const float inv = 1.0f / sqrtf(varSum / static_cast<float>(c) + 1e-5f);
     for (int i = threadIdx.x; i < c; i += blockDim.x) {
         x[i] = (x[i] - mean) * inv * gamma[i] + beta[i];
+    }
+}
+
+// One block per board cell. The strides also cover token-major attention rows.
+__global__ void rmsNormKernel(const float* src, float* dst, const float* scale,
+                              int channels, int stride, bool silu) {
+    const int cell = blockIdx.x;
+    const long long base = silu ? cell : static_cast<long long>(cell) * channels;
+    __shared__ float scratch[kBlock];
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+        const float x = src[base + static_cast<long long>(c) * stride];
+        sum += x * x;
+    }
+    float total;
+    blockSum(scratch, sum, &total);
+    const float inv = rsqrtf(total / channels + 1e-5f);
+    for (int c = threadIdx.x; c < channels; c += blockDim.x) {
+        const auto index = base + static_cast<long long>(c) * stride;
+        const float x = src[index] * inv * scale[c];
+        dst[index] = silu ? x / (1.0f + expf(-x)) : x;
+    }
+}
+
+__global__ void swiGluKernel(float* up, const float* gate, const float* upBias,
+                             const float* gateBias, int width, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const int c = i % width;
+        const float g = gate[i] + gateBias[c];
+        up[i] = (up[i] + upBias[c]) * g / (1.0f + expf(-g));
     }
 }
 
@@ -555,11 +586,12 @@ struct CudaNbtftNet::Impl {
     float *dStemGlobW = nullptr, *dStemGlobB = nullptr;
     struct DNbt {
         float *downW, *downB, *conv1W, *conv1B, *conv2W, *conv2B, *upW, *upB;
+        float *downNorm, *upNorm;
     };
     struct DAttn {
         float *globW, *globB, *ln1G, *ln1B, *ln2G, *ln2B;
         float *qW, *qB, *kW, *kB, *vW, *vB, *outW, *outB, *ff1W, *ff1B, *ff2W, *ff2B;
-        float* relBias;
+        float *relBias, *gateW, *gateB;
     };
     std::vector<DNbt> dNbt;
     std::vector<DAttn> dAttn;
@@ -606,7 +638,8 @@ struct CudaNbtftNet::Impl {
     void conv(const float* x, int cin, int cout, int k, const float* wgt, const float* bias,
               float* y, int act);
     void runBlockNbt(const DNbt& block, bool nested);
-    void runBlockAttn(const DAttn& block);
+    void runBlockAttn(const DAttn& block, float* spatial, int channels);
+    void runBlockNestedTf(const DNbt& block, int firstLayer);
 };
 
 namespace {
@@ -632,6 +665,8 @@ void CudaNbtftNet::Impl::release() {
     pushUnique(seen, dStemGlobW);
     pushUnique(seen, dStemGlobB);
     for (auto& b : dNbt) {
+        pushUnique(seen, b.downNorm);
+        pushUnique(seen, b.upNorm);
         pushUnique(seen, b.downW);
         pushUnique(seen, b.downB);
         pushUnique(seen, b.conv1W);
@@ -661,6 +696,8 @@ void CudaNbtftNet::Impl::release() {
         pushUnique(seen, b.ff1B);
         pushUnique(seen, b.ff2W);
         pushUnique(seen, b.ff2B);
+        pushUnique(seen, b.gateW);
+        pushUnique(seen, b.gateB);
         pushUnique(seen, b.relBias);
     }
     dAttn.clear();
@@ -887,20 +924,25 @@ void CudaNbtftNet::Impl::runBlockNbt(const DNbt& b, bool nested) {
     (void)nm;
 }
 
-void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
-    const int C = channels;
+void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b, float* spatial, int C) {
+    const int unit = C / heads;
+    const bool gated = b.gateW != nullptr;
+    const bool legacy = legacyAttn && !gated;
     const long long nc = static_cast<long long>(C) * n;
     const int cells = static_cast<int>(n);
     // globals into the residual stream, then tokens + LN
     addProjFromGlobalsKernel<<<static_cast<int>(((static_cast<long long>(C) * batch) + kBlock - 1) /
                                                 kBlock),
-                               kBlock, 0, stream>>>(dA, b.globW, b.globB, dGlobalsT, C, globals,
+                               kBlock, 0, stream>>>(spatial, b.globW, b.globB, dGlobalsT, C, globals,
                                                     batch, cells);
-    toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(dA, dTok, C,
+    toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(spatial, dTok, C,
                                                                                         cells);
     toTokensKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        dA, dTok2, C, cells);
-    layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln1G, b.ln1B, C);
+        spatial, dTok2, C, cells);
+    if (gated)
+        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, dTok2, b.ln1G, C, 1, false);
+    else
+        layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln1G, b.ln1B, C);
     // QKV.  The biases are part of the projection: the CPU path and PyTorch add
     // them, and dropping them here made the CUDA net a different function of the
     // same weights -- measured on 52 real positions, the shipped s850859 model
@@ -910,7 +952,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
     gemm(C, cells, C, b.kW, C, dTok2, C, dK, C);
     gemm(C, cells, C, b.vW, C, dTok2, C, dV, C);
     const int qkvBlocks = static_cast<int>(((static_cast<long long>(C) * cells) + kBlock - 1) / kBlock);
-    if (!legacyAttn) {
+    if (!legacy) {
         biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dQ, b.qB, C, cells, 0);
         biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dK, b.kB, C, cells, 0);
         biasActTokenKernel<<<qkvBlocks, kBlock, 0, stream>>>(dV, b.vB, C, cells, 0);
@@ -950,7 +992,7 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
         dAtt, dTok2, batch, heads, unit);
     // tokens += out(attended)
     gemm(C, cells, C, b.outW, C, dTok2, C, dQ, C);
-    if (legacyAttn) {
+    if (legacy) {
         biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
             dQ, b.outB, C, cells, 0);
     } else {
@@ -961,17 +1003,25 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
                                                                                          nc);
     // FFN on LN2(tokens)
     copyAsync(dTok2, dTok, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-    layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln2G, b.ln2B, C);
-    gemm(2 * C, cells, C, b.ff1W, C, dTok2, C, dWide, 2 * C);
-    const int wideBlocks =
-        static_cast<int>(((static_cast<long long>(2 * C) * cells) + kBlock - 1) / kBlock);
-    if (legacyAttn) {
-        biasActKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, 2 * C, cells, 1);
+    if (gated)
+        rmsNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, dTok2, b.ln2G, C, 1, false);
+    else
+        layerNormKernel<<<cells, kBlock, 0, stream>>>(dTok2, b.ln2G, b.ln2B, C);
+    const int width = (gated ? 3 : 2) * C;
+    const int elements = width * cells;
+    const int wideBlocks = (elements + kBlock - 1) / kBlock;
+    gemm(width, cells, C, b.ff1W, C, dTok2, C, dWide, width);
+    if (gated) {
+        float* gate = dWide + elements;
+        gemm(width, cells, C, b.gateW, C, dTok2, C, gate, width);
+        swiGluKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, gate, b.ff1B, b.gateB, width, elements);
+    } else if (legacy) {
+        biasActKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, width, cells, 1);
     } else {
-        biasActTokenKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, 2 * C, cells, 1);
+        biasActTokenKernel<<<wideBlocks, kBlock, 0, stream>>>(dWide, b.ff1B, width, cells, 1);
     }
-    gemm(C, cells, 2 * C, b.ff2W, 2 * C, dWide, 2 * C, dQ, C);
-    if (legacyAttn) {
+    gemm(C, cells, width, b.ff2W, width, dWide, width, dQ, C);
+    if (legacy) {
         biasActKernel<<<static_cast<int>((nc + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
             dQ, b.ff2B, C, cells, 0);
     } else {
@@ -986,7 +1036,18 @@ void CudaNbtftNet::Impl::runBlockAttn(const DAttn& b) {
     // attention block *returns* the whole residual stream, because its first
     // step already reads the input (and the globals) into the tokens.  Adding
     // here doubles the block input, which is exactly what a 2.0x trunk diff means.
-    copyAsync(dA, dTok2, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    copyAsync(spatial, dTok2, nc * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+}
+
+void CudaNbtftNet::Impl::runBlockNestedTf(const DNbt& block, int firstLayer) {
+    const int cells = static_cast<int>(n);
+    rmsNormKernel<<<cells, kBlock, 0, stream>>>(dA, dB, block.downNorm, channels, cells, true);
+    conv(dB, channels, mid, 1, block.downW, block.downB, dMid, 0);
+    for (int layer = 0; layer < 3; ++layer) runBlockAttn(dAttn[firstLayer + layer], dMid, mid);
+    rmsNormKernel<<<cells, kBlock, 0, stream>>>(dMid, dC, block.upNorm, mid, cells, true);
+    conv(dC, mid, channels, 1, block.upW, block.upB, dB, 0);
+    const long long count = n * channels;
+    addInPlaceKernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(dA, dB, count);
 }
 
 CudaNbtftNet::CudaNbtftNet() : impl_(new Impl()) {}
@@ -1064,6 +1125,8 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
     upload(d.dStemGlobB, d.w.stemGlobalB, "upload dStemGlobB");
     for (const auto& block : d.w.nbt) {
         auto& copy = d.dNbt.emplace_back(Impl::DNbt{});
+        upload(copy.downNorm, block.downNorm, "upload downNorm");
+        upload(copy.upNorm, block.upNorm, "upload upNorm");
         upload(copy.downW, block.downW, "upload downW");
         upload(copy.downB, block.downB, "upload downB");
         upload(copy.conv1W, block.conv1W, "upload conv1W");
@@ -1093,6 +1156,8 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
         upload(copy.ff1B, block.ff1B, "upload ff1B");
         upload(copy.ff2W, block.ff2W, "upload ff2W");
         upload(copy.ff2B, block.ff2B, "upload ff2B");
+        upload(copy.gateW, block.gateW, "upload gateW");
+        upload(copy.gateB, block.gateB, "upload gateB");
         upload(copy.relBias, block.relBias, "upload relBias");
     }
     upload(d.dPolScale, d.w.polScale, "upload dPolScale");
@@ -1191,8 +1256,11 @@ bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
     for (std::uint8_t kind : d.kinds) {
         if (kind == 0 || kind == 1) {
             d.runBlockNbt(d.dNbt[seenNbt++], kind == 1);
+        } else if (kind == 3) {
+            d.runBlockNestedTf(d.dNbt[seenNbt++], seenAttn);
+            seenAttn += 3;
         } else {
-            d.runBlockAttn(d.dAttn[seenAttn++]);
+            d.runBlockAttn(d.dAttn[seenAttn++], d.dA, C);
         }
     }
     // The heads normalise dA in place, so the trunk has to be saved before they
