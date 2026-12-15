@@ -21,6 +21,36 @@ LEDGER = TABLE.with_suffix('.csv.sources.json')
 MARKDOWN = TABLE.with_name('leaderboard.md')
 GEN_FILES = ('selfplay.log', 'train.log', 'train_metrics.csv',
              'arena_vs_parent.log', 'arena_vs_parent.json')
+MODEL_NAME = re.compile(r'([\w.-]+)-s\d+-d\d+')
+
+
+def local_histories(run_name, records):
+    """Partition a named training lineage by the architecture of each model."""
+    root = Path('runs/training')
+    original = root / run_name
+    first_model = MODEL_NAME.fullmatch(records[0]['model'].removesuffix('.bin'))
+    prefix = first_model[1] + '-' if first_model else ''
+    suffix = run_name[len(prefix):] if prefix and run_name.startswith(prefix) else ''
+    histories = {original: []}
+    destinations = []
+    for record in records:
+        model = MODEL_NAME.fullmatch(record['model'].removesuffix('.bin'))
+        directory = root / f'{model[1]}-{suffix}' if model and suffix else original
+        histories.setdefault(directory, []).append(record)
+        destinations.append(directory)
+    return histories, destinations
+
+
+def relocate_generation(client, sftp, remote_weight, old_dir, target_dir):
+    """Recover a generation previously synced into the original local folder."""
+    relative_weight = Path('models') / remote_weight.name
+    if not (old_dir / relative_weight).is_file():
+        return
+    pull_weight(client, sftp, remote_weight, old_dir / relative_weight)
+    if target_dir.exists():
+        raise ValueError(f'generation exists in both {old_dir} and {target_dir}')
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    old_dir.rename(target_dir)
 
 
 def digest(path):
@@ -64,18 +94,27 @@ def sync(client, sftp, run):
         return PurePosixPath(REMOTE_ROOT) / path.as_posix()
 
     run = PurePosixPath(run)
-    local_run = Path('runs/training') / run.name
-    history = local_run / 'generations.jsonl'
+    original = Path('runs/training') / run.name
+    remote_history = run / 'generations.jsonl'
     board_data, ledger_data, markdown = (read(shared(path)) for path in (TABLE, LEDGER, MARKDOWN))
-    history_data = read(run / history.name)
-    records = [json.loads(line) for line in history_data.splitlines() if line.strip()]
+    history_data = read(remote_history)
+    history_lines = [line for line in history_data.splitlines(keepends=True) if line.strip()]
+    records = [json.loads(line) for line in history_lines]
+    if not records:
+        raise ValueError(f'no completed generations in {remote_history}')
+    histories, destinations = local_histories(run.name, records)
     synced = set()
-    if (REPO / history).exists():
-        local = [json.loads(line) for line in (REPO / history).read_text(encoding='utf-8').splitlines()
+    for directory, expected in histories.items():
+        history = REPO / directory / remote_history.name
+        if not history.exists():
+            continue
+        local = [json.loads(line) for line in history.read_text(encoding='utf-8').splitlines()
                  if line.strip()]
-        if local != records[:len(local)]:
-            raise ValueError('local generation history differs from the server')
-        synced = {record['gen'] for record in local}
+        # Old versions stored the entire lineage in the original folder.
+        legacy = directory == original and local == records[:len(local)]
+        if not legacy and local != expected[:len(local)]:
+            raise ValueError(f'local generation history differs from the server: {history}')
+        synced.update((directory, record['gen']) for record in local)
     sources = json.loads(ledger_data)['sources']
     if (REPO / LEDGER).exists():
         local_sources = json.loads((REPO / LEDGER).read_text(encoding='utf-8'))['sources']
@@ -95,7 +134,7 @@ def sync(client, sftp, run):
 
     updated = {}
     downloaded = 0
-    for record in records:
+    for record, local_run in zip(records, destinations):
         gen = record['gen']
         if not re.fullmatch(r'gen_\d+', gen):
             continue
@@ -106,7 +145,9 @@ def sync(client, sftp, run):
         target_dir = local_run / gen
         weight = target_dir / 'models' / f'{model}.bin'
         report = Path('runs/eval/v512') / f'{model}__{parent}.json'
-        if gen in synced and ((REPO / weight).exists() or gen == 'gen_000'):
+        misplaced = local_run != original and (REPO / original / gen / 'models' / weight.name).is_file()
+        if (not misplaced and (local_run, gen) in synced
+                and ((REPO / weight).exists() or gen == 'gen_000')):
             continue  # Legacy entries were already archived under their original names.
         source = sources.get('/root/shuyi/' + report.as_posix(), sources.get(report.as_posix()))
         if source is None:
@@ -117,9 +158,13 @@ def sync(client, sftp, run):
         if ((result['a'], result['b']) != (model, parent) or source['pairs'] != [row]
                 or cells.get((model, parent)) != tuple(row[2:])):
             raise ValueError(f'leaderboard and report disagree for {gen}')
-        if not (REPO / weight).exists() or not (REPO / report).exists():
-            downloaded += pull_weight(client, sftp, run / gen / 'models' / weight.name,
-                                      REPO / weight)
+        remote_weight = run / gen / 'models' / weight.name
+        if misplaced:
+            relocate_generation(client, sftp, remote_weight, REPO / original / gen,
+                                REPO / target_dir)
+        if misplaced or not (REPO / weight).exists() or not (REPO / report).exists():
+            if not misplaced:
+                downloaded += pull_weight(client, sftp, remote_weight, REPO / weight)
             updated[report] = report_data
             for filename in GEN_FILES:
                 try:
@@ -127,10 +172,15 @@ def sync(client, sftp, run):
                 except FileNotFoundError:
                     continue
 
-    files = {history: history_data, TABLE: board_data, LEDGER: ledger_data, MARKDOWN: markdown}
-    if any(read(run / path.name if path == history else shared(path)) != data
-           for path, data in files.items()):
+    files = {TABLE: board_data, LEDGER: ledger_data, MARKDOWN: markdown}
+    if read(remote_history) != history_data or any(read(shared(path)) != data
+                                                    for path, data in files.items()):
         raise ValueError('server published new results during sync; run sync again')
+    lines_by_directory = {directory: [] for directory in histories}
+    for directory, line in zip(destinations, history_lines):
+        lines_by_directory[directory].append(line)
+    for directory, lines in lines_by_directory.items():
+        files[directory / remote_history.name] = ''.join(lines)
     for path, data in (updated | files).items():
         target = REPO / path
         if not target.exists() or target.read_bytes() != data.encode('utf-8'):

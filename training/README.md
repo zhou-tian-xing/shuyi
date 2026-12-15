@@ -98,6 +98,8 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步已完成的代、评测报告和 512 visits 榜。新模型会校验 SHA-256，已有榜单记录冲突时会报错。通用目录拉取仍可用 `pull.py`。
 
+同一条服务器训练链切换架构后，本地会按模型名前缀存入独立目录，沿用原运行后缀和世代编号。比如 `gen_029` 起的 `tf3-b15c512nbt2` 模型会进入 `runs/training/tf3-b15c512nbt2-nopass-20261208/`，该目录有自己的 `generations.jsonl`。已同步到旧目录的世代会在校验模型后迁移。跨架构的评测仍进入共用的 512 visits 榜。
+
 榜单把只和一个对手交手的分支按直接对局分差接到对手的评分上。加入这种分支时，已有模型的点估计保持稳定。有多个对手的部分继续用 Bradley–Terry 拟合。
 
 每种评测配置生成一张二维 CSV，`runs/leaderboard/<规则>/komi_<A>/matches_<visits>.csv`：
