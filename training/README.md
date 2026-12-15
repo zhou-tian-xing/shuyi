@@ -96,7 +96,7 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 ## 3.5 排行榜：`training/leaderboard.py`
 
-从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步已完成的代、评测报告和 512 visits 榜。新模型会校验 SHA-256，已有榜单记录冲突时会报错。通用目录拉取仍可用 `pull.py`。
+从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步当前训练链。模型正式命名后即可同步权重和训练日志，评测发布后会同步代际记录、评测报告和 512 visits 榜。各架构使用对应的本地归档目录。新模型会校验 SHA-256，已有榜单记录冲突时会报错。用 `--run` 指定服务器上的其他训练目录，通用目录拉取仍可用 `pull.py`。
 
 `b8c768nbt3tf` 使用 SHUYINN5 版本 8。主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer。训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull completed training results and the 512-visit leaderboard over SSH."""
+"""Pull trained models, completed evaluations and the 512-visit leaderboard over SSH."""
 
 import argparse
 import hashlib
@@ -19,8 +19,8 @@ REMOTE_ROOT = '/root/shuyi_v6'
 TABLE = Path('runs/leaderboard/matches_512.csv')
 LEDGER = TABLE.with_suffix('.csv.sources.json')
 MARKDOWN = TABLE.with_name('leaderboard.md')
-GEN_FILES = ('selfplay.log', 'train.log', 'train_metrics.csv',
-             'arena_vs_parent.log', 'arena_vs_parent.json')
+TRAIN_FILES = ('selfplay.log', 'train.log', 'train_metrics.csv')
+GEN_FILES = (*TRAIN_FILES, 'arena_vs_parent.log', 'arena_vs_parent.json')
 MODEL_NAME = re.compile(r'([\w.-]+)-s\d+-d\d+')
 
 
@@ -93,16 +93,41 @@ def sync(client, sftp, run):
     def shared(path):
         return PurePosixPath(REMOTE_ROOT) / path.as_posix()
 
+    def read_history():
+        try:
+            return read(remote_history)
+        except FileNotFoundError:
+            return ''
+
     run = PurePosixPath(run)
     original = Path('runs/training') / run.name
     remote_history = run / 'generations.jsonl'
-    board_data, ledger_data, markdown = (read(shared(path)) for path in (TABLE, LEDGER, MARKDOWN))
-    history_data = read(remote_history)
-    history_lines = [line for line in history_data.splitlines(keepends=True) if line.strip()]
+    generations = sorted(name for name in sftp.listdir(str(run))
+                         if re.fullmatch(r'gen_\d+', name))
+    history_data = read_history()
+    # The chain appends a record only after the arena and leaderboard finish.
+    # An incomplete last line can be observed while the chain appends it.
+    history_lines = [line for line in history_data.splitlines(keepends=True)
+                     if line.endswith('\n') and line.strip()]
     records = [json.loads(line) for line in history_lines]
-    if not records:
-        raise ValueError(f'no completed generations in {remote_history}')
-    histories, destinations = local_histories(run.name, records)
+    completed = {record['gen'] for record in records}
+    pending = []
+    for gen in generations:
+        if gen in completed:
+            continue
+        try:
+            names = sftp.listdir(str(run / gen / 'models'))
+        except FileNotFoundError:
+            continue
+        weights = sorted(name for name in names
+                         if name.endswith('.bin') and MODEL_NAME.fullmatch(name[:-4]))
+        if len(weights) > 1:
+            raise ValueError(f'multiple named models in {run / gen / "models"}')
+        if weights:
+            pending.append({'gen': gen, 'model': weights[0][:-4]})
+
+    board_data, ledger_data, markdown = (read(shared(path)) for path in (TABLE, LEDGER, MARKDOWN))
+    histories, destinations = local_histories(run.name, records) if records else ({}, [])
     synced = set()
     for directory, expected in histories.items():
         history = REPO / directory / remote_history.name
@@ -173,7 +198,7 @@ def sync(client, sftp, run):
                     continue
 
     files = {TABLE: board_data, LEDGER: ledger_data, MARKDOWN: markdown}
-    if read(remote_history) != history_data or any(read(shared(path)) != data
+    if read_history() != history_data or any(read(shared(path)) != data
                                                     for path, data in files.items()):
         raise ValueError('server published new results during sync; run sync again')
     lines_by_directory = {directory: [] for directory in histories}
@@ -181,11 +206,27 @@ def sync(client, sftp, run):
         lines_by_directory[directory].append(line)
     for directory, lines in lines_by_directory.items():
         files[directory / remote_history.name] = ''.join(lines)
+    if pending:
+        _, pending_destinations = local_histories(run.name, records + pending)
+        for record, local_run in zip(pending, pending_destinations[len(records):]):
+            gen = record['gen']
+            filename = record['model'] + '.bin'
+            target_dir = local_run / gen
+            downloaded += pull_weight(client, sftp, run / gen / 'models' / filename,
+                                      REPO / target_dir / 'models' / filename)
+            for filename in TRAIN_FILES:
+                try:
+                    updated[target_dir / filename] = read(run / gen / filename)
+                except FileNotFoundError:
+                    continue
     for path, data in (updated | files).items():
         target = REPO / path
         if not target.exists() or target.read_bytes() != data.encode('utf-8'):
             atomic_write(target, data)
-    print(f'Synced through {records[-1]["gen"]}. New models: {downloaded}. Players: {len(names)}.')
+    publication = records[-1]['gen'] if records else 'none yet'
+    awaiting = ', '.join(record['gen'] for record in pending) or 'none'
+    print(f'Evaluated through: {publication}. Awaiting evaluation: {awaiting}. '
+          f'New models: {downloaded}. Players: {len(names)}.')
 
 
 def main():
