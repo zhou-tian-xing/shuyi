@@ -296,3 +296,154 @@ TEST_CASE(test_incremental_eval_bits_and_legal_histogram) {
         CHECK(std::fabs(cached.synergy - fresh.synergy) < 1e-12);
     }
 }
+
+TEST_CASE(test_number_no_hit_factor) {
+    // h = 1 must reproduce the historical independent factor exactly.
+    CHECK(std::fabs(numberNoHitFactor(1, 5.0, 2.0, 0.8, false) - (1.0 - 0.8 * 0.4)) < 1e-12);
+    CHECK(std::fabs(numberNoHitFactor(1, 5.0, 2.0, 0.8, true) - (1.0 - 0.8 * 0.4)) < 1e-12);
+    // Two draws from five, two marked: with replacement 0.6^2 = 0.36,
+    // without replacement C(3,2)/C(5,2) = 0.3.
+    CHECK(std::fabs(numberNoHitFactor(2, 5.0, 2.0, 1.0, false) - 0.36) < 1e-12);
+    CHECK(std::fabs(numberNoHitFactor(2, 5.0, 2.0, 1.0, true) - 0.3) < 1e-12);
+    CHECK(std::fabs(numberNoHitFactor(3, 5.0, 2.0, 1.0, true) - 0.1) < 1e-12);
+    // q = 0 and C = 0 both mean "no chance of entering this cross".
+    CHECK(numberNoHitFactor(2, 5.0, 2.0, 0.0, true) == 1.0);
+    CHECK(numberNoHitFactor(2, 5.0, 0.0, 1.0, true) == 1.0);
+    // More pieces than legal spots can guarantee a hit.
+    CHECK(numberNoHitFactor(3, 2.0, 1.0, 1.0, true) == 0.0);
+}
+
+TEST_CASE(test_corrected_model_matches_reference) {
+    const auto positions = samplePositions();
+    for (int variant = 0; variant < 6; ++variant) {
+        EvalParams params;
+        params.gamma = 6.0;
+        switch (variant) {
+        case 0: params.corrections.withoutReplacement = true; break;
+        case 1: params.corrections.lockCells = true; params.corrections.lockWeight = 1.0; break;
+        case 2: params.corrections.centerKappa = 0.5; break;
+        case 3: params.corrections.edgeBeta = 1.0; break;
+        case 4: params.corrections.crossEta = 1.0; break;
+        default:
+            params.corrections.withoutReplacement = true;
+            params.corrections.lockCells = true;
+            params.corrections.lockWeight = 1.0;
+            params.corrections.centerKappa = 0.5;
+            params.corrections.edgeBeta = 1.0;
+            params.corrections.crossEta = 1.0;
+            break;
+        }
+        double worst = 0.0;
+        for (const State& state : positions) {
+            std::array<double, nnue::kCells> referenceCells{};
+            std::array<double, nnue::kCells> hotCells{};
+            const CorrectedProbability reference =
+                probabilityScoreCorrectedView(viewOf(state), params, &referenceCells);
+            const CorrectedProbability hot =
+                probabilityScoreCorrected(state.board(), state.crossMaxPtr(),
+                                          &state.evalBits(), params, &hotCells);
+            const CorrectedProbability fresh =
+                probabilityScoreCorrected(state.board(), state.crossMaxPtr(), nullptr, params);
+            const ProbEval evaluated = state.evaluateRed(params);
+            worst = std::max(worst, std::fabs(reference.score - hot.score));
+            worst = std::max(worst, std::fabs(reference.lockBonus - hot.lockBonus));
+            worst = std::max(worst, std::fabs(reference.score - fresh.score));
+            worst = std::max(worst, std::fabs(reference.lockBonus - fresh.lockBonus));
+            worst = std::max(worst, std::fabs(evaluated.probability -
+                                              (reference.score + reference.lockBonus)));
+            worst = std::max(worst, std::fabs(evaluated.lockBonus - reference.lockBonus));
+            double referenceSum = 0.0;
+            for (int cell = 0; cell < nnue::kCells; ++cell) {
+                worst = std::max(worst,
+                                 std::fabs(referenceCells[static_cast<std::size_t>(cell)] -
+                                           hotCells[static_cast<std::size_t>(cell)]));
+                referenceSum += referenceCells[static_cast<std::size_t>(cell)];
+            }
+            worst = std::max(worst, std::fabs(referenceSum - reference.score));
+        }
+        CHECK_MSG(worst < 2e-5, "corrected hot model must agree with the literal reference");
+    }
+}
+
+TEST_CASE(test_corrected_model_is_colour_symmetric) {
+    EvalParams params;
+    params.corrections.withoutReplacement = true;
+    params.corrections.lockCells = true;
+    params.corrections.lockWeight = 1.25;
+    params.corrections.centerKappa = 0.4;
+    params.corrections.edgeBeta = 0.7;
+    params.corrections.crossEta = 0.8;
+    for (const State& state : samplePositions()) {
+        const PositionView view = viewOf(state);
+        PositionView swapped = view;
+        for (int cell = 0; cell < nnue::kCells; ++cell)
+            swapped.stones[static_cast<std::size_t>(cell)] =
+                static_cast<std::int8_t>(-view.stones[static_cast<std::size_t>(cell)]);
+        for (int s = 0; s < 2; ++s)
+            for (int n = 1; n <= 9; ++n)
+                swapped.remaining[static_cast<std::size_t>(s)][static_cast<std::size_t>(n)] =
+                    view.remaining[static_cast<std::size_t>(s ^ 1)][static_cast<std::size_t>(n)];
+        const CorrectedProbability original = probabilityScoreCorrectedView(view, params);
+        const CorrectedProbability opposite = probabilityScoreCorrectedView(swapped, params);
+        CHECK(std::fabs(original.score + opposite.score) < 1e-9);
+        CHECK(std::fabs(original.lockBonus + opposite.lockBonus) < 1e-12);
+        for (int s = 0; s < 2; ++s) {
+            CHECK(original.locked[s].lo == opposite.locked[s ^ 1].lo);
+            CHECK(original.locked[s].hi == opposite.locked[s ^ 1].hi);
+        }
+    }
+}
+
+TEST_CASE(test_lock_bonus_uses_remaining_taper) {
+    const std::vector<std::uint16_t> moves = {
+        parseMove("e5:9"), parseMove("a1:9"), parseMove("e4:1"),
+        parseMove("i9:9"), parseMove("e6:1"), parseMove("h9:9"),
+    };
+    State state = buildState(moves);
+    REQUIRE(state.board().stones() == 6);
+    EvalParams params;
+    params.corrections.lockCells = true;
+    params.corrections.lockWeight = 0.0;
+    const CorrectedProbability base =
+        probabilityScoreCorrected(state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+    const int redLocked = popcount(base.locked[0]);
+    const int blackLocked = popcount(base.locked[1]);
+    CHECK(redLocked > 0);
+    params.corrections.lockWeight = 1.0;
+    const CorrectedProbability weighted =
+        probabilityScoreCorrected(state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+    const double expected = static_cast<double>(redLocked - blackLocked) *
+                            (static_cast<double>(nnue::kTotalMoves - state.board().stones()) / 54.0);
+    CHECK(std::fabs(weighted.lockBonus - expected) < 1e-12);
+    CHECK(std::fabs(weighted.score - base.score) < 1e-12);
+    // The bonus must not be applied to terminal positions.
+    const std::vector<std::uint16_t> finalMoves = randomMoves(54, 424242u, Ruleset::Classic);
+    State terminal = buildState(finalMoves, Ruleset::Classic);
+    REQUIRE(terminal.board().gameOver());
+    const ProbEval value = terminal.evaluateRed(params);
+    CHECK(value.lockBonus == 0.0);
+    CHECK(std::fabs(value.total - (static_cast<double>(terminal.rawScore()) + params.aValue)) < 1e-12);
+}
+
+TEST_CASE(test_geometry_ranks_inset_corner_above_center_and_edge) {
+    // The NN main line's optimal first move is b2:9.  The geometry prior must
+    // reward that inset corner, not literal edge/corner cells and not the
+    // deeper center.  b4:9 is a control: it is on the inner ring but is not a
+    // corner of the 7x7 inner square.
+    EvalParams params;
+    params.gamma = 0.0;
+    params.corrections.edgeBeta = 0.5;
+    const auto valueAfter = [&](const char* move) {
+        const State state = buildState({parseMove(move)});
+        return state.evaluateRed(params).probability;
+    };
+    const double b2 = valueAfter("b2:9");
+    const double e5 = valueAfter("e5:9");
+    const double b4 = valueAfter("b4:9");
+    const double b1 = valueAfter("b1:9");
+    const double a1 = valueAfter("a1:9");
+    CHECK(b2 > e5);
+    CHECK(e5 > b4);
+    CHECK(b4 > b1);
+    CHECK(b1 > a1);
+}

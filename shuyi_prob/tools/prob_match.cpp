@@ -45,6 +45,12 @@ struct PlayerSpec {
     double lambda = 0.55;
     double gamma = 6.0;
     bool synergyEarlyOnly = false;
+    bool withoutReplacement = false;
+    bool lockCells = false;
+    double lockWeight = 0.0;
+    double centerKappa = 0.0;
+    double edgeBeta = 0.0;
+    double crossEta = 0.0;
     OrderMode order = OrderMode::Static;
     int topK = -1;  // -1 = use the match-wide value
 };
@@ -64,6 +70,12 @@ struct Options {
     double aValue = 1.0;
     double gamma = 6.0;
     bool synergyEarlyOnly = false;
+    bool withoutReplacement = false;
+    bool lockCells = false;
+    double lockWeight = 0.0;
+    double centerKappa = 0.0;
+    double edgeBeta = 0.0;
+    double crossEta = 0.0;
     int synergyOrderPlies = 1;
     long long maxNodes = 0;
     long long maxEvals = 0;
@@ -407,6 +419,12 @@ int main(int argc, char** argv) {
         else if (key == "--a") options.aValue = std::atof(value("1.0").c_str());
         else if (key == "--gamma") options.gamma = std::atof(value("6.0").c_str());
         else if (key == "--early-only") options.synergyEarlyOnly = std::atoi(value("0").c_str()) != 0;
+        else if (key == "--no-replacement") options.withoutReplacement = std::atoi(value("0").c_str()) != 0;
+        else if (key == "--locks") options.lockCells = std::atoi(value("0").c_str()) != 0;
+        else if (key == "--lock-weight") options.lockWeight = std::atof(value("0.0").c_str());
+        else if (key == "--center-kappa") options.centerKappa = std::atof(value("0.0").c_str());
+        else if (key == "--edge-beta") options.edgeBeta = std::atof(value("0.0").c_str());
+        else if (key == "--cross-eta") options.crossEta = std::atof(value("0.0").c_str());
         else if (key == "--order-plies") options.synergyOrderPlies = std::atoi(value("1").c_str());
         else if (key == "--max-nodes") options.maxNodes = std::atoll(value("0").c_str());
         else if (key == "--max-evals") options.maxEvals = std::atoll(value("0").c_str());
@@ -436,6 +454,8 @@ int main(int argc, char** argv) {
                               "           [--time-ms T] [--depth D] [--topk K] [--opening-plies P]\n"
                               "           [--seed S] [--a A] [--order static|child-eval]\n"
                               "           [--gamma G] [--early-only 0|1] [--order-plies N]\n"
+                              "           [--no-replacement 0|1] [--locks 0|1] [--lock-weight W]\n"
+                              "           [--center-kappa K] [--edge-beta B] [--cross-eta E]\n"
                               "           [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--exact-pieces N]\n"
                               "           [--red-q Q] [--red-lambda L] [--red-gamma G] [--red-early 0|1]\n"
@@ -481,6 +501,22 @@ int main(int argc, char** argv) {
         if (options.blackGamma.empty()) black.gamma = options.gamma;
         if (options.blackEarly.empty()) black.synergyEarlyOnly = options.synergyEarlyOnly;
     }
+    const auto applyCorrections = [&](PlayerSpec& spec, const std::string& specName) {
+        // v0/v4/v4e are reproducible baselines: their aliases must not silently
+        // inherit experimental correction flags.  Use the generic probability
+        // spec when an experiment is intended.
+        if (specName == "v0" || specName == "v4" || specName == "v4e" ||
+            specName == "v4-e" || spec.kind != PlayerKind::Probability)
+            return;
+        spec.withoutReplacement = options.withoutReplacement;
+        spec.lockCells = options.lockCells;
+        spec.lockWeight = options.lockWeight;
+        spec.centerKappa = options.centerKappa;
+        spec.edgeBeta = options.edgeBeta;
+        spec.crossEta = options.crossEta;
+    };
+    applyCorrections(red, options.redSpec);
+    applyCorrections(black, options.blackSpec);
 
     const bool needsNet = red.kind == PlayerKind::Policy || black.kind == PlayerKind::Policy;
     PolicyValueNet net;
@@ -602,6 +638,12 @@ int main(int argc, char** argv) {
             redLimits.eval.lambda = redSpec.lambda;
             redLimits.eval.gamma = redSpec.gamma;
             redLimits.eval.synergyEarlyOnly = redSpec.synergyEarlyOnly;
+            redLimits.eval.corrections.withoutReplacement = redSpec.withoutReplacement;
+            redLimits.eval.corrections.lockCells = redSpec.lockCells;
+            redLimits.eval.corrections.lockWeight = redSpec.lockWeight;
+            redLimits.eval.corrections.centerKappa = redSpec.centerKappa;
+            redLimits.eval.corrections.edgeBeta = redSpec.edgeBeta;
+            redLimits.eval.corrections.crossEta = redSpec.crossEta;
             redLimits.order = redSpec.order;
             if (redSpec.topK >= 0) redLimits.topK = redSpec.topK;
             SearchLimits blackLimits = baseLimits;
@@ -610,6 +652,12 @@ int main(int argc, char** argv) {
             blackLimits.eval.lambda = blackSpec.lambda;
             blackLimits.eval.gamma = blackSpec.gamma;
             blackLimits.eval.synergyEarlyOnly = blackSpec.synergyEarlyOnly;
+            blackLimits.eval.corrections.withoutReplacement = blackSpec.withoutReplacement;
+            blackLimits.eval.corrections.lockCells = blackSpec.lockCells;
+            blackLimits.eval.corrections.lockWeight = blackSpec.lockWeight;
+            blackLimits.eval.corrections.centerKappa = blackSpec.centerKappa;
+            blackLimits.eval.corrections.edgeBeta = blackSpec.edgeBeta;
+            blackLimits.eval.corrections.crossEta = blackSpec.crossEta;
             blackLimits.order = blackSpec.order;
             if (blackSpec.topK >= 0) blackLimits.topK = blackSpec.topK;
 

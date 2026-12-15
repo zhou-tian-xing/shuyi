@@ -49,7 +49,7 @@ cmake --build build -j 8
 | 可执行文件 | 用途 |
 | --- | --- |
 | `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e` |
-| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（43 个测试，71034 条断言） |
+| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（48 个测试，71275 条断言） |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
 | `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
 | `prob_match` | 可复现的对抗测试（引擎 vs 引擎、引擎 vs 纯策略 argmax） |
@@ -69,6 +69,16 @@ cmake --build build -j 8
 
 # 置换表按阶段（剩余 5-12 子优先看）的收益；关闭精确求解以隔离普通搜索
 ./build/shuyi_prob/prob_bench --mode tt --positions 20 --depth 5 --exact-pieces 0
+
+# 实验性估值修正：对 V4 打开全部修正；v0/v4 别名本身保持基线
+./build/shuyi_prob/prob_match --red v4 --black probability --gamma 6 \
+  --no-replacement 1 --locks 1 --lock-weight 3 --center-kappa 0.1 \
+  --edge-beta 0.5 --cross-eta 0.1 --games 100 --depth 4 \
+  --exact-pieces 0 --seed 20261215
+
+# 用随机合法补全校准概率模型（不进入搜索热路径）
+./build/shuyi_prob/prob_bench --mode calibration --positions 30 --plies 32 \
+  --reps 100 --no-replacement 1
 
 # V4 对 V0，20 ms/步，24 局，空盘/2/4/6 手随机开局
 ./build/shuyi_prob/prob_match --red v4 --black v0 \
@@ -156,6 +166,11 @@ random                                        # 均匀随机（基准）
   各阶段节点节省约 39%–46%；5–12 子范围中，9–12 子节点节省 40.1%，5–8 子
   38.9%（10 个局面/阶段）。5–8 子默认由精确求解器接管，其上下界置换表也把
   20 个局面中的求解数从 13 提到 14，精确节点减少约 15%。
+- 实验性估值修正（默认关闭，详见设计文档 3.8 节）：不放回抽样、永久锁定格
+  （含 $w_{\text{lock}}$ 扫描）、中心折扣、内缩四角的大数先验和跨格相关性折扣。
+  离线校准中不放回与适当的中心和跨格折扣降低逐格误差，模型锁定的格子在随机补全中
+  全部保持预期归属。固定深度 4、100 局组合修正对 V4 基准的两个种子得分率为
+  0.195 和 0.265；代价是完整估值约慢一倍，因此尚未设为默认。
 
 ## 文档
 

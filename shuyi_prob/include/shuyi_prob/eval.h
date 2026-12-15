@@ -53,6 +53,34 @@ constexpr int kEvalModeCount = 5;
 const char* evalModeName(EvalMode mode);
 bool parseEvalMode(std::string_view text, EvalMode& out);
 
+// Experimental corrections to the probability-territory model.  All flags
+// default off, so V0 and V4 keep their historical values.
+struct EvalCorrections {
+    // Within a number, draw the remaining pieces from the legal cells without
+    // replacement instead of the independent-with-replacement product.
+    bool withoutReplacement = false;
+    // Treat cells that cannot be overtaken by the opponent's remaining pieces
+    // as certain.  When true, `lockWeight` controls the extra w_lock bonus.
+    bool lockCells = false;
+    // w_lock = lockWeight * remainingPieces / 54.  Zero disables the bonus but
+    // keeps the deterministic locked-cell value.
+    double lockWeight = 0.0;
+    // Multiply an unlocked cell's expected value by 1 - centerKappa * c_i * rho,
+    // where c_i is 0 at a corner, 0.5 at an edge and 1 inside.
+    double centerKappa = 0.0;
+    // Weight legal placements of numbers 7..9 at the four inset corners
+    // (b2/h2/b8/h8) by 1 + edgeBeta * g(n).
+    double edgeBeta = 0.0;
+    // Correlation discount for non-locked cells controlled by a side when one
+    // enemy high number can influence several of them at once.
+    double crossEta = 0.0;
+
+    bool enabled() const {
+        return withoutReplacement || lockCells || centerKappa != 0.0 ||
+               edgeBeta != 0.0 || crossEta != 0.0;
+    }
+};
+
 struct EvalParams {
     // Probability and the remaining-piece value are one term each; both are
     // exposed because the task asks for a parameter scan.
@@ -70,6 +98,7 @@ struct EvalParams {
     // V4-E: taper gamma to zero over plies 14..22 instead of keeping it for the
     // whole game.  Independent configuration; false is plain V4.
     bool synergyEarlyOnly = false;
+    EvalCorrections corrections;
 };
 
 // The hand weight a mode actually uses.  `Hand` and `MatchedHand` are the fixed
@@ -86,7 +115,17 @@ struct ProbEval {
     double hand = 0.0;         // H_red - H_black
     double synergy = 0.0;      // J = J_red - J_black
     double synergyTerm = 0.0;  // gamma(t) * J, the amount actually added
+    double lockBonus = 0.0;    // extra w_lock value from locked cells
     double total = 0.0;        // E = P + lambda H + gamma(t) J + A
+};
+
+// Result of the corrected probability model.  `score` contains the cell
+// values (locked cells included as +-1) and all discounts, but not the extra
+// w_lock bonus, which is kept separately so callers can inspect it.
+struct CorrectedProbability {
+    double score = 0.0;
+    double lockBonus = 0.0;
+    Bits81 locked[2];
 };
 
 // One side's strict formation score.  `realized + 0.75 * potential`, exactly
@@ -165,6 +204,11 @@ struct PositionView {
     std::array<std::array<std::uint8_t, 10>, 2> remaining{};
 };
 
+// Literal corrected reference; recomputes every mask from the position view.
+CorrectedProbability probabilityScoreCorrectedView(const PositionView& view,
+                                                   const EvalParams& params,
+                                                   std::array<double, nnue::kCells>* cellValues = nullptr);
+
 // The strict formation term over an arbitrary position view.  Used by the
 // colour-swap test, which needs a position that is not reachable by playing
 // from the empty board.
@@ -176,6 +220,20 @@ SynergyEval evaluateSynergyView(const PositionView& view);
 double probabilityScoreFromCross(const nnue::Board& board,
                                  const std::uint8_t crossMax[2][nnue::kCells],
                                  double q, CellProbabilities* cells = nullptr);
+
+// No-hit factor for one number.  `legal` and `local` are normally integers;
+// the geometry correction makes them weighted effective counts.  When
+// `withoutReplacement` is true, the factor is the hypergeometric avoidance
+// probability with the q discount applied.
+double numberNoHitFactor(int remaining, double legal, double local, double q,
+                         bool withoutReplacement);
+
+// The hot corrected model.  `bits` may be null; the function rebuilds the
+// masks from the board in that case.
+CorrectedProbability probabilityScoreCorrected(
+    const nnue::Board& board, const std::uint8_t crossMax[2][nnue::kCells],
+    const EvalBits* bits, const EvalParams& params,
+    std::array<double, nnue::kCells>* cellValues = nullptr);
 
 // The literal reference implementation.  Recomputes the cross maxima from the
 // stone array (it does not need, and cannot use, an incremental cache).

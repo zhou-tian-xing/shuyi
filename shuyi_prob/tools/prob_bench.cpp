@@ -3,6 +3,8 @@
 //   prob_bench --mode eval         evaluator throughput and reference parity
 //   prob_bench --mode search       alpha-beta throughput at a fixed depth/time
 //   prob_bench --mode both
+//   prob_bench --mode tt           transposition-table gain by game phase
+//   prob_bench --mode calibration  empirical cell values from random completions
 //
 // Everything is deterministic given --seed.  Positions are random legal games,
 // not hand-picked ones, because a hand-picked position is where an engine looks
@@ -45,6 +47,12 @@ struct Options {
     double a = 1.0;
     double gamma = 6.0;
     bool synergyEarlyOnly = false;
+    bool withoutReplacement = false;
+    bool locks = false;
+    double lockWeight = 0.0;
+    double centerKappa = 0.0;
+    double edgeBeta = 0.0;
+    double crossEta = 0.0;
     int reps = 20;
     std::uint32_t seed = 12345;
     bool reference = true;
@@ -75,15 +83,23 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--a") options.a = std::atof(value("1.0").c_str());
         else if (key == "--gamma") options.gamma = std::atof(value("6.0").c_str());
         else if (key == "--early-only") options.synergyEarlyOnly = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--no-replacement") options.withoutReplacement = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--locks") options.locks = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--lock-weight") options.lockWeight = std::atof(value("0.0").c_str());
+        else if (key == "--center-kappa") options.centerKappa = std::atof(value("0.0").c_str());
+        else if (key == "--edge-beta") options.edgeBeta = std::atof(value("0.0").c_str());
+        else if (key == "--cross-eta") options.crossEta = std::atof(value("0.0").c_str());
         else if (key == "--exact-pieces") options.exactPieces = std::atoi(value("8").c_str());
         else if (key == "--reps") options.reps = std::atoi(value("20").c_str());
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("12345").c_str(), nullptr, 10));
         else if (key == "--no-reference") options.reference = false;
         else if (key == "--help" || key == "-h") {
-            std::printf("%s", "prob_bench [--mode eval|search|both|tt] [--positions N] [--plies P]\n"
+            std::printf("%s", "prob_bench [--mode eval|search|both|tt|calibration] [--positions N] [--plies P]\n"
                               "           [--depth D] [--time-ms T] [--topk K] [--order static|child-eval]\n"
                               "           [--eval static|hand|matched|pure|probability] [--q Q]\n"
                               "           [--lambda L] [--a A] [--gamma G] [--early-only 0|1]\n"
+                              "           [--no-replacement 0|1] [--locks 0|1] [--lock-weight W]\n"
+                              "           [--center-kappa K] [--edge-beta B] [--cross-eta E]\n"
                               "           [--order-plies N] [--exact-pieces N] [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--reps N]\n"
                               "           [--seed S] [--no-reference]\n");
@@ -105,6 +121,18 @@ void randomPosition(State& state, int plies, std::mt19937& rng) {
         const int pick = static_cast<int>(rng() % static_cast<unsigned>(count));
         if (!state.play(moves[pick])) break;
     }
+}
+
+PositionView viewOfBoard(const nnue::Board& board) {
+    PositionView view;
+    for (int cell = 0; cell < nnue::kCells; ++cell)
+        view.stones[static_cast<std::size_t>(cell)] =
+            static_cast<std::int8_t>(board.stoneAt(cell));
+    for (int s = 0; s < 2; ++s)
+        for (int n = 1; n <= 9; ++n)
+            view.remaining[static_cast<std::size_t>(s)][static_cast<std::size_t>(n)] =
+                static_cast<std::uint8_t>(board.remaining(s, n));
+    return view;
 }
 
 bool randomPositionAtPlies(State& state, int plies, std::mt19937& rng) {
@@ -152,6 +180,12 @@ int main(int argc, char** argv) {
     params.aValue = options.a;
     params.gamma = options.gamma;
     params.synergyEarlyOnly = options.synergyEarlyOnly;
+    params.corrections.withoutReplacement = options.withoutReplacement;
+    params.corrections.lockCells = options.locks;
+    params.corrections.lockWeight = options.lockWeight;
+    params.corrections.centerKappa = options.centerKappa;
+    params.corrections.edgeBeta = options.edgeBeta;
+    params.corrections.crossEta = options.crossEta;
 
     SearchLimits limits;
     limits.maxDepth = options.depth;
@@ -191,12 +225,31 @@ int main(int argc, char** argv) {
         for (int rep = 0; rep < options.reps; ++rep) {
             for (const State& state : positions) {
                 if (rep == 0 && options.reference) {
-                    const double expected = probabilityScoreReference(state.board(), params.q, nullptr);
-                    const double got = probabilityScoreFromCross(state.board(), state.crossMaxPtr(), params.q, nullptr);
+                    double expected = 0.0;
+                    double got = 0.0;
+                    if (params.corrections.enabled()) {
+                        const CorrectedProbability reference =
+                            probabilityScoreCorrectedView(viewOfBoard(state.board()), params);
+                        const CorrectedProbability hot = probabilityScoreCorrected(
+                            state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+                        expected = reference.score + reference.lockBonus;
+                        got = hot.score + hot.lockBonus;
+                    } else {
+                        expected = probabilityScoreReference(state.board(), params.q, nullptr);
+                        got = probabilityScoreFromCross(state.board(), state.crossMaxPtr(), params.q,
+                                                        nullptr);
+                    }
                     worst = std::max(worst, std::fabs(expected - got));
                 }
                 const auto tick = std::chrono::steady_clock::now();
-                const double p = probabilityScoreFromCross(state.board(), state.crossMaxPtr(), params.q, nullptr);
+                const double p = params.corrections.enabled()
+                    ? [&]() {
+                          const CorrectedProbability value = probabilityScoreCorrected(
+                              state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+                          return value.score + value.lockBonus;
+                      }()
+                    : probabilityScoreFromCross(state.board(), state.crossMaxPtr(), params.q,
+                                                nullptr);
                 const auto tock = std::chrono::steady_clock::now();
                 samples.push_back(std::chrono::duration<double, std::micro>(tock - tick).count());
                 (void)p;
@@ -402,6 +455,108 @@ int main(int argc, char** argv) {
                             : 0.0,
                         offSeconds > 0 ? 100.0 * (offSeconds - onSeconds) / offSeconds : 0.0);
         }
+    }
+    if (options.mode == "calibration") {
+        const int trials = std::max(1, options.reps);
+        EvalParams baselineParams = params;
+        baselineParams.corrections = EvalCorrections{};
+        std::mt19937 completionRng(options.seed ^ 0x9E3779B9u);
+
+        long long cellsCompared = 0;
+        long long lockedRed = 0;
+        long long lockedBlack = 0;
+        long long lockedRedGood = 0;
+        long long lockedBlackGood = 0;
+        long long completions = 0;
+        long long usedPositions = 0;
+        double baseAbs = 0.0;
+        double baseSquare = 0.0;
+        double corrAbs = 0.0;
+        double corrSquare = 0.0;
+        double baseBias = 0.0;
+        double corrBias = 0.0;
+        double baseEmpiricalSum = 0.0;
+        double baseModelSum = 0.0;
+        double corrModelSum = 0.0;
+
+        for (const State& position : positions) {
+            if (position.board().gameOver()) continue;
+            const PositionView view = viewOfBoard(position.board());
+            std::array<double, nnue::kCells> baseCells{};
+            std::array<double, nnue::kCells> corrCells{};
+            probabilityScoreCorrectedView(view, baselineParams, &baseCells);
+            const CorrectedProbability corrected =
+                probabilityScoreCorrectedView(view, params, &corrCells);
+
+            double empirical[nnue::kCells] = {};
+            int done = 0;
+            for (int trial = 0; trial < trials; ++trial) {
+                State simulated = position;
+                std::uint16_t buffer[nnue::kMaxMoves + 2];
+                while (!simulated.board().gameOver()) {
+                    const int count = simulated.board().searchMoves(buffer);
+                    if (count == 0) break;
+                    const int pick = static_cast<int>(
+                        completionRng() % static_cast<unsigned>(count));
+                    if (!simulated.play(buffer[pick])) break;
+                }
+                ++done;
+                for (int cell = 0; cell < nnue::kCells; ++cell)
+                    empirical[cell] += static_cast<double>(simulated.board().cellScore(cell));
+            }
+            if (done == 0) continue;
+            ++usedPositions;
+            completions += done;
+            for (int cell = 0; cell < nnue::kCells; ++cell) {
+                empirical[cell] /= static_cast<double>(done);
+                const double baseDiff = baseCells[static_cast<std::size_t>(cell)] - empirical[cell];
+                const double corrDiff = corrCells[static_cast<std::size_t>(cell)] - empirical[cell];
+                baseAbs += std::fabs(baseDiff);
+                baseSquare += baseDiff * baseDiff;
+                corrAbs += std::fabs(corrDiff);
+                corrSquare += corrDiff * corrDiff;
+                baseBias += baseDiff;
+                corrBias += corrDiff;
+                baseModelSum += baseCells[static_cast<std::size_t>(cell)];
+                corrModelSum += corrCells[static_cast<std::size_t>(cell)];
+                baseEmpiricalSum += empirical[cell];
+                ++cellsCompared;
+            }
+            for (int s = 0; s < 2; ++s) {
+                Bits81 locked = corrected.locked[s];
+                while (!locked.empty()) {
+                    const int cell = locked.first();
+                    locked.clear(cell);
+                    const int expected = s == 0 ? 1 : -1;
+                    const bool good = std::fabs(empirical[cell] - expected) < 1e-9;
+                    if (s == 0) {
+                        ++lockedRed;
+                        if (good) ++lockedRedGood;
+                    } else {
+                        ++lockedBlack;
+                        if (good) ++lockedBlackGood;
+                    }
+                }
+            }
+        }
+
+        const double denominator = std::max(1LL, cellsCompared);
+        const double baseMae = baseAbs / denominator;
+        const double corrMae = corrAbs / denominator;
+        const double baseRmse = std::sqrt(baseSquare / denominator);
+        const double corrRmse = std::sqrt(corrSquare / denominator);
+        std::printf("calibration: positions=%lld completions=%lld trials_per_position=%d plies=%d cells=%lld\n",
+                    usedPositions, completions, trials, options.plies, cellsCompared);
+        std::printf("calibration: empirical_mean=%.6f base_mean=%.6f corrected_mean=%.6f\n",
+                    baseEmpiricalSum / denominator, baseModelSum / denominator,
+                    corrModelSum / denominator);
+        std::printf("calibration: base  mae=%.6f rmse=%.6f bias=%.6f\n",
+                    baseMae, baseRmse, baseBias / denominator);
+        std::printf("calibration: corr  mae=%.6f rmse=%.6f bias=%.6f delta_mae=%.6f delta_rmse=%.6f\n",
+                    corrMae, corrRmse, corrBias / denominator,
+                    corrMae - baseMae, corrRmse - baseRmse);
+        std::printf("calibration: locked red=%lld good=%lld black=%lld good=%lld\n",
+                    lockedRed, lockedRedGood, lockedBlack, lockedBlackGood);
     }
     return 0;
 }

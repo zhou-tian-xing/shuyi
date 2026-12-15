@@ -42,6 +42,9 @@ constexpr Bits81 operator|(Bits81 a, Bits81 b) { return {a.lo | b.lo, a.hi | b.h
 constexpr Bits81 operator&(Bits81 a, Bits81 b) { return {a.lo & b.lo, a.hi & b.hi}; }
 constexpr Bits81 operator~(Bits81 a) { return {~a.lo, (~a.hi) & kHiMask}; }
 constexpr Bits81 operator-(Bits81 a, Bits81 b) { return {a.lo & ~b.lo, a.hi & ~b.hi}; }
+inline int popcount(Bits81 a) {
+    return __builtin_popcountll(a.lo) + __builtin_popcountll(a.hi);
+}
 
 constexpr Bits81 makeColumn(int x) {
     Bits81 out;

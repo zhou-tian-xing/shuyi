@@ -65,6 +65,12 @@ int main(int argc, char** argv) {
     double a = 1.0;
     double gamma = 6.0;
     bool synergyEarlyOnly = false;
+    bool withoutReplacement = false;
+    bool locks = false;
+    double lockWeight = 0.0;
+    double centerKappa = 0.0;
+    double edgeBeta = 0.0;
+    double crossEta = 0.0;
     int depth = 6;
     int timeMs = 0;
     int topK = 12;
@@ -87,6 +93,12 @@ int main(int argc, char** argv) {
         else if (key == "--a") a = std::atof(value("1.0").c_str());
         else if (key == "--gamma") gamma = std::atof(value("6.0").c_str());
         else if (key == "--early-only") synergyEarlyOnly = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--no-replacement") withoutReplacement = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--locks") locks = std::atoi(value("1").c_str()) != 0;
+        else if (key == "--lock-weight") lockWeight = std::atof(value("0.0").c_str());
+        else if (key == "--center-kappa") centerKappa = std::atof(value("0.0").c_str());
+        else if (key == "--edge-beta") edgeBeta = std::atof(value("0.0").c_str());
+        else if (key == "--cross-eta") crossEta = std::atof(value("0.0").c_str());
         else if (key == "--depth") depth = std::atoi(value("6").c_str());
         else if (key == "--time-ms") timeMs = std::atoi(value("0").c_str());
         else if (key == "--topk") topK = std::atoi(value("12").c_str());
@@ -99,6 +111,8 @@ int main(int argc, char** argv) {
             std::printf("%s", "prob_move --moves \"e5:5 a1:3\" [--depth D] [--time-ms T] [--topk K]\n"
                               "          [--eval static|hand|matched|pure|probability] [--q Q] [--lambda L]\n"
                               "          [--a A] [--gamma G] [--early-only 0|1]\n"
+                              "          [--no-replacement 0|1] [--locks 0|1] [--lock-weight W]\n"
+                              "          [--center-kappa K] [--edge-beta B] [--cross-eta E]\n"
                               "          [--order static|child-eval] [--order-plies N]\n"
                               "          [--symmetry 0|1] [--tt 0|1]\n"
                               "          [--exact-pieces N] [--eval-only]\n");
@@ -119,6 +133,12 @@ int main(int argc, char** argv) {
     params.aValue = a;
     params.gamma = gamma;
     params.synergyEarlyOnly = synergyEarlyOnly;
+    params.corrections.withoutReplacement = withoutReplacement;
+    params.corrections.lockCells = locks;
+    params.corrections.lockWeight = lockWeight;
+    params.corrections.centerKappa = centerKappa;
+    params.corrections.edgeBeta = edgeBeta;
+    params.corrections.crossEta = crossEta;
 
     State state;
     state.reset(Ruleset::NoPass);
