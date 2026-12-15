@@ -188,8 +188,14 @@ class AttentionBlock(nn.Module):
         k = self.k(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
         v = self.v(normed).view(b, n, self.heads, self.unit).transpose(1, 2)
         bias = self.bias[:, self.index_r, self.index_c].view(self.heads, n, n)
-        scores = q @ k.transpose(-2, -1) / self.unit ** 0.5 + bias.unsqueeze(0)
-        attended = (torch.softmax(scores, dim=-1) @ v).transpose(1, 2).reshape(b, n, c)
+        if isinstance(self, BottleneckAttention) and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+            # The memory-efficient SDPA kernel requires an aligned attention bias stride.
+            bias = F.pad(bias.to(q.dtype), (0, (-n) % 8))[..., :n]
+            attention = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.unsqueeze(0))
+        else:
+            scores = q @ k.transpose(-2, -1) / self.unit ** 0.5 + bias.unsqueeze(0)
+            attention = torch.softmax(scores, dim=-1) @ v
+        attended = attention.transpose(1, 2).reshape(b, n, c)
         tokens = tokens + self.out(attended)
         tokens = tokens + self.feed_forward(self.ln2(tokens))
         return tokens.transpose(1, 2).reshape(b, c, h, w)

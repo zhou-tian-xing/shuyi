@@ -81,7 +81,7 @@ if [[ -s "$RUN/nested_tf_from" ]]; then
        (( 10#${GEN#gen_} >= 10#${wide_from#gen_} )); then
         wide_args=(--nested-tf)
         wide_prefix=b8c768nbt3tf
-        micro_batch="${NESTED_TF_MICRO_BATCH:-64}"
+        micro_batch="${NESTED_TF_MICRO_BATCH:-128}"
         if (( 10#${GEN#gen_} == 10#${wide_from#gen_} )); then
             init_args=()
             LR="${WIDE_COLD_LR:-1e-3}"
