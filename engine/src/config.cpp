@@ -181,9 +181,19 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
                 return fail(lineNumber, "endgame.exact_plies needs an integer >= 0");
             options.exactEndgamePlies = count;
         } else if (key == "endgame.after_plies") {
+            // Retired: the exact solve is progressive now and no longer has a
+            // separate post-search attempt.  Accepted so an old shuyi.cfg still
+            // loads; an unknown-key refusal would be worse than a no-op.
             if (!toInt(line.value, &count) || count < 0)
                 return fail(lineNumber, "endgame.after_plies needs an integer >= 0");
-            options.exactEndgameAfterPlies = count;
+        } else if (key == "endgame.time_ms") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "endgame.time_ms needs an integer >= 0");
+            options.exactEndgameTimeMs = count;
+        } else if (key == "endgame.nodes") {
+            if (!toInt(line.value, &count) || count < 0)
+                return fail(lineNumber, "endgame.nodes needs an integer >= 0");
+            options.exactEndgameNodes = count;
         } else if (key == "endgame.full_width_plies") {
             if (!toInt(line.value, &count) || count < 0)
                 return fail(lineNumber, "endgame.full_width_plies needs an integer >= 0");

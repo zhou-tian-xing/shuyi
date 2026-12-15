@@ -61,7 +61,7 @@ core/src/position.cpp  落子/撤销/合法着法/计分/哈希/对称变换
 ```
 engine/include/shuyi/
 ├── engine.h         Engine 基类、EngineOptions、SearchRequest（visits/reportIntervalMs）、Analysis
-├── endgame.h        终盘精确求解：节点预算 + 墙钟
+├── endgame.h        终盘精确求解：单调界、排序、置换表、渐进式接口
 ├── mcts.h           （无独立头）MCTS 在 src/mcts.cpp，接口即 Engine
 ├── nn.h             策略价值网络：SHUYINN3/V4 格式、特征平面、CPU 前向、NnOutput
 ├── nn_cuda.h        CUDA 批量前向接口（nn_cuda.cu 实现）
@@ -70,7 +70,7 @@ engine/include/shuyi/
 
 ```
 engine/src/
-├── endgame.cpp      终盘 negamax（play/undo），节点预算 + 墙钟
+├── endgame.cpp      终盘 negamax（play/undo），单调界/排序/置换表，渐进切片
 ├── mcts.cpp         PUCT 树搜索（强制过手、证明回传、对称轨道、访问预算）
 ├── engine.cpp       三种 Engine 实现（random/mcts/mcts_nn）的适配层
 ├── nn.cpp           网络加载与前向

@@ -199,6 +199,19 @@ double bruteForceScore(Position& position, double aValue) {
     return best;
 }
 
+// A deterministic legal game prefix that leaves `plies` stones in hand.
+Position randomLate(int plies, std::uint64_t seed, Ruleset ruleset = Ruleset::NoPass) {
+    Position late;
+    late.setRuleset(ruleset);
+    while (kTotalMoves - late.stones() > plies && !late.gameOver()) {
+        const std::vector<Move> moves = late.searchMoves();
+        if (moves.empty()) break;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        late.play(moves[seed % moves.size()]);
+    }
+    return late;
+}
+
 // The last plies are solved exactly: every legal move gets its own margin, and the
 // number the board shows is the game-theoretic score, not a sample.
 void testExactEndgameSolver() {
@@ -832,105 +845,203 @@ void testExactEndgamePublished() {    Position late;
     }
 }
 
-// One ply past the exact gate.  A 7-ply position is ~50^7 nodes wide, so a few
-// hundred visits cannot prove it: the tree never gets the complete move lists a
-// loss proof needs, and the margin stays a sample.  The solver can finish it
-// (0.5-1.8 M nodes), so the search hands the position over instead of reporting
-// an estimate that will be replaced one move later, when the position is 6 plies
-// deep and the cheap gate applies.
-void testExactEndgameAfterSearch() {
+// The monotonicity bound is a claim about every possible continuation, so it is
+// checked against random playouts, not against the solver it prunes.  The same
+// bound is what lets the exact solver cut without seeing a single leaf.
+void testEndgameBounds() {
+    const Ruleset rulesets[] = {Ruleset::Classic, Ruleset::Blocking, Ruleset::NoPass};
     int checked = 0;
-    for (int game = 0; game < 4; ++game) {
-        Position late;
-        late.setRuleset(Ruleset::NoPass);
-        std::uint64_t seed = 4242 + static_cast<std::uint64_t>(game) * 977;
-        while (kTotalMoves - late.stones() > 7) {
-            const std::vector<Move> moves = late.legalMoves();
-            if (moves.empty()) break;
-            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-            late.play(moves[seed % moves.size()]);
-        }
-        if (kTotalMoves - late.stones() != 7) continue;
-
-        EngineOptions options = optionsFor(51 + game);
-        // The default clock (400 ms) is a *policy*: it keeps the stream alive when
-        // the solve turns out expensive.  This test is about the mechanism, so it
-        // asks for a deterministic budget instead of whatever the machine manages.
-        options.exactEndgameAfterNodes = 2000000;
-        options.exactEndgameAfterTimeMs = 0;
-        auto engine = makeEngine(EngineKind::Mcts, options);  // no model needed
-        SearchRequest request;
-        request.visits = 128;
-        const Analysis analysis = engine->search(late, request);
-        CHECK(analysis.valid);
-        // Either an exact solve, or an honest search: a proven result with zero
-        // visits is the only shape that may claim certainty, and every other
-        // answer must carry the visits it was sampled with.
-        if (!analysis.proven) {
-            CHECK(analysis.visits > 0);
-            continue;
-        }
-        CHECK(analysis.hasScore);
-        CHECK(late.isLegal(analysis.best));
-        CHECK(!analysis.cells.empty());
-        // A proven root has two honest shapes: the solver solved the whole
-        // position (no visits, every cell exact), or one move was solved and it
-        // wins by force (visits > 0, and only that cell is exact).  The rule this
-        // pins is per cell: a cell that says "solved" carries the exact margin,
-        // and a cell that is not solved carries the visits it was sampled with.
-        int provenCells = 0;
-        for (const CellAnalysis& info : analysis.cells) {
-            CHECK(late.isLegal(info.move));
-            if (!info.proven) {
-                CHECK(info.visits > 0);
-                continue;
+    for (int r = 0; r < 3; ++r) {
+        for (int game = 0; game < 2; ++game) {
+            const int plies = 4 + game * 2;
+            Position late = randomLate(plies, 20261215u + static_cast<std::uint64_t>(r) * 1000u +
+                                                  static_cast<std::uint64_t>(game) * 77u,
+                                       rulesets[r]);
+            if (late.gameOver() || kTotalMoves - late.stones() != plies) continue;
+            const EndgameBounds bound = endgameRawBounds(late);
+            CHECK(bound.lower <= bound.upper);
+            std::uint64_t seed = 991u + static_cast<std::uint64_t>(r) * 17u +
+                                 static_cast<std::uint64_t>(game) * 31u;
+            for (int trial = 0; trial < 32; ++trial) {
+                Position play = late;
+                while (!play.gameOver()) {
+                    const std::vector<Move> moves = play.searchMoves();
+                    if (moves.empty()) break;
+                    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                    play.play(moves[seed % moves.size()]);
+                }
+                CHECK(play.gameOver());
+                CHECK(play.rawScore() >= bound.lower);
+                CHECK(play.rawScore() <= bound.upper);
             }
-            ++provenCells;
-            CHECK(info.hasScore);
-            Position child = late;
-            child.play(info.move);
-            CHECK(std::fabs(info.averageScore + bruteForceScore(child, options.aValue)) < 1e-9);
+            ++checked;
         }
-        CHECK(provenCells > 0);
-        // A solved move outranks every sample: the panel must be showing one.
-        bool bestIsProven = false;
-        for (const CellAnalysis& info : analysis.cells) {
-            if (info.move == analysis.best) bestIsProven = info.proven;
-        }
-        CHECK(bestIsProven);
-        // The cached answer must be returned again, without re-solving: an
-        // extending analysis calls search() repeatedly on the same position.
-        const Analysis again = engine->search(late, request);
-        CHECK(again.proven && again.hasScore);
-        CHECK(std::fabs(again.averageScore - analysis.averageScore) < 1e-9);
-        ++checked;
     }
     CHECK(checked > 0);
 }
 
-// One ply further the second gate must stay shut: 8 plies measured 10 M nodes and
-// 15-25 s, which is not an answer a front end can wait for.  The search must come
-// back as a search (visits > 0), never as a zero-visit "exact" result.
-void testExactGateStopsAtSeven() {
-    Position late;
-    late.setRuleset(Ruleset::NoPass);
-    std::uint64_t seed = 777;
-    while (kTotalMoves - late.stones() > 8) {
-        const std::vector<Move> moves = late.legalMoves();
-        if (moves.empty()) break;
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-        late.play(moves[seed % moves.size()]);
+// The solver's terminal/pass handling must hold under every rule set, not only
+// the NoPass path the engine usually plays.
+void testExactEndgameAllRulesets() {
+    const Ruleset rulesets[] = {Ruleset::Classic, Ruleset::Blocking, Ruleset::NoPass};
+    int checked = 0;
+    for (int r = 0; r < 3; ++r) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            Position late = randomLate(3, 9000u + static_cast<std::uint64_t>(r) * 1013u +
+                                             static_cast<std::uint64_t>(attempt) * 77u,
+                                       rulesets[r]);
+            if (late.gameOver() || kTotalMoves - late.stones() != 3) continue;
+            const double aValue = 1.0 + 0.5 * r;
+            const EndgameSolution solved = solveEndgame(late, aValue, 4000000, 0);
+            CHECK(solved.solved);
+            if (!solved.solved) continue;
+            CHECK(std::fabs(solved.score - bruteForceScore(late, aValue)) < 1e-9);
+            for (const EndgameMove& entry : solved.moves) {
+                if (!entry.move.valid()) continue;   // a forced pass has no square
+                Position child = late;
+                CHECK(child.play(entry.move));
+                CHECK(std::fabs(entry.score + bruteForceScore(child, aValue)) < 1e-9);
+            }
+            ++checked;
+        }
     }
-    if (kTotalMoves - late.stones() != 8) return;
+    CHECK(checked > 0);
+}
+
+// A solve split into two calls must give one answer.  The first slice is too
+// small for this 7-ply position; the second uses the table the first filled.
+void testEndgameSolverSplits() {
+    Position late = randomLate(7, 4242u + 2u * 977u, Ruleset::NoPass);
+    if (late.gameOver() || kTotalMoves - late.stones() != 7) return;
+    const double aValue = 1.0;
+    EndgameSolver solver;
+    const EndgameSolution first = solver.solve(late, aValue, 25000, 0);
+    CHECK(!first.solved);
+    const EndgameSolution second = solver.solve(late, aValue, 1000000, 0);
+    CHECK(second.solved);
+    const EndgameSolution reference = solveEndgame(late, aValue, 1000000, 0);
+    CHECK(reference.solved);
+    CHECK(std::fabs(second.score - reference.score) < 1e-9);
+    CHECK(second.moves.size() == reference.moves.size());
+    for (const EndgameMove& move : reference.moves) {
+        bool found = false;
+        double score = 0.0;
+        for (const EndgameMove& other : second.moves) {
+            if (other.move == move.move) {
+                found = true;
+                score = other.score;
+                break;
+            }
+        }
+        CHECK(found);
+        if (found) CHECK(std::fabs(score - move.score) < 1e-9);
+    }
+}
+
+// The search now solves progressively: a request that runs long enough lets the
+// solver use several slices while the MCTS keeps publishing, and the answer is
+// cached for the next call.  No post-search solve is needed (or allowed) here.
+void testProgressiveExactEndgame() {
+    Position late = randomLate(7, 4242u + 2u * 977u, Ruleset::NoPass);
+    if (late.gameOver() || kTotalMoves - late.stones() != 7) return;
+    const double aValue = 1.0;
+    const EndgameSolution reference = solveEndgame(late, aValue, 1000000, 0);
+    CHECK(reference.solved);
+
+    EngineOptions options = optionsFor(52);
+    options.proofTopMoves = 0;   // isolate the solver from the proof pass
+    options.proofEveryVisits = 0;
+    options.exactEndgameNodes = 2000000;
+    options.exactEndgameTimeMs = 2000;
+    auto engine = makeEngine(EngineKind::Mcts, options);  // no model needed
+    SearchRequest request;
+    request.visits = 0;
+    request.timeLimitMs = 3000;
+    const Analysis analysis = engine->search(late, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.proven);
+    CHECK(analysis.hasScore);
+    CHECK(analysis.visits == 0);
+    CHECK(analysis.nodes > 25000);   // it needed more than the first slice
+    CHECK(late.isLegal(analysis.best));
+    CHECK(std::fabs(analysis.averageScore - reference.score) < 1e-9);
+    CHECK(!analysis.cells.empty());
+    std::array<double, kCells> cellBest{};
+    cellBest.fill(-1e18);
+    for (const EndgameMove& move : reference.moves) {
+        if (!move.move.valid()) continue;
+        cellBest[move.move.cell] = std::max(cellBest[move.move.cell], move.score);
+    }
+    for (const CellAnalysis& info : analysis.cells) {
+        CHECK(info.proven);
+        CHECK(info.hasScore);
+        CHECK(std::isfinite(cellBest[info.cell]));
+        CHECK(std::fabs(info.averageScore - cellBest[info.cell]) < 1e-9);
+    }
+
+    // The exact answer belongs to the position: the next request publishes it
+    // without another solve.
+    SearchRequest againRequest;
+    againRequest.visits = 1;
+    againRequest.timeLimitMs = 0;
+    const Analysis again = engine->search(late, againRequest);
+    CHECK(again.proven && again.hasScore);
+    CHECK(std::fabs(again.averageScore - analysis.averageScore) < 1e-9);
+    CHECK(again.nodes == analysis.nodes);
+    const Analysis reported = engine->report(late);
+    CHECK(reported.proven && reported.hasScore);
+    CHECK(reported.visits == 0);
+    CHECK(reported.nodes == analysis.nodes);
+}
+
+// The exact answer is cached without the ownership map when the front end had
+// ownership off.  Turning it on later must still show the solver's map, not the
+// network's guess and not an empty map.
+void testSolvedOwnershipFromCache() {
+    Position late = randomLate(4, 555u, Ruleset::NoPass);
+    if (late.gameOver() || kTotalMoves - late.stones() != 4) return;
+    EngineOptions options = optionsFor(123);
+    options.nnOverride = fieldOwnershipHook();
+    options.reportOwnership = false;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+    SearchRequest request;
+    request.visits = 128;
+    const Analysis solved = engine->search(late, request);
+    CHECK(solved.valid);
+    CHECK(solved.proven);
+    CHECK(solved.hasScore);
+    CHECK(!solved.hasOwnership);
+
+    engine->setReportOwnership(true);
+    const Analysis reported = engine->report(late);
+    CHECK(reported.proven);
+    CHECK(reported.hasScore);
+    CHECK(reported.hasOwnership);
+    const double sign = late.sideToMove() == Player::Red ? 1.0 : -1.0;
+    double sum = 0.0;
+    for (float value : reported.ownership) sum += value;
+    CHECK(std::fabs(sum - (reported.averageScore - sign * options.aValue)) < 1e-3);
+}
+
+// The gate is an attempt threshold, not a promise.  With the total budget pinned
+// to one slice the solver cannot finish an 8-ply position and the answer has to
+// come back from the search, never as a zero-visit "exact" claim.
+void testExactEndgameNeedsBudget() {
+    Position late = randomLate(8, 777u, Ruleset::NoPass);
+    if (late.gameOver() || kTotalMoves - late.stones() != 8) return;
+    const EndgameSolution small = solveEndgame(late, 1.0, 25000, 0);
+    CHECK(!small.solved);
+
     EngineOptions options = optionsFor(61);
-    // 8 plies is 10 M nodes and 15-25 s: the answer must come back from the
-    // search, never from a zero-visit "exact" claim.
+    options.exactEndgameNodes = 25000;
+    options.exactEndgameTimeMs = 0;
     auto engine = makeEngine(EngineKind::Mcts, options);
     SearchRequest request;
     request.visits = 128;
+    request.timeLimitMs = 500;
     const Analysis analysis = engine->search(late, request);
     CHECK(analysis.valid);
-    CHECK(analysis.visits > 0);   // it searched
+    CHECK(analysis.visits > 0);
     CHECK(!(analysis.proven && analysis.visits == 0));
 }
 
@@ -1561,8 +1672,12 @@ int runEngineTests() {    testEngineKinds();
     testDirichletRoot();
     testNnModel();
     testEndgameExactScore();
-    testExactEndgameAfterSearch();
-    testExactGateStopsAtSeven();
+    testEndgameBounds();
+    testExactEndgameAllRulesets();
+    testEndgameSolverSplits();
+    testProgressiveExactEndgame();
+    testSolvedOwnershipFromCache();
+    testExactEndgameNeedsBudget();
     testSolverRespectsTheClock();
     testAdaptiveProof();
     testNoPassUsesTheModel();

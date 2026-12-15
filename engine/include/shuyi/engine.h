@@ -88,27 +88,19 @@ struct EngineOptions {
     // results are worth more than any network estimate, and a pruned tree may
     // never reach them.  0 disables.
     int mctsFullWidthPlies = 6;
-    // With this many plies left the last plies are solved exactly instead of
-    // searched.  A proof publishes a margin only when every reply is solved, and
-    // it stops at the first winning line, so a search would report "solved, no
-    // margin" in exactly the phase where the margin is the interesting number.
-    // Measured on a 3080 laptop CPU: 3-6 stones left costs 1-34 ms (the hands are
-    // nearly empty, so the branching is small); 7 costs seconds.  0 disables.
-    int exactEndgamePlies = 6;
-    // Wall clock for that solve.  Nodes are not milliseconds: the same 7-ply
-    // position measured anywhere between 15 k and 1.8 M nodes
-    // (tools/research/endgame_cost.cpp), and the number of legal moves predicts
-    // nothing (14 moves cost 15 k nodes, 37 moves cost 33 k, 32 moves cost 531 k).
-    // Hence a ply gate plus a clock, never a move-count estimate.
-    int exactEndgameTimeMs = 500;
-    // After the search, one more ply is still worth solving outright.  The clock
-    // is deliberately short: at 7 plies left a full solve needs 0.5-1.8 M nodes
-    // (0.5-2 s), which is a stall in the middle of an analysis.  With this budget
-    // the cheap endgames are still solved exactly and the expensive ones fall back
-    // to the search result instead of freezing the stream.
-    int exactEndgameAfterPlies = 7;
-    long long exactEndgameAfterNodes = 1500000;
-    int exactEndgameAfterTimeMs = 400;
+    // With this many stones left the last plies are solved exactly instead of
+    // searched: every legal move gets its own margin, and the proof does not stop
+    // at the first winning line.  The solver runs progressively in slices while
+    // the search works (a table carries the work between slices), so the gate is
+    // an attempt threshold, not a promise: the per-request totals below decide
+    // how long it may keep trying.  0 disables.
+    int exactEndgamePlies = 10;
+    // Totals for that progressive solve in one `search()` request.  Each slice is
+    // small (a few tens of milliseconds, paced at about a fifth of the analysis
+    // time); these are the ceilings for the whole request.  0 means no cap for
+    // that dimension.
+    long long exactEndgameNodes = 4000000;
+    int exactEndgameTimeMs = 2000;
     // Adaptive proving of the moves the search likes.  After the visits, the most
     // visited root moves are solved outright, each with a budget that starts small
     // and doubles on every pass while it keeps failing, up to proofMaxNodes.  A

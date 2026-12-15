@@ -13,11 +13,13 @@
 // Both limits are needed.  The node budget bounds the work; the time limit bounds
 // the *wait*, because nodes and milliseconds are not proportional across
 // positions (measured with tools/research/endgame_cost.cpp: a 7-ply position
-// ranged from 15 k nodes to 1.8 M).  A solver that blows its time limit returns
-// "not solved" and costs nothing but the wait.
+// ranged from a few hundred nodes to about 700 k, and an 8-ply one can need
+// millions).  A solver that blows its limit returns "not solved" and costs
+// nothing but the wait.
 #pragma once
 
 #include <array>
+#include <memory>
 #include <vector>
 
 #include "shuyi/position.h"
@@ -36,6 +38,42 @@ struct EndgameSolution {
     // Every legal move with its exact score.  Empty when !solved.
     std::vector<EndgameMove> moves;
     long long nodes = 0;
+};
+
+// Bounds on the final raw score, red-positive and before A.  Every continuation
+// of `position` ends inside [lower, upper].  The bound is the game's monotonicity:
+// a stone is never removed, so a cell's red and black maxima can only grow, and a
+// placement that is blocked now can never become legal later.  It is exposed for
+// the tests that check the solver's pruning stays sound; the solver itself uses it
+// at every node.
+struct EndgameBounds {
+    int lower = 0;
+    int upper = 0;
+};
+EndgameBounds endgameRawBounds(const Position& position);
+
+// A persistent transposition table for the exact solver.  `solve()` has the same
+// contract as solveEndgame(), but the proven and bounded subtrees are kept between
+// calls: a caller can spend a small budget, stop, and continue later without
+// paying for the part already solved.  The table is keyed by the position (its
+// Zobrist key, passes and ruleset) and stores raw scores, so it is independent of
+// A and can be shared by every position of one engine.
+class EndgameSolver {
+public:
+    EndgameSolver();
+    ~EndgameSolver();
+    EndgameSolver(const EndgameSolver&) = delete;
+    EndgameSolver& operator=(const EndgameSolver&) = delete;
+    EndgameSolver(EndgameSolver&&) noexcept;
+    EndgameSolver& operator=(EndgameSolver&&) noexcept;
+
+    EndgameSolution solve(const Position& position, double aValue,
+                          long long nodeBudget, int timeLimitMs);
+    void clear();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // Stones still in hand on both sides: the game cannot last longer than this many

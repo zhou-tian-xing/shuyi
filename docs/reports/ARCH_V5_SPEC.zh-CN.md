@@ -365,7 +365,10 @@ SHUYINN5 的 bit 2 标记三分类头，文件末尾的辅助头张量补齐到�
 求解出来的局面换成解来说：`solveEndgameOwnership`（`engine/src/endgame.cpp`）从根的解
 出发，每步在全部同分最优着法里等概率展开，把终局的逐格控制平均成一张图，81 格之和仍等于
 贴目前的终局分差；展开过宽或超预算就退化成一条最优线（和不变）。终局局面直接用盘面的逐格分。
-门槛仍是 `exactEndgamePlies` / `exactEndgameAfterPlies`（≤ 6–7 手）：没解出来的局面走上面的树平均。
+门槛是 `exactEndgamePlies`（默认 10，只是尝试门槛）加渐进式求解：求解器在搜索循环里
+按约 1/5 的墙钟节奏吃 25 ms/25k 节点的片，带单调界、静态排序和跨切片的置换表；单个
+`search()` 请求由 `exactEndgameTimeMs`（2000 ms）和 `exactEndgameNodes`（4M）封顶。
+没解出来的局面走上面的树平均。
 `set_hover <格> <数>` 把同一张图提前一手，符号翻到下这一手的一方，供前端悬停时画：之后的每条
 `info` 和 `report` 都带 `hover` / `hover_ownership`；求解得动就交给求解器，搜索里已经有这个子节点
 就读那个节点平均出来的图，都没有才问网络。它不读引擎也不停搜索，所以分析过程中悬停同样有图。

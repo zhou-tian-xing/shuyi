@@ -49,10 +49,23 @@ struct PathStep {
     int child = 0;
 };
 
-// Node budget of the cheap, pre-search exact solve (<= exactEndgamePlies).
-// Measured with tools/research/endgame_cost.cpp: every 6-ply position finished
-// inside it (2k-80k nodes), so it is a ceiling, not a target.
-constexpr long long kExactEndgameNodes = 250000;
+// The exact root solve is progressive: small slices while the search runs, with a
+// persistent transposition table between them.  The duty cycle is what makes the
+// total longer than the old single 0.5 s block without making any one wait long:
+// over a 10 s analysis the solver may spend about 2 s, in slices of at most
+// 25 ms.  The per-request totals (endgame.time_ms / endgame.nodes) cap the whole
+// conversation and are deliberately much larger than one slice.
+constexpr long long kEndgameSliceNodes = 25000;
+constexpr int kEndgameSliceTimeMs = 25;
+constexpr int kEndgameSliceIntervalMs = 50;
+constexpr double kEndgameDuty = 0.2;
+
+// The hover preview asks the solver one-shot for a child position.  It is a
+// pointer preview, not the analysis, so it keeps its own short budget and never
+// starts at the progressively raised endgame gate.
+constexpr int kHoverSolvePlies = 6;
+constexpr long long kHoverSolveNodes = 250000;
+constexpr int kHoverSolveTimeMs = 500;
 
 // Who owns each cell at the end of a solved position: the average over the optimal
 // continuations.  The walk re-solves one ply at a time, which costs a fraction of
@@ -188,9 +201,14 @@ public:
         return result;
     }
 
-    void reset() override { resetTree(); }
+    void reset() override {
+        resetTree();
+        clearExactRoot();
+        endgameSolver_.clear();
+    }
 
     void onPlay(const Position& position, Move move) override {
+        clearExactRoot();
         if (nodesEmpty() || parent_.empty()) {
             resetTree();
             return;
@@ -202,10 +220,10 @@ public:
                 root_ = edges_[e].child;
                 rootKey_ = position.key();
                 rootNoiseApplied_ = false;
-                // The cached late solve belongs to the position that was searched;
-                // the child is a different position and must not inherit its answer.
-                lateExactCached_ = Analysis{};
-                lateExactHasScore_ = false;
+                // The exact cache was cleared on entry: the child is a different
+                // position and must not inherit the parent's answer.  The solver's
+                // table is kept: its entries are keyed by position, and the child
+                // was already one of the children the solver searched.
                 return;
             }
         }
@@ -259,9 +277,10 @@ public:
             return true;
         }
         if (allowCostly && options_.exactEndgamePlies > 0 &&
-            pliesRemaining(child) <= options_.exactEndgamePlies) {
-            const EndgameSolution solution = solveEndgame(child, options_.aValue, kExactEndgameNodes,
-                                                          options_.exactEndgameTimeMs);
+            pliesRemaining(child) <=
+                std::min(options_.exactEndgamePlies, kHoverSolvePlies)) {
+            const EndgameSolution solution =
+                solveEndgame(child, options_.aValue, kHoverSolveNodes, kHoverSolveTimeMs);
             if (solution.solved) {
                 const EndgameOwnership ownership =
                     solveEndgameOwnership(child, solution, options_.aValue, kSolvedOwnershipNodes,
@@ -493,6 +512,10 @@ public:
             if (!reportOwnership_) done.hasOwnership = false;
             return done;
         }
+        if (exactSolved_ && exactRootValid_ && exactRootKey_ == position.key()) {
+            ensureOwnership(position);
+            return exactToPublish(position);
+        }
         // The tree answers only for the position it is rooted at: after a rebuild
         // (`clear_board`, a jump across the record) it holds nothing about this one.
         if (nodesEmpty() || !rootValid_ || rootKey_ != position.key()) {
@@ -518,26 +541,12 @@ public:
     }
 
     Analysis search(const Position& position, const SearchRequest& request) override {
-        // The last few plies are a finite game, not a sampling problem.  Solving
-        // them exactly makes the answer deterministic and complete: every legal
-        // move gets its own margin, instead of a proof that stops at the first
-        // winning line and leaves the margin unpublished.
         ensureOwnership(position);
-        if (options_.exactEndgamePlies > 0 &&
-            pliesRemaining(position) <= options_.exactEndgamePlies) {
-            Analysis exact = exactAnalysis(position, kExactEndgameNodes,
-                                           options_.exactEndgameTimeMs);
-            if (exact.valid) {
-                attachOwnership(exact, position.key());
-                // Publish it like any other snapshot: a front end learns the
-                // position from the info stream, and a search that returns without
-                // one leaves the board empty even though the answer was exact.
-                if (request.onUpdate) request.onUpdate(exact);
-                return exact;
-            }
-        }
-        ensureRoot(position);
+        beginExactRoot(position);
+
+        // A finished position is the board's answer, not a search or a solve.
         if (position.gameOver()) {
+            ensureRoot(position);
             // A finished position still has an answer -- the exact margin -- and
             // a front end learns it from the info stream, not from the return
             // value.  Returning without publishing left the last ply of every
@@ -549,6 +558,92 @@ public:
             if (request.onUpdate) request.onUpdate(done);
             return done;
         }
+
+        // A previous search may already have solved this position.  The answer is
+        // final: publish it without spending a visit.
+        if (exactSolved_) {
+            Analysis exact = exactToPublish(position);
+            if (request.onUpdate) request.onUpdate(exact);
+            return exact;
+        }
+
+        // The last few plies are a finite game, not a sampling problem.  Solving
+        // them exactly makes the answer deterministic and complete: every legal
+        // move gets its own margin, instead of a proof that stops at the first
+        // winning line and leaves the margin unpublished.  The solver runs in
+        // slices while the search works, so a hard endgame never freezes the
+        // stream for its whole budget.  The table survives both the slices and
+        // the repeated calls on this position; the totals are per request.
+        const auto paceStarted = Clock::now();
+        auto lastSlice = paceStarted;
+        double requestSolverMs = 0.0;
+        long long requestSolverNodes = 0;
+        bool solverExhausted = false;
+        const bool exactGate = options_.exactEndgamePlies > 0 &&
+                               pliesRemaining(position) <= options_.exactEndgamePlies;
+
+        const auto solverBudgetLeft = [&]() {
+            if (options_.exactEndgameNodes > 0 &&
+                requestSolverNodes >= options_.exactEndgameNodes) {
+                return false;
+            }
+            if (options_.exactEndgameTimeMs > 0 &&
+                requestSolverMs >= static_cast<double>(options_.exactEndgameTimeMs)) {
+                return false;
+            }
+            return true;
+        };
+
+        const auto runExactSlice = [&](int timeCapMs) {
+            if (!exactGate || exactSolved_ || solverExhausted) return false;
+            if (!solverBudgetLeft()) {
+                solverExhausted = true;
+                return false;
+            }
+            long long sliceNodes = kEndgameSliceNodes;
+            if (options_.exactEndgameNodes > 0) {
+                sliceNodes = std::min(sliceNodes,
+                                      options_.exactEndgameNodes - requestSolverNodes);
+            }
+            int sliceMs = std::min(kEndgameSliceTimeMs, std::max(1, timeCapMs));
+            if (options_.exactEndgameTimeMs > 0) {
+                const double left =
+                    static_cast<double>(options_.exactEndgameTimeMs) - requestSolverMs;
+                sliceMs = std::min(sliceMs, std::max(1, static_cast<int>(std::ceil(left))));
+            }
+            if (sliceNodes <= 0 || sliceMs <= 0) return false;
+            const auto sliceStarted = Clock::now();
+            const EndgameSolution solved =
+                endgameSolver_.solve(position, options_.aValue, sliceNodes, sliceMs);
+            requestSolverMs +=
+                std::chrono::duration<double, std::milli>(Clock::now() - sliceStarted).count();
+            requestSolverNodes += solved.nodes;
+            exactTotalNodes_ += solved.nodes;
+            if (solved.solved) {
+                exactSolution_ = solved;
+                exactCached_ = solvedAnalysis(position, solved, exactTotalNodes_);
+                exactSolved_ = true;
+                return true;
+            }
+            return false;
+        };
+
+        // A first small slice keeps the old "easy endgame is exact at once"
+        // behaviour without turning it into a fixed long block.
+        if (exactGate && !(request.stop && request.stop->load(std::memory_order_relaxed))) {
+            int firstMs = kEndgameSliceTimeMs;
+            if (request.timeLimitMs > 0) {
+                firstMs = std::min(firstMs, std::max(1, request.timeLimitMs));
+            }
+            if (runExactSlice(firstMs)) {
+                Analysis exact = exactToPublish(position);
+                if (request.onUpdate) request.onUpdate(exact);
+                return exact;
+            }
+            lastSlice = Clock::now();
+        }
+
+        ensureRoot(position);
         // The budget is what the position should hold when the search is over,
         // not what this call may add: `analyze 1000` on a position that inherited
         // 300 visits from its parent spends 700, and the panel reads 1000 when it
@@ -558,10 +653,7 @@ public:
         // the return value.
         const int visitLimit = std::max(0, request.visits);
         if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) {
-            // The position's exact answer, when a previous call already solved it,
-            // is still the answer: re-solving it would be the work this branch
-            // exists to avoid.
-            Analysis held = lateExactHasScore_ ? lateExactCached_ : snapshot(position);
+            Analysis held = snapshot(position);
             ensureOwnership(position);
             attachOwnership(held, position.key());
             attachHoveredOwnership(held, position, true);
@@ -626,46 +718,68 @@ public:
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count() >= timeLimit) {
                 break;
             }
+            if (exactGate && !exactSolved_ && !solverExhausted) {
+                if (!solverBudgetLeft()) {
+                    solverExhausted = true;
+                } else if (now - lastSlice >=
+                           std::chrono::milliseconds(kEndgameSliceIntervalMs)) {
+                    const double elapsedMs =
+                        std::chrono::duration<double, std::milli>(now - paceStarted).count();
+                    if (requestSolverMs + 0.5 < elapsedMs * kEndgameDuty) {
+                        int cap = kEndgameSliceTimeMs;
+                        if (timeLimit > 0) {
+                            const long long used =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - started)
+                                    .count();
+                            const int left = timeLimit - static_cast<int>(used);
+                            if (left > 0) cap = std::min(cap, left);
+                        }
+                        if (runExactSlice(cap)) {
+                            Analysis exact = exactToPublish(position);
+                            if (request.onUpdate) request.onUpdate(exact);
+                            return exact;
+                        }
+                        lastSlice = Clock::now();
+                    }
+                }
+            }
         } while (true);
 
         ensureOwnership(position);
         proveBestMoves(position, true);
-        // The search ran and could not finish the proof (or could not make the
-        // margin exact).  With one more ply left, the tree is a sampling tool and
-        // the solver is the right tool: solve it outright.  The answer is cached
-        // for this position, because an extending analysis must not pay seconds for
-        // the same solve on every refresh.
-        if (lateExactHasScore_) {
-            Analysis held = lateExactCached_;
-            attachOwnership(held, position.key());
-            attachHoveredOwnership(held, position, true);
-            if (request.onUpdate) request.onUpdate(held);
-            return held;
-        }
         Analysis analysis = snapshot(position);
-        const int pliesLeft = pliesRemaining(position);
-        if (options_.exactEndgameAfterPlies > options_.exactEndgamePlies &&
-            pliesLeft <= options_.exactEndgameAfterPlies &&
-            !(analysis.proven && analysis.hasScore)) {
-            Analysis exact = exactAnalysis(position, options_.exactEndgameAfterNodes,
-                                           options_.exactEndgameAfterTimeMs);
-            if (exact.valid) {
-                lateExactCached_ = exact;
-                lateExactHasScore_ = true;
-                attachOwnership(exact, position.key());
-                if (request.onUpdate) request.onUpdate(exact);
-                return exact;
-            }
-        }
         if (request.onUpdate) request.onUpdate(analysis);
         return analysis;
     }
 
 private:
-    // The exact answer for a one-ply-too-deep endgame, kept for this position so
-    // an extending analysis does not pay the solve again.
-    Analysis lateExactCached_{};
-    bool lateExactHasScore_ = false;
+    // The progressive exact root solve.  The table belongs to the engine and is
+    // kept across slices and positions; the cached answer and the node count
+    // belong to exactRootKey_, and are dropped when the root moves.
+    EndgameSolver endgameSolver_;
+    bool exactRootValid_ = false;
+    std::uint64_t exactRootKey_ = 0;
+    bool exactSolved_ = false;
+    Analysis exactCached_{};
+    EndgameSolution exactSolution_{};
+    long long exactTotalNodes_ = 0;
+
+    void clearExactRoot() {
+        exactRootValid_ = false;
+        exactRootKey_ = 0;
+        exactSolved_ = false;
+        exactCached_ = Analysis{};
+        exactSolution_ = EndgameSolution{};
+        exactTotalNodes_ = 0;
+    }
+
+    void beginExactRoot(const Position& position) {
+        if (exactRootValid_ && exactRootKey_ == position.key()) return;
+        clearExactRoot();
+        exactRootValid_ = true;
+        exactRootKey_ = position.key();
+    }
+
     // How many adaptive proof passes have run for this tree; the per-move budget
     // doubles with it.
     int proofRound_ = 0;
@@ -694,8 +808,6 @@ private:
     }
 
     void resetTree() {
-        lateExactCached_ = Analysis{};
-        lateExactHasScore_ = false;
         proofRound_ = 0;
         proofSpentNodes_ = 0;
         nodeMove_.clear();
@@ -1577,17 +1689,13 @@ private:
     }
     double bestEstimateValue() const { return bestEstimateValueAt(root_); }
 
-    // The exact answer for the last few plies, in the same shape as a search
-    // result: proven, with a margin on every cell.  `visits` stays 0 because no
-    // simulation ran -- the front end shows that as "solved", not as an empty
-    // search.
-    Analysis exactAnalysis(const Position& position, long long nodeBudget,
-                           int timeLimitMs) const {
+    // The exact answer in the same shape as a search result: proven, with a
+    // margin on every cell.  `visits` stays 0 because the solver did not
+    // simulate; `nodes` is the cumulative solver work behind the answer.
+    Analysis solvedAnalysis(const Position& position, const EndgameSolution& solved,
+                            long long nodes) const {
         Analysis analysis;
         analysis.kind = kind();
-        analysis.valid = false;
-        const EndgameSolution solved =
-            solveEndgame(position, options_.aValue, nodeBudget, timeLimitMs);
         if (!solved.solved) return analysis;
         analysis.valid = true;
         analysis.proven = true;
@@ -1596,7 +1704,7 @@ private:
         analysis.score = static_cast<int>(std::lround(solved.score));
         analysis.winrate = solved.score > 0.0 ? 1.0 : (solved.score < 0.0 ? 0.0 : 0.5);
         analysis.best = solved.best;
-        analysis.nodes = solved.nodes;
+        analysis.nodes = nodes;
         analysis.visits = 0;
         analysis.depth = 1;
 
@@ -1709,9 +1817,39 @@ private:
                 analysis.hasOwnership = true;
             }
         }
-        // A solved position has no tree, but the move under the pointer still has
-        // an exact answer, and this call is not a stream: it can afford the child's
-        // own solve.
+        return analysis;
+    }
+
+    // The cached exact analysis may have been built with ownership off.  A front
+    // end that turns it on afterwards gets the solver's map without re-solving
+    // the position; the map is part of the answer, not a search-tree result.
+    void ensureSolvedOwnership(Analysis& analysis, const Position& position) const {
+        if (!reportOwnership_) {
+            analysis.hasOwnership = false;
+            return;
+        }
+        if (!canReportOwnership() || analysis.hasOwnership) return;
+        if (!exactSolved_ || exactRootKey_ != position.key()) return;
+        const EndgameOwnership ownership = solveEndgameOwnership(
+            position, exactSolution_, options_.aValue, kSolvedOwnershipNodes, kSolvedOwnershipTimeMs);
+        if (!ownership.solved) return;
+        const float sign = position.sideToMove() == Player::Red ? 1.0f : -1.0f;
+        for (int cell = 0; cell < kCells; ++cell) {
+            ownershipMap_[cell] = sign * ownership.cells[static_cast<std::size_t>(cell)];
+        }
+        ownershipKey_ = position.key();
+        ownershipValid_ = true;
+        analysis.ownership = ownershipMap_;
+        analysis.hasOwnership = true;
+    }
+
+    // A copy of the cached exact answer for publishing: the current ownership
+    // choice and the move under the pointer are attached at the moment it is
+    // sent, never frozen into the cache.
+    Analysis exactToPublish(const Position& position) const {
+        Analysis analysis = exactCached_;
+        ensureSolvedOwnership(analysis, position);
+        attachOwnership(analysis, position.key());
         attachHoveredOwnership(analysis, position, true);
         return analysis;
     }
