@@ -189,3 +189,58 @@ TEST_CASE(trunkIncrementalMatchesRebuild) {
             CHECK(std::fabs(back.cell[c] - na.cell[c]) < 1e-4f);
     }
 }
+
+TEST_CASE(trunkValueWidthsRoundTrip) {
+    // v5 carries one context width for policy and value; v6 drops the 18 hand
+    // globals from the value head and the film while the policy keeps them.
+    // Both must round-trip, and the v6 value must not move when only hands do.
+    const std::uint64_t seed = 20261216u;
+    Board board;
+    board.reset(shuyi::Ruleset::NoPass);
+    float globals[kGlobals];
+    buildGlobals(board, 1, globals);
+    float changed[kGlobals];
+    for (int i = 0; i < kGlobals; ++i) changed[i] = globals[i];
+    for (int i = 0; i < kHandGlobals; ++i) changed[i] = 0.5f - changed[i];
+
+    for (int noHands = 0; noHands < 2; ++noHands) {
+        Net net;
+        net.initRandomTrunk(seed, 2, 2, noHands != 0);
+        const std::string path = noHands ? "nnue_test_trunk_v6.bin" : "nnue_test_trunk_v5.bin";
+        std::string error;
+        REQUIRE(net.save(path, &error));
+        Net loaded;
+        REQUIRE(loaded.load(path, &error));
+        std::remove(path.c_str());
+
+        Features features;
+        features.reset(board, net.codebook());
+        NodeEval a;
+        NodeEval b;
+        NodeEval c;
+        net.prepare(features, globals, a);
+        net.prepare(features, changed, b);
+        loaded.prepare(features, globals, c);
+        CHECK(std::fabs(a.score - c.score) < 1e-5f);
+        CHECK(std::fabs(a.win - c.win) < 1e-6f);
+        for (int cell = 0; cell < kCells; ++cell)
+            CHECK(std::fabs(a.cell[cell] - c.cell[cell]) < 1e-5f);
+
+        NetOut va;
+        NetOut vb;
+        net.valueOnly(features, globals, va);
+        net.valueOnly(features, changed, vb);
+        CHECK(std::fabs(va.score - a.score) < 1e-5f);
+        CHECK(std::fabs(va.win - a.win) < 1e-6f);
+        if (noHands) {
+            // v6 subtracts the hand columns from the full film output, so the
+            // value is mathematically hand-invariant but not bit-identical.
+            CHECK(std::fabs(va.score - vb.score) < 1e-5f);
+            CHECK(std::fabs(va.win - vb.win) < 1e-6f);
+            bool policyMoved = false;
+            for (int cell = 0; cell < kCells; ++cell)
+                if (std::fabs(a.cell[cell] - b.cell[cell]) > 1e-5f) policyMoved = true;
+            CHECK(policyMoved);
+        }
+    }
+}

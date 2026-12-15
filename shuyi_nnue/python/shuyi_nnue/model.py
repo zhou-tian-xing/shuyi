@@ -39,6 +39,7 @@ CONTEXT = 8
 FEATURE_SCALE = 32.0
 POLICY_SCALE = 1024.0
 CONTEST = 18  # the number ledger: 2 sides x 9 numbers
+HANDS = 18  # the first 18 globals: remaining copies per side and number
 
 
 def set_a_features(g: torch.Tensor, a_values: torch.Tensor) -> torch.Tensor:
@@ -125,7 +126,8 @@ class ShuyiNnue(nn.Module):
                  context: int = CONTEXT, attn: int = 0, cell_mlp: int = 0, cell_id: int = 0,
                  spatial: bool = False, codebook: str = "table",
                  codebook_state: int = 16, codebook_hidden: int = 64,
-                 trunk_blocks: int = 0, trunk_film: str = "pre"):
+                 trunk_blocks: int = 0, trunk_film: str = "pre",
+                 value_no_hands: bool = False):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -142,6 +144,9 @@ class ShuyiNnue(nn.Module):
         self.codebook_hidden = codebook_hidden
         self.trunk_blocks = trunk_blocks
         self.trunk_film = trunk_film if trunk_blocks else "none"
+        self.value_no_hands = bool(value_no_hands)
+        if self.value_no_hands and self.trunk_film == "pre":
+            raise ValueError("value_no_hands needs --trunk-film post or none")
         # A spatial trunk replaces the v4 row/column/ledger inputs: the whole
         # point is that the value head reads the layout through H[c] instead of
         # through extra pooled summaries.
@@ -152,11 +157,19 @@ class ShuyiNnue(nn.Module):
         if trunk_blocks:
             # mean + 9 region means + max over the board + globals.  The max is
             # the cheap "is there a threat anywhere" statistic; mean/regions
-            # alone cannot say that one cell is decisive.
-            self.value_inputs = 11 * channels + globals_dim
+            # alone cannot say that one cell is decisive.  With value_no_hands
+            # the value path (film input and value head) drops the 18
+            # remaining-copy counts, which encode self-play hand style and do
+            # not transfer to V0 positions; the policy head keeps the true
+            # hands because its number prior needs them.
+            self.policy_inputs = 11 * channels + globals_dim
+            self.value_inputs = self.policy_inputs - (HANDS if self.value_no_hands else 0)
         else:
+            if self.value_no_hands:
+                raise ValueError("value_no_hands needs a spatial trunk")
             self.value_inputs = (28 * channels + CONTEST + globals_dim if spatial
                                  else 10 * channels + globals_dim)
+            self.policy_inputs = self.value_inputs
         if codebook == "mapping":
             self.codebook = CrossMapping(channels, codebook_state, codebook_hidden)
         else:
@@ -171,9 +184,9 @@ class ShuyiNnue(nn.Module):
         self.num_b = nn.Parameter(torch.zeros(9))
         self.num_pos = nn.Parameter(torch.zeros(CELLS, 9))
         self.reg_w = nn.Parameter(torch.zeros(channels))
-        self.mod_h = nn.Linear(self.value_inputs, context)
+        self.mod_h = nn.Linear(self.policy_inputs, context)
         self.mod_w = nn.Parameter(torch.zeros(context, channels) * 0.1)
-        self.num_ctx = nn.Parameter(torch.zeros(9, self.value_inputs))
+        self.num_ctx = nn.Parameter(torch.zeros(9, self.policy_inputs))
         nn.init.zeros_(self.mod_h.weight)
         nn.init.zeros_(self.mod_h.bias)
 
@@ -186,7 +199,7 @@ class ShuyiNnue(nn.Module):
         if attn:
             self.q_cell = nn.Parameter(torch.empty(attn, channels))
             self.q_num = nn.Parameter(torch.empty(9, attn))
-            self.k_ctx = nn.Linear(self.value_inputs, attn)
+            self.k_ctx = nn.Linear(self.policy_inputs, attn)
             nn.init.normal_(self.q_cell, std=0.02)
             nn.init.normal_(self.q_num, std=0.02)
             nn.init.normal_(self.k_ctx.weight, std=0.02)
@@ -200,7 +213,7 @@ class ShuyiNnue(nn.Module):
         # linearity; it is too expensive for the inner nodes (81 x 376 x width
         # MACs) but the prototype here answers whether the limitation is real.
         if cell_mlp:
-            self.cell_hidden = nn.Linear(channels + self.value_inputs, cell_mlp)
+            self.cell_hidden = nn.Linear(channels + self.policy_inputs, cell_mlp)
             self.cell_out = nn.Linear(cell_mlp, 1)
             nn.init.normal_(self.cell_hidden.weight, std=0.02)
             nn.init.zeros_(self.cell_hidden.bias)
@@ -214,7 +227,7 @@ class ShuyiNnue(nn.Module):
         # breaks the alias for 81 x width parameters and 81 x width MACs a node.
         if cell_id:
             self.cell_id = nn.Parameter(torch.empty(CELLS, cell_id))
-            self.cell_key = nn.Linear(self.value_inputs, cell_id)
+            self.cell_key = nn.Linear(self.policy_inputs, cell_id)
             nn.init.normal_(self.cell_id, std=0.05)
             nn.init.normal_(self.cell_key.weight, std=0.02)
             nn.init.zeros_(self.cell_key.bias)
@@ -232,7 +245,12 @@ class ShuyiNnue(nn.Module):
         # so their per-cell scores finally carry a spatial context.
         if trunk_blocks:
             if self.trunk_film in ("pre", "post"):
-                self.film = nn.Linear(self.value_inputs, 2 * channels)
+                # The same film weights condition the policy and value feature
+                # maps: the policy applies them to the full globals (hands
+                # included), the value to a copy with the 18 hand columns
+                # zeroed.  One weight matrix keeps the policy path exactly
+                # equal to v5 when the models are projected.
+                self.film = nn.Linear(self.policy_inputs, 2 * channels)
                 nn.init.zeros_(self.film.weight)
                 nn.init.zeros_(self.film.bias)
             self.trunk = nn.ModuleList(SpatialBlock(channels) for _ in range(trunk_blocks))
@@ -244,7 +262,7 @@ class ShuyiNnue(nn.Module):
                     cell_id=self.cell_id_dim, spatial=self.spatial,
                     codebook=self.codebook_mode, codebook_state=self.codebook_state,
                     codebook_hidden=self.codebook_hidden, trunk_blocks=self.trunk_blocks,
-                    trunk_film=self.trunk_film)
+                    trunk_film=self.trunk_film, value_no_hands=self.value_no_hands)
 
     @classmethod
     def from_checkpoint(cls, path):
@@ -265,6 +283,7 @@ class ShuyiNnue(nn.Module):
         b = e.shape[0]
         c = self.channels
         if self.trunk_blocks:
+            value_globals = globals_[:, HANDS:] if self.value_no_hands else globals_
             grid = e.reshape(b, 9, 9, c).permute(0, 3, 1, 2)
             if self.trunk_film == "pre":
                 # Condition the pattern grid on the global summary, then mix space.
@@ -277,21 +296,47 @@ class ShuyiNnue(nn.Module):
                 h = grid
             for block in self.trunk:
                 h = block(h)
-            feat = h.permute(0, 2, 3, 1).reshape(b, CELLS, c)
+            trunk_feat = h.permute(0, 2, 3, 1).reshape(b, CELLS, c)
             if self.trunk_film == "post":
                 # Global gain/shift after the trunk: the convolutions stay purely
                 # local, so in the engine only the cells near a move are
                 # recomputed; the gain is applied where the heads read H and to
-                # the cell/number weights, not to all 81 inputs.
+                # the cell/number weights, not to all 81 inputs.  The policy film
+                # sees the true hands; the value film applies the same weights
+                # with the 18 hand globals zeroed, so hand style cannot leak
+                # into the value.
                 base = torch.cat([e.mean(dim=1),
                                   self.regions(e).reshape(b, self.groups * c),
                                   e.max(dim=1).values, globals_], dim=1)
                 scale, shift = self.film(base).chunk(2, dim=-1)
-                feat = feat * (1.0 + scale[:, None, :]) + shift[:, None, :]
-            mean = feat.mean(dim=1)
-            regions = self.regions(feat)  # B, 9, C
-            peak = feat.max(dim=1).values
-            ctx = torch.cat([mean, regions.reshape(b, self.groups * c), peak, globals_], dim=1)
+                feat_policy = trunk_feat * (1.0 + scale[:, None, :]) + shift[:, None, :]
+                if self.value_no_hands:
+                    value_base = torch.cat(
+                        [e.mean(dim=1),
+                         self.regions(e).reshape(b, self.groups * c),
+                         e.max(dim=1).values,
+                         torch.zeros_like(globals_[:, :HANDS]), value_globals], dim=1)
+                    vscale, vshift = self.film(value_base).chunk(2, dim=-1)
+                    feat_value = trunk_feat * (1.0 + vscale[:, None, :]) + vshift[:, None, :]
+                else:
+                    feat_value = feat_policy
+            else:
+                feat_policy = trunk_feat
+                feat_value = trunk_feat
+            mean = feat_policy.mean(dim=1)
+            regions = self.regions(feat_policy)  # B, 9, C
+            peak = feat_policy.max(dim=1).values
+            policy_ctx = torch.cat(
+                [mean, regions.reshape(b, self.groups * c), peak, globals_], dim=1)
+            if self.value_no_hands:
+                vmean = feat_value.mean(dim=1)
+                vregions = self.regions(feat_value)
+                vpeak = feat_value.max(dim=1).values
+                value_ctx = torch.cat(
+                    [vmean, vregions.reshape(b, self.groups * c), vpeak, value_globals], dim=1)
+            else:
+                value_ctx = policy_ctx
+            feat = feat_policy
         else:
             mean = e.mean(dim=1)
             regions = self.regions(e)  # B, 9, C
@@ -303,17 +348,18 @@ class ShuyiNnue(nn.Module):
                 rows = grid.mean(dim=2).reshape(b, 9 * c)
                 cols = grid.mean(dim=1).reshape(b, 9 * c)
                 pooled += [rows, cols, contest]
-            ctx = torch.cat(pooled + [globals_], dim=1)
+            value_ctx = torch.cat(pooled + [globals_], dim=1)
+            policy_ctx = value_ctx
             feat = e
 
-        h = torch.relu(self.v1(ctx))
+        h = torch.relu(self.v1(value_ctx))
         h = torch.relu(self.v2(h))
         score = self.v3(h).squeeze(1)
         win = self.v4(h).squeeze(1)
 
         # Cell logits: local pattern with a globally modulated weight, plus the
         # cell's region mean and its static bias.
-        hctx = torch.tanh(self.mod_h(ctx))  # B, context
+        hctx = torch.tanh(self.mod_h(policy_ctx))  # B, context
         w_node = self.cell_w.unsqueeze(0) + hctx @ self.mod_w  # B, C
         cell = torch.einsum("bck,bk->bc", feat, w_node)
         cell = cell + self.cell_b + self.cell_pos.unsqueeze(0)
@@ -329,17 +375,17 @@ class ShuyiNnue(nn.Module):
         # it lifts that cell's numbers too.
         key = None
         if self.attn:
-            key = self.k_ctx(ctx)                                   # B, A
+            key = self.k_ctx(policy_ctx)                            # B, A
             q = torch.einsum("bck,ak->bac", e, self.q_cell)         # B, A, 81
             cell = cell + torch.einsum("bac,ba->bc", q, key)
 
         if self.cell_mlp:
-            ctx_b = ctx.unsqueeze(1).expand(-1, CELLS, -1)
+            ctx_b = policy_ctx.unsqueeze(1).expand(-1, CELLS, -1)
             hidden = torch.relu(self.cell_hidden(torch.cat([e, ctx_b], dim=2)))
             cell = cell + self.cell_out(hidden).squeeze(-1)
 
         if self.cell_id_dim:
-            cell = cell + torch.einsum("cw,bw->bc", self.cell_id, self.cell_key(ctx))
+            cell = cell + torch.einsum("cw,bw->bc", self.cell_id, self.cell_key(policy_ctx))
 
         # Number logits: the cell's own score lifts all of its numbers; the local
         # pattern contributes a per-number differential; the globals shift each
@@ -347,7 +393,7 @@ class ShuyiNnue(nn.Module):
         num = torch.einsum("bck,nk->bcn", feat, self.num_w)
         num = num + self.num_b.view(1, 1, 9)
         num = num + self.num_pos.unsqueeze(0)
-        num = num + (ctx @ self.num_ctx.t()).unsqueeze(1)
+        num = num + (policy_ctx @ self.num_ctx.t()).unsqueeze(1)
         num = num + cell.unsqueeze(-1)
 
         if self.attn:

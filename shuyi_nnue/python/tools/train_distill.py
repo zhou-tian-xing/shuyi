@@ -231,7 +231,17 @@ def main() -> int:
                              "board, so the value target is untouched; the network "
                              "just cannot lean on the self-play hand style, which is "
                              "what failed to transfer to V0 games")
+    parser.add_argument("--value-no-hands", action="store_true",
+                        help="drop the 18 hand counts from the value path (film "
+                             "input and value head); the policy head still reads "
+                             "the true hands.  Needs --trunk-blocks > 0.")
+    parser.add_argument("--value-a", type=float, default=None,
+                        help="only rows whose A equals this value contribute the "
+                             "score/win loss; every row still contributes the "
+                             "policy loss.")
     args = parser.parse_args()
+    if args.value_no_hands and not args.trunk_blocks:
+        raise SystemExit("--value-no-hands needs --trunk-blocks > 0")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -284,6 +294,11 @@ def main() -> int:
         win_target = outcome_target
     else:
         win_target = 0.5 * (root_target + outcome_target)
+    value_mask_np = np.ones(n_all, dtype=np.float32)
+    if args.value_a is not None:
+        value_mask_np = (np.abs(a_half * 0.5 - args.value_a) < 1e-3).astype(np.float32)
+        print(f"value/win loss rows with A={args.value_a:g}: "
+              f"{int(value_mask_np.sum())}/{n_all}", flush=True)
     if sparse:
         # int32 keeps the top-48 table at 8 bytes per entry per position;
         # gather wants int64, and that cast is cheaper per batch than for
@@ -320,6 +335,7 @@ def main() -> int:
                       codebook_hidden=args.codebook_hidden,
                       trunk_blocks=args.trunk_blocks,
                       trunk_film=args.trunk_film,
+                      value_no_hands=args.value_no_hands,
                       hidden1=args.hidden1, hidden2=args.hidden2)
     if not args.trunk_blocks and (args.hidden1 != 64 or args.hidden2 != 32):
         raise SystemExit("--hidden1/--hidden2 only apply to --trunk-blocks prototypes; "
@@ -364,7 +380,9 @@ def main() -> int:
         if shuffle and args.hand_shuffle > 0.0 and len(batch) > 1:
             # Extra rows, not replacements: the board still explains the target.
             # Done on the host: a device-side `mask.any()` would sync the GPU
-            # every step, and this was a third of the step time.
+            # every step, and this was a third of the step time.  With
+            # --value-no-hands this only reaches the policy head; the value
+            # path drops these columns in ShuyiNnue.forward.
             mask = np.random.random(len(batch)) < args.hand_shuffle
             if mask.any():
                 perm = np.random.permutation(len(batch))
@@ -399,19 +417,29 @@ def main() -> int:
             ti = p_idx[batch].to(device).long()
             policy = -(tp * logp).sum(dim=1).mean()
             target_top = ti[:, 0]
-        value = F.mse_loss(out["score"], score_target[batch].to(device))
-        win = F.binary_cross_entropy_with_logits(out["win"], win_target[batch].to(device))
+        score_t = score_target[batch].to(device)
+        win_t = win_target[batch].to(device)
+        value_mask = torch.from_numpy(value_mask_np[batch]).to(device)
+        denom = value_mask.sum().clamp(min=1.0)
+        value = (((out["score"] - score_t) ** 2) * value_mask).sum() / denom
+        bce = F.binary_cross_entropy_with_logits(out["win"], win_t, reduction="none")
+        win = (bce * value_mask).sum() / denom
         total = args.policy_weight * policy + args.value_weight * value + args.win_weight * win
         with torch.no_grad():
             top5 = torch.topk(masked, 5, dim=1).indices
             top1_hit = (torch.argmax(masked, dim=1) == target_top).float().mean()
             top5_hit = (top5 == target_top[:, None]).any(dim=1).float().mean()
-            score_mae = (out["score"] - score_target[batch].to(device)).abs().mean()
+            score_mae = (((out["score"] - score_t).abs() * value_mask).sum()
+                         / denom)
         with torch.no_grad():
-            win_root = F.binary_cross_entropy_with_logits(
-                out["win"], root_target[batch].to(device))
-            win_outcome = F.binary_cross_entropy_with_logits(
-                out["win"], outcome_target[batch].to(device))
+            win_root = (
+                F.binary_cross_entropy_with_logits(
+                    out["win"], root_target[batch].to(device), reduction="none")
+                * value_mask).sum() / denom
+            win_outcome = (
+                F.binary_cross_entropy_with_logits(
+                    out["win"], outcome_target[batch].to(device), reduction="none")
+                * value_mask).sum() / denom
         return total, policy, value, win, top1_hit, top5_hit, score_mae, win_root, win_outcome
 
     def evaluate(sample: np.ndarray) -> list[float]:

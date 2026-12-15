@@ -89,6 +89,11 @@ constexpr int kValueInputLegacy = 10 * kChannels + kGlobals;  // 344
 // anywhere" statistic).  The pattern grid itself is mixed by depthwise-separable
 // 3x3 blocks before the heads see it.
 constexpr int kValueInputTrunk = 11 * kChannels + kGlobals;  // 376
+// v6: the value head and the film drop the 18 hand counts; the policy head
+// keeps the full 24 globals.  The file stores both widths.
+constexpr int kHandGlobals = 18;
+constexpr int kPolicyInputTrunk = kValueInputTrunk;                      // 376
+constexpr int kValueInputTrunkNoHands = kValueInputTrunk - kHandGlobals;  // 358
 constexpr int kHidden1Max = 128;
 constexpr int kHidden2Max = 64;
 constexpr int kTrunkMax = 2;
@@ -135,7 +140,8 @@ public:
     // Deterministic weights, for tests and for searching with a random net.
     void initRandom(std::uint64_t seed);
     // Deterministic v5 weights with a spatial trunk, for the incremental test.
-    void initRandomTrunk(std::uint64_t seed, int blocks = 2, int film = 2);
+    void initRandomTrunk(std::uint64_t seed, int blocks = 2, int film = 2,
+                         bool noHands = false);
     void initZero();
     bool loaded() const { return loaded_; }
 
@@ -167,10 +173,11 @@ private:
     void valueFromContext(const float* ctx, NetOut& out) const;
     // v5: keep the per-cell trunk output in step with `features` and fill
     // `feat_[c]` with the (optionally globally scaled) spatial feature of c.
-    void syncTrunk(const Features& features, const float* globals) const;
+    void syncTrunk(const Features& features, const float* globals, bool needPolicy) const;
     void updateConv(const Features& features) const;
     void applyChanged(const Features& features, const int* changed, int n) const;
-    void buildTrunkContext(const float* globals, float* ctx) const;
+    void buildTrunkContext(const float* globals, float* ctx, int globalsSkip,
+                           bool valueGrid) const;
     void prepareTrunk(const Features& features, const float* globals, NodeEval& node) const;
     void convBlock(int block, int cell, const float* in, float* out) const;
 
@@ -197,6 +204,10 @@ private:
     // v4: the value head also reads rows, columns and the number ledger.
     bool spatial_ = false;
     int valueInput_ = kValueInput;
+    // v6: policy matrices use the full context; the value head and film use
+    // the hand-free width.  For older formats both equal valueInput_.
+    int policyInput_ = kValueInput;
+    int valueGlobalsSkip_ = 0;  // 18 in v6: globals[18..23] are the value tail
     std::vector<std::int16_t> cellId_;
     std::vector<float> cellIdF_;
     std::vector<float> cellKey_;
@@ -229,7 +240,8 @@ private:
     mutable float eGrid_[kCells][kChannels]{};
     mutable float h1_[kCells][kChannels]{};
     mutable float h2_[kCells][kChannels]{};
-    mutable float feat_[kCells][kChannels]{};
+    mutable float feat_[kCells][kChannels]{};   // policy feature map
+    mutable float vfeat_[kCells][kChannels]{};  // value feature map (hand-free film)
     // Per-move undo record: the rows of h1/h2 that `pushTrunk` overwrote.
     struct TrunkUndo {
         bool restore = false;

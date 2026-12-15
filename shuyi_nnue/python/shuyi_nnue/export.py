@@ -32,6 +32,8 @@ VERSION = 2
 VERSION_CELL_ID = 3  # v3 appends the per-cell identity query
 VERSION_SPATIAL = 4  # v4 appends rows, columns and the number ledger
 VERSION_TRUNK = 5  # v5 reads the spatial trunk output (float policy weights)
+VERSION_TRUNK_NO_HANDS = 6  # v6: the value path drops the 18 hand globals
+HAND_GLOBALS = 18
 CONTEST = 18
 VALUE_INPUT_SPATIAL = 28 * 32 + 18 + 24  # 938: pooled blocks + ledger + globals
 VALUE_INPUT_TRUNK = 11 * 32 + 24  # 376: mean + 9 region means + max + globals
@@ -165,13 +167,19 @@ def write_model(path: str | Path, arrays: Arrays) -> None:
 
 
 def write_trunk_model(path: str | Path, model) -> None:
-    """Write the v5 file for a `ShuyiNnue` trained with a spatial trunk.
+    """Write the v5/v6 file for a `ShuyiNnue` trained with a spatial trunk.
 
     v5 is a clean break from the quantised v2 layout: the spatial features are
     float, so the policy weights are stored as float too and the codebook alone
     keeps its int16 unit.  The header carries the trunk depth and where the
     global film acts; the engine refuses a pre-trunk film because that would
     change all 81 cells on every move and give up the incremental update.
+
+    v6 is v5 with the value path detached from the hand counts: the value head
+    reads 358 inputs (no hands), and the value feature map applies the same film
+    weights to the globals with the 18 hand columns zeroed.  The policy film,
+    modulation and number prior still read all 376.  The header's reserved word
+    stores the policy input width so the engine knows both widths.
     """
     import torch
 
@@ -181,22 +189,28 @@ def write_trunk_model(path: str | Path, model) -> None:
     hidden1 = int(model.hidden1)
     hidden2 = int(model.hidden2)
     value_input = int(model.value_inputs)
-    assert value_input == 11 * channels + int(model.globals_dim), value_input
+    policy_input = int(getattr(model, "policy_inputs", value_input))
+    no_hands = bool(getattr(model, "value_no_hands", False))
+    assert policy_input == 11 * channels + int(model.globals_dim), policy_input
+    assert value_input == policy_input - (HAND_GLOBALS if no_hands else 0), value_input
     assert channels == 32, "the engine's pattern width is fixed at 32"
     context = int(model.context)
     film = {"none": 0, "pre": 1, "post": 2}[model.trunk_film]
     if film == 1:
-        raise ValueError("v5 cannot express a pre-trunk film; use --trunk-film post")
+        raise ValueError("v5/v6 cannot express a pre-trunk film; use --trunk-film post")
+    if film:
+        assert model.film.in_features == policy_input, model.film.in_features
     with torch.no_grad():
         codebook = (model.codebook.weight if hasattr(model.codebook, "weight")
                     else model.codebook.table())
         codebook = quantize_codebook(codebook.detach().cpu().numpy(), V5_FEATURE_SCALE)
         flags = 1 | (context << 8)
+        version = VERSION_TRUNK_NO_HANDS if no_hands else VERSION_TRUNK
         header = struct.pack(
             "<8sIIIIIIIIffIIII",
-            MAGIC, VERSION_TRUNK, channels, CODEBOOK_SIZE, 9, hidden1, hidden2,
+            MAGIC, version, channels, CODEBOOK_SIZE, 9, hidden1, hidden2,
             int(model.globals_dim), flags, V5_FEATURE_SCALE, V5_FEATURE_SCALE * POLICY_SCALE,
-            value_input, int(model.trunk_blocks), film, 0,
+            value_input, int(model.trunk_blocks), film, policy_input if no_hands else 0,
         )
         assert len(header) == HEADER_SIZE
         with open(path, "wb") as handle:
@@ -217,9 +231,9 @@ def write_trunk_model(path: str | Path, model) -> None:
             put_f(model.num_pos.detach().cpu().numpy())
             put_f(model.reg_w.detach().cpu().numpy())
             put_f(model.mod_w.detach().cpu().numpy())          # [context][C]
-            put_f(model.mod_h.weight.detach().cpu().numpy())   # [context][valueInput]
+            put_f(model.mod_h.weight.detach().cpu().numpy())   # [context][policyInput]
             put_f(model.mod_h.bias.detach().cpu().numpy())
-            put_f(model.num_ctx.detach().cpu().numpy())        # [9][valueInput]
+            put_f(model.num_ctx.detach().cpu().numpy())        # [9][policyInput]
             put_f(model.v1.weight.detach().cpu().numpy())      # [h1][valueInput]
             put_f(model.v1.bias.detach().cpu().numpy())
             put_f(model.v2.weight.detach().cpu().numpy())      # [h2][h1]
@@ -229,7 +243,7 @@ def write_trunk_model(path: str | Path, model) -> None:
             put_f(model.v4.weight.detach().cpu().numpy())
             put_scalar(model.v4.bias.detach().cpu())
             if film:
-                put_f(model.film.weight.detach().cpu().numpy())  # [2C][valueInput]
+                put_f(model.film.weight.detach().cpu().numpy())  # [2C][policyInput]
                 put_f(model.film.bias.detach().cpu().numpy())
             # The engine reads one block of each tensor across all blocks:
             # [dw of every block][dw bias][pointwise of every block][pw bias].
