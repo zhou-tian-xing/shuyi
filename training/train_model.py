@@ -1188,7 +1188,7 @@ def main(argv=None):
             keep_bn_folded(model)
         draw_a(epoch)
         order = train_idx[torch.randperm(len(train_idx), generator=torch.Generator().manual_seed(args.seed + epoch))]
-        total_loss = 0.0
+        total_loss = torch.zeros((), device=device, dtype=torch.float64)
         head_losses = torch.zeros(4, device=device)
         seen = 0
         started = time.time()
@@ -1204,7 +1204,7 @@ def main(argv=None):
                 group["lr"] = lr
             optimizer.zero_grad(set_to_none=True)
             step_seen = seen
-            batch_loss = 0.0
+            batch_loss = torch.zeros_like(total_loss)
             micro_batch = args.micro_batch or args.batch
             for idx in batch_indices.split(micro_batch):
                 bx = input_batch(x, idx, device)
@@ -1244,7 +1244,9 @@ def main(argv=None):
                         loss = loss + args.ownership_weight * ownership_loss
 
                 scaler.scale(loss * (len(idx) / len(batch_indices))).backward()
-                batch_loss += float(loss.detach()) * len(idx)
+                # Keep metrics on-device until they are logged. Reading each
+                # micro-batch here would block the host on CUDA backward.
+                batch_loss.add_(loss.detach(), alpha=len(idx))
                 with torch.no_grad():
                     for index, component in enumerate((policy_loss, value_loss, score_loss, ownership_loss)):
                         if component is not None:
@@ -1256,7 +1258,7 @@ def main(argv=None):
             scaler.step(optimizer)
             scaler.update()
 
-            total_loss += batch_loss
+            total_loss.add_(batch_loss)
             global_step += 1
             if profiling:
                 torch.cuda.synchronize()
@@ -1266,7 +1268,7 @@ def main(argv=None):
             if args.log_every and (start // args.batch) % args.log_every == 0:
                 print(
                     f"epoch {epoch + 1}/{args.epochs} step {start // args.batch}/"
-                    f"{steps_per_epoch} lr={lr:.2e} loss={batch_loss / len(batch_indices):.4f}",
+                    f"{steps_per_epoch} lr={lr:.2e} loss={batch_loss.item() / len(batch_indices):.4f}",
                     flush=True,
                 )
 
@@ -1292,7 +1294,7 @@ def main(argv=None):
         row = {
             "epoch": epoch + 1,
             "lr": lr,
-            "train_loss": total_loss / max(1, seen),
+            "train_loss": total_loss.item() / max(1, seen),
             "val_loss": metrics["loss"],
             "val_policy": metrics["policy"],
             "val_value": metrics["value"],
