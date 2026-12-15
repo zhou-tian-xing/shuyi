@@ -80,11 +80,11 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("12345").c_str(), nullptr, 10));
         else if (key == "--no-reference") options.reference = false;
         else if (key == "--help" || key == "-h") {
-            std::printf("%s", "prob_bench [--mode eval|search|both] [--positions N] [--plies P]\n"
+            std::printf("%s", "prob_bench [--mode eval|search|both|tt] [--positions N] [--plies P]\n"
                               "           [--depth D] [--time-ms T] [--topk K] [--order static|child-eval]\n"
                               "           [--eval static|hand|matched|pure|probability] [--q Q]\n"
                               "           [--lambda L] [--a A] [--gamma G] [--early-only 0|1]\n"
-                              "           [--order-plies N] [--max-nodes N] [--max-evals N]\n"
+                              "           [--order-plies N] [--exact-pieces N] [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--reps N]\n"
                               "           [--seed S] [--no-reference]\n");
             return false;

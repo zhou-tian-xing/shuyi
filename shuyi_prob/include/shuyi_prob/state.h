@@ -46,7 +46,7 @@ public:
     int rawScoreAfter(std::uint16_t move) const;
 
     // The value used to order children in `OrderMode::Static`: the mover's
-    // static score after the move, with the hand-option loss of spending `n`
+    // static score after the move, with the remaining-piece value loss of spending `n`
     // included.  The constant part (A and the current hand) is irrelevant to a
     // ranking and is omitted.
     double fastOrderScore(std::uint16_t move, double lambda) const;

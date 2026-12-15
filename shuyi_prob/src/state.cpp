@@ -156,8 +156,8 @@ double State::fastOrderScore(std::uint16_t move, double lambda) const {
     const int side = board_.side();
     const int raw = rawScoreAfter(move);
     const double stm = side == 0 ? static_cast<double>(raw) : -static_cast<double>(raw);
-    // Spending number n costs the mover n points of hand option, from the
-    // mover's point of view, under the E = P + lambda*H model.
+    // Spending number n costs the mover n points of remaining-piece value,
+    // from the mover's point of view, under the E = P + lambda*H model.
     return stm - lambda * static_cast<double>(nnue::moveNumber(move));
 }
 

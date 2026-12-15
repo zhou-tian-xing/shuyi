@@ -3,26 +3,23 @@
 这是一套**独立于主线**的数弈（Shuyi）CPU 引擎：Negamax + Alpha-Beta、迭代加深、
 Top-K 选择性宽度、棋盘对称性剪枝、可选置换表、可选的精确残局求解。
 
-V0 的估值是
+评估的整体思路是：对棋盘上每个格子估计终局时由谁控制，再把这些期望分相加；同时把双方尚未落下的棋子的点数价值单独算进去。V0 的估值是
 
-```
-E0 = P + 0.55 H + A
-```
+$$
+E_0=P+\lambda H+A,
+$$
+
+其中 $P$ 是逐格估计出来的概率领地期望分，$H=H_{\text{red}}-H_{\text{black}}$ 是双方剩余棋子点数之和的差，$\lambda$ 是 $H$ 的权重，$A$ 是规则里的平衡常数。默认 $\lambda=0.55$。
 
 V4 在保持搜索、规则和概率模型不变的前提下，加入严格的高/低数字阵型协同：
 
-```
-E4 = P + 0.55 H + gamma * J + A
-J  = J_red - J_black
-J_side = J_realized + 0.75 * J_potential
-```
+$$
+E_4=P+\lambda H+\gamma J+A,\qquad
+J=J_{\text{red}}-J_{\text{black}},\qquad
+J_s=J_{\text{realized}}(s)+0.75\,J_{\text{potential}}(s).
+$$
 
-默认 `q=0.8, lambda=0.55, gamma=6.0, A=1.0`。`gamma=0` 时严格退化为 V0。
-V4-E 是独立配置，只把 `gamma` 按 `1 - clamp((t-14)/8, 0, 1)` 衰减到 0。
-
-严格协同只考虑高数字 `7/8/9` 对低数字 `1/2/3` 的、由不可逆封锁产生的额外稳定
-控制格；定义和全部边界条件见
-[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.3 节。
+默认 $q=0.8$、$\lambda=0.55$、$\gamma=6.0$、$A=1.0$；$\gamma=0$ 时严格退化为 V0。V4-E 是独立配置，它把 $\gamma$ 按 $1-\operatorname{clamp}((t-14)/8,0,1)$ 随手数 $t$ 衰减到 0。严格协同只考虑高数字 7、8、9 对低数字 1、2、3 的、由不可逆封锁产生的额外稳定控制格；完整定义、公式里每个符号的解释和全部边界条件见 [`docs/MODES.zh-CN.md`](docs/MODES.zh-CN.md) 与 [`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.5 节。
 
 它不链接 MCTS 引擎、神经网络推理或 UI；只复用仓库里已经用 `shuyi::Position`
 逐着法验证过的规则板（`shuyi_nnue/src/board.cpp`）和 `core` 的规则/计分。
@@ -52,7 +49,7 @@ cmake --build build -j 8
 | 可执行文件 | 用途 |
 | --- | --- |
 | `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e` |
-| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（41 个测试，62837 条断言） |
+| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（43 个测试，71034 条断言） |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
 | `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
 | `prob_match` | 可复现的对抗测试（引擎 vs 引擎、引擎 vs 纯策略 argmax） |
@@ -69,6 +66,9 @@ cmake --build build -j 8
 
 # 估值与搜索吞吐
 ./build/shuyi_prob/prob_bench --mode both --positions 40 --plies 30 --reps 20 --gamma 6
+
+# 置换表按阶段（剩余 5-12 子优先看）的收益；关闭精确求解以隔离普通搜索
+./build/shuyi_prob/prob_bench --mode tt --positions 20 --depth 5 --exact-pieces 0
 
 # V4 对 V0，20 ms/步，24 局，空盘/2/4/6 手随机开局
 ./build/shuyi_prob/prob_match --red v4 --black v0 \
@@ -149,8 +149,13 @@ random                                        # 均匀随机（基准）
   V4-E 为 2-0-8（0.20）。这项**没有提升**，如实记录，不能宣称 V4 普遍强于网络。
 - 固定估值预算（3000 evals/步，关闭精确残局）：V4 gamma=6 对 V0 为
   18-3-3（0.8125）；gamma=9 为 11-11-2（0.6875）。
-- 单次完整 V4 估值约 3.6–9.3 µs（随机器负载/阶段），与 V0 的 2.8–7.4 µs 同量级；
-  V4 的额外开销主要来自严格协同的 81 位集合运算。
+- 本机配对基准（同一轮旧构建/优化后构建）：完整 V4 估值从 7.3–8.3 µs 降到
+  5.0–5.1 µs；固定深度 5、24 手、40 个局面的 V4 从 161k–199k 提到 210k–255k
+  nodes/s，V0 从 173k–254k 提到 221k–278k nodes/s。
+- 置换表分阶段测试（`--mode tt`，关闭精确残局）：固定深度 6 下，开局到 5–8 子
+  各阶段节点节省约 39%–46%；5–12 子范围中，9–12 子节点节省 40.1%，5–8 子
+  38.9%（10 个局面/阶段）。5–8 子默认由精确求解器接管，其上下界置换表也把
+  20 个局面中的求解数从 13 提到 14，精确节点减少约 15%。
 
 ## 文档
 

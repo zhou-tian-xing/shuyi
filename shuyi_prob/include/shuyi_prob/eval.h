@@ -54,8 +54,8 @@ const char* evalModeName(EvalMode mode);
 bool parseEvalMode(std::string_view text, EvalMode& out);
 
 struct EvalParams {
-    // Probability and hand option are one term each; both are exposed because
-    // the task asks for a parameter scan.
+    // Probability and the remaining-piece value are one term each; both are
+    // exposed because the task asks for a parameter scan.
     EvalMode mode = EvalMode::Probability;
     double q = 0.8;
     double lambda = 0.55;
@@ -76,7 +76,7 @@ struct EvalParams {
 // control groups from the task table; `Probability` reads the parameter.
 double handWeight(const EvalParams& params);
 
-// Red-positive H_red - H_black.
+// Red-positive remaining-piece value difference H_red - H_black.
 double handBalance(const nnue::Board& board);
 
 struct ProbEval {
@@ -133,7 +133,7 @@ SynergyBreakdown strictSynergy(const nnue::Board& board, int side,
 // NoPass).
 double synergyWeight(const EvalParams& params, int ply);
 
-// The full evaluator: probability model plus hand option plus A.
+// The full evaluator: probability model plus remaining-piece value plus A.
 ProbEval evaluateRed(const nnue::Board& board, const EvalParams& params);
 
 // Same, with the cross maxima already maintained by the caller (State).  This

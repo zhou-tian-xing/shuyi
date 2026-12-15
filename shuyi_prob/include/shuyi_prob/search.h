@@ -18,7 +18,7 @@
 // the move, evaluate the child, sort by the child's value -- is
 // `OrderMode::ChildEval`.  `OrderMode::Static` ranks by the mover's static score
 // after the move (which `State::rawScoreAfter` computes without making the
-// move) plus the hand-option cost, and is several times faster per node; both
+// move) plus the remaining-piece value cost, and is several times faster per node; both
 // are measured in docs/DESIGN.zh-CN.md.  Defaults choose whichever the
 // measurements support, not whichever flatters the benchmark.
 #pragma once

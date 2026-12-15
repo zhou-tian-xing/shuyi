@@ -17,7 +17,7 @@
 //
 // and those are safe bounds on the *real terminal score*, which is exactly what
 // an alpha-beta over real terminal scores may use.  They are not used to cut a
-// depth-limited search with the hand-option value: that value is not a game
+// depth-limited search with the remaining-piece value: that value is not a game
 // score and a bound on it would not be sound.  `search.cpp` only calls this
 // solver when the root is close enough to the end.
 #pragma once
