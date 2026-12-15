@@ -55,6 +55,29 @@ TEST_CASE(test_bounds_contain_every_playout) {
     CHECK(samples > 0);
 }
 
+TEST_CASE(test_bounds_contain_every_playout_classic) {
+    // Classic allows any remaining number on any empty cell; the monotonic
+    // bounds must not assume blocking.  This position class is also used by
+    // the exact-solver tests, where a false bound would change the root scores.
+    std::mt19937 rng(20261215u);
+    int samples = 0;
+    for (std::uint32_t seed = 1; seed <= 12; ++seed) {
+        State state = buildState(randomMoves(44 + static_cast<int>(seed % 6), seed * 15485863u,
+                                             Ruleset::Classic),
+                                 Ruleset::Classic);
+        if (state.board().gameOver()) continue;
+        const RawBounds bounds = rawBounds(state.board(), state.crossMaxPtr());
+        CHECK(bounds.lower <= bounds.upper);
+        for (int trial = 0; trial < 200; ++trial) {
+            const int raw = playoutRaw(state, rng);
+            CHECK(raw >= bounds.lower);
+            CHECK(raw <= bounds.upper);
+            ++samples;
+        }
+    }
+    CHECK(samples > 0);
+}
+
 TEST_CASE(test_bounds_are_exact_at_the_terminal) {
     for (std::uint32_t seed = 1; seed <= 10; ++seed) {
         State state = randomState(200, seed * 2654435761u);

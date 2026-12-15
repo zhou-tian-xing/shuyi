@@ -35,6 +35,7 @@ RawBounds rawBounds(const nnue::Board& board,
         }
     }
     std::uint8_t usable[2][10] = {};
+    const bool blocks = rulesetBlocks(board.ruleset());
     for (int s = 0; s < 2; ++s) {
         for (int reach = 0; reach <= 9; ++reach) {
             int best = 0;
@@ -59,8 +60,8 @@ RawBounds rawBounds(const nnue::Board& board,
         for (int j = 0; j < m; ++j) {
             const int e = kCross.cells[static_cast<std::size_t>(cell)][static_cast<std::size_t>(j)];
             if (board.stoneAt(e) != 0) continue;
-            const int redPossible = usable[0][board.blockReach(0, e)];
-            const int blackPossible = usable[1][board.blockReach(1, e)];
+            const int redPossible = usable[0][blocks ? board.blockReach(0, e) : 0];
+            const int blackPossible = usable[1][blocks ? board.blockReach(1, e) : 0];
             if (redPossible > redUpper) redUpper = redPossible;
             if (blackPossible > blackUpper) blackUpper = blackPossible;
         }
@@ -79,6 +80,7 @@ class Solver {
 public:
     Solver(State& state, const EvalParams& params, const ExactLimits& limits)
         : state_(state), params_(params), limits_(limits) {
+        tt_.resize(1u << 15);
         if (limits.maxTimeMs > 0) {
             deadline_ = Clock::now() + std::chrono::milliseconds(limits.maxTimeMs);
             hasDeadline_ = true;
@@ -167,6 +169,26 @@ private:
 
     static constexpr double kInfinity = 1e9;
 
+    struct TtEntry {
+        std::uint64_t key = 0;
+        double lower = -1e9;
+        double upper = 1e9;
+        bool valid = false;
+    };
+
+    void storeTt(std::uint64_t key, double lower, double upper) {
+        TtEntry& entry = tt_[static_cast<std::size_t>(key) & (tt_.size() - 1)];
+        if (!entry.valid || entry.key != key) {
+            entry.key = key;
+            entry.lower = lower;
+            entry.upper = upper;
+            entry.valid = true;
+            return;
+        }
+        if (lower > entry.lower) entry.lower = lower;
+        if (upper < entry.upper) entry.upper = upper;
+    }
+
     int remainingPieces() const {
         int total = 0;
         for (int s = 0; s < 2; ++s)
@@ -202,6 +224,17 @@ private:
         }
         if (state_.board().gameOver()) return terminal();
 
+        // A position can be reached by many move orders.  Store both-sided
+        // bounds on the exact terminal score; a transposition may then cut
+        // immediately or tighten the monotonic bounds below.
+        const std::uint64_t key = state_.key();
+        TtEntry& cached = tt_[static_cast<std::size_t>(key) & (tt_.size() - 1)];
+        if (cached.valid && cached.key == key) {
+            if (cached.lower == cached.upper) return cached.lower;
+            if (cached.lower >= beta) return cached.lower;
+            if (cached.upper <= alpha) return cached.upper;
+        }
+
         // The monotonicity bounds.  They bound the *real* terminal score, so
         // returning one as a fail-soft bound is sound alpha-beta, not a
         // heuristic cut.
@@ -210,8 +243,10 @@ private:
         const double redUpper = static_cast<double>(raw.upper) + params_.aValue;
         const double lower = state_.side() == 0 ? redLower : -redUpper;
         const double upper = state_.side() == 0 ? redUpper : -redLower;
+        storeTt(key, lower, upper);
         if (lower >= beta) return lower;
         if (upper <= alpha) return upper;
+        if (lower == upper) return lower;
 
         std::uint16_t moves[nnue::kMaxMoves + 2];
         const int count = state_.board().searchMoves(moves);
@@ -226,6 +261,8 @@ private:
             return a.score > b.score;
         });
 
+        const double alphaOriginal = alpha;
+        const double betaOriginal = beta;
         double best = -kInfinity;
         for (int i = 0; i < count; ++i) {
             const std::uint16_t move = ordered[i].move;
@@ -236,6 +273,13 @@ private:
             if (value > best) best = value;
             if (best > alpha) alpha = best;
             if (alpha >= beta) break;
+        }
+        if (best >= betaOriginal) {
+            storeTt(key, best, kInfinity);
+        } else if (best <= alphaOriginal) {
+            storeTt(key, -kInfinity, best);
+        } else {
+            storeTt(key, best, best);
         }
         return best;
     }
@@ -248,6 +292,7 @@ private:
     bool hasDeadline_ = false;
     long long nodes_ = 0;
     bool aborted_ = false;
+    std::vector<TtEntry> tt_;
 };
 
 }  // namespace
