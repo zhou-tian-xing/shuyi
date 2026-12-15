@@ -243,19 +243,14 @@ double probabilityScoreFromCross(const nnue::Board& board,
                                  const std::uint8_t crossMax[2][nnue::kCells],
                                  double q, CellProbabilities* cells) {
     // L(s,n): every empty cell whose blocking reach is below n is a legal
-    // placement of n.  Reach is the same for both sides, but the reach *value*
-    // is not, so the histogram is kept per side.
-    std::uint8_t reachHistogram[2][10] = {};
-    for (int cell = 0; cell < nnue::kCells; ++cell) {
-        if (board.stoneAt(cell) != 0) continue;
-        ++reachHistogram[0][board.blockReach(0, cell)];
-        ++reachHistogram[1][board.blockReach(1, cell)];
-    }
+    // placement of n.  Board already maintains the empty-cell histogram by
+    // blocking reach, so derive the prefix sums directly instead of scanning
+    // all 81 cells again.
     int L[2][10] = {};
     for (int s = 0; s < 2; ++s) {
         int running = 0;
         for (int n = 1; n <= 9; ++n) {
-            running += reachHistogram[s][n - 1];
+            running += board.emptyReachCount(s, n - 1);
             L[s][n] = running;
         }
     }
@@ -343,7 +338,8 @@ double probabilityScoreFromCross(const nnue::Board& board,
 // ---------------------------------------------------------------------- full --
 ProbEval evaluateRedCross(const nnue::Board& board,
                           const std::uint8_t crossMax[2][nnue::kCells],
-                          const EvalParams& params) {
+                          const EvalParams& params,
+                          const EvalBits* bits) {
     ProbEval out;
     // A terminal position is scored by the rules, never by the models.  In
     // particular the formation term must not make a lower-scoring terminal
@@ -373,7 +369,7 @@ ProbEval evaluateRedCross(const nnue::Board& board,
     default:
         out.probability = probabilityScoreFromCross(board, crossMax, params.q, nullptr);
         if (params.gamma != 0.0) {
-            const SynergyEval synergy = evaluateSynergy(board, crossMax);
+            const SynergyEval synergy = evaluateSynergy(board, crossMax, bits);
             out.synergy = synergy.j();
             out.synergyTerm = synergyWeight(params, board.ply()) * out.synergy;
         }
@@ -392,8 +388,9 @@ ProbEval evaluateRed(const nnue::Board& board, const EvalParams& params) {
 
 double evaluateStmCross(const nnue::Board& board,
                         const std::uint8_t crossMax[2][nnue::kCells],
-                        const EvalParams& params) {
-    const ProbEval value = evaluateRedCross(board, crossMax, params);
+                        const EvalParams& params,
+                        const EvalBits* bits) {
+    const ProbEval value = evaluateRedCross(board, crossMax, params, bits);
     return board.side() == 0 ? value.total : -value.total;
 }
 

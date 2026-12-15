@@ -32,6 +32,7 @@
 // accumulator that is never checked is a bug waiting for a quiet game.
 #pragma once
 
+#include "shuyi_prob/bits81.h"
 #include "shuyi_nnue/board.h"
 
 #include <array>
@@ -103,12 +104,24 @@ struct SynergyEval {
     double j() const { return red.value() - black.value(); }
 };
 
+// Incremental data the evaluator can reuse.  `empty` is the set of empty
+// cells, `stones[s][n]` the cells holding a stone of number n for side s, and
+// `coverage[s][t]` the cells whose cross has an own maximum >= t.  State keeps
+// this in sync with `crossMax` across play/undo.  It is only a cache: callers
+// may omit it and the evaluator recomputes the same masks.
+struct EvalBits {
+    Bits81 empty;
+    Bits81 stones[2][10];
+    Bits81 coverage[2][10];
+};
+
 // The strict high/low synergy of one position.  `crossMax` must be the same
 // incremental table the probability model uses; the overload without it
 // recomputes the table.  Both sides are evaluated in one pass.
 SynergyEval evaluateSynergy(const nnue::Board& board);
 SynergyEval evaluateSynergy(const nnue::Board& board,
-                            const std::uint8_t crossMax[2][nnue::kCells]);
+                            const std::uint8_t crossMax[2][nnue::kCells],
+                            const EvalBits* bits = nullptr);
 
 // J_side for tests and for callers that only need one side.
 SynergyBreakdown strictSynergy(const nnue::Board& board, int side);
@@ -127,13 +140,15 @@ ProbEval evaluateRed(const nnue::Board& board, const EvalParams& params);
 // is the one the search calls; evaluateRed() recomputes them first.
 ProbEval evaluateRedCross(const nnue::Board& board,
                           const std::uint8_t crossMax[2][nnue::kCells],
-                          const EvalParams& params);
+                          const EvalParams& params,
+                          const EvalBits* bits = nullptr);
 
 // Same value from the side to move's point of view.
 double evaluateStm(const nnue::Board& board, const EvalParams& params);
 double evaluateStmCross(const nnue::Board& board,
                         const std::uint8_t crossMax[2][nnue::kCells],
-                        const EvalParams& params);
+                        const EvalParams& params,
+                        const EvalBits* bits = nullptr);
 
 // Per-cell outcome probabilities from red's point of view.  E_i is
 // red[i] - black[i] and the neutral mass is 1 - red[i] - black[i].

@@ -16,67 +16,6 @@
 namespace shuyi::prob {
 namespace {
 
-constexpr std::uint64_t kHiMask = (1ULL << 17) - 1;
-
-struct Bits81 {
-    std::uint64_t lo = 0;
-    std::uint64_t hi = 0;
-
-    constexpr bool empty() const { return lo == 0 && hi == 0; }
-    constexpr bool test(int cell) const {
-        return cell < 64 ? ((lo >> cell) & 1ULL) != 0
-                         : ((hi >> (cell - 64)) & 1ULL) != 0;
-    }
-    constexpr void set(int cell) {
-        if (cell < 64) lo |= 1ULL << cell;
-        else hi |= 1ULL << (cell - 64);
-    }
-    constexpr void clear(int cell) {
-        if (cell < 64) lo &= ~(1ULL << cell);
-        else hi &= ~(1ULL << (cell - 64));
-    }
-    constexpr int first() const {
-        if (lo != 0) return __builtin_ctzll(lo);
-        return 64 + __builtin_ctzll(hi);
-    }
-};
-
-constexpr Bits81 operator|(Bits81 a, Bits81 b) { return {a.lo | b.lo, a.hi | b.hi}; }
-constexpr Bits81 operator&(Bits81 a, Bits81 b) { return {a.lo & b.lo, a.hi & b.hi}; }
-constexpr Bits81 operator~(Bits81 a) { return {~a.lo, (~a.hi) & kHiMask}; }
-constexpr Bits81 operator-(Bits81 a, Bits81 b) { return {a.lo & ~b.lo, a.hi & ~b.hi}; }
-
-constexpr Bits81 makeColumn(int x) {
-    Bits81 out;
-    for (int y = 0; y < 9; ++y) out.set(y * 9 + x);
-    return out;
-}
-inline constexpr Bits81 kCol0 = makeColumn(0);
-inline constexpr Bits81 kCol8 = makeColumn(8);
-
-// Index grows with x, then y: shifting by one is east/west, by nine is
-// south/north.  The source-column masks stop a file from wrapping into its
-// neighbour.
-constexpr Bits81 east(Bits81 a) {
-    const std::uint64_t lo = a.lo & ~kCol8.lo;
-    const std::uint64_t hi = a.hi & ~kCol8.hi;
-    return {(lo << 1), (hi << 1) | (lo >> 63)};
-}
-constexpr Bits81 west(Bits81 a) {
-    const std::uint64_t lo = a.lo & ~kCol0.lo;
-    const std::uint64_t hi = a.hi & ~kCol0.hi;
-    return {(lo >> 1) | (hi << 63), hi >> 1};
-}
-constexpr Bits81 south(Bits81 a) {
-    return {a.lo << 9, ((a.hi << 9) | (a.lo >> 55)) & kHiMask};
-}
-constexpr Bits81 north(Bits81 a) {
-    return {(a.lo >> 9) | (a.hi << 55), a.hi >> 9};
-}
-
-constexpr Bits81 adjacent(Bits81 a) { return east(a) | west(a) | south(a) | north(a); }
-constexpr Bits81 cross(Bits81 a) { return a | adjacent(a); }
-
 int sideOf(int stone) { return stone > 0 ? 0 : 1; }
 int digitOf(int stone) { return stone > 0 ? stone : -stone; }
 
@@ -92,14 +31,21 @@ struct Context {
 };
 
 Context buildContext(const std::int8_t* stones, const std::uint8_t remaining[2][10],
-                     const std::uint8_t crossMax[2][nnue::kCells]) {
+                     const std::uint8_t crossMax[2][nnue::kCells],
+                     const EvalBits* bits) {
     Context ctx;
-    for (int cell = 0; cell < nnue::kCells; ++cell) {
-        const int stone = stones[cell];
-        if (stone == 0) {
-            ctx.empty.set(cell);
-        } else {
-            ctx.stones[sideOf(stone)][digitOf(stone)].set(cell);
+    if (bits) {
+        ctx.empty = bits->empty;
+        for (int s = 0; s < 2; ++s)
+            for (int n = 1; n <= 9; ++n) ctx.stones[s][n] = bits->stones[s][n];
+    } else {
+        for (int cell = 0; cell < nnue::kCells; ++cell) {
+            const int stone = stones[cell];
+            if (stone == 0) {
+                ctx.empty.set(cell);
+            } else {
+                ctx.stones[sideOf(stone)][digitOf(stone)].set(cell);
+            }
         }
     }
     for (int s = 0; s < 2; ++s) {
@@ -113,13 +59,18 @@ Context buildContext(const std::int8_t* stones, const std::uint8_t remaining[2][
         ctx.maxEnemy[s] = m;
         if (m <= 1) continue;
 
-        // One pass builds both threshold sets: high coverage and the enemy's
-        // real legal cells.  crossMax already contains the maximum own stone
-        // in each cell's cross, so neither set needs a stone scan.
-        for (int cell = 0; cell < nnue::kCells; ++cell) {
-            const int influence = crossMax[s][cell];
-            if (influence >= 7) ctx.high[s].set(cell);
-            if (influence < m && ctx.empty.test(cell)) ctx.realLegal[s].set(cell);
+        // `coverage[s][t]` is Cov(s,t): the cells whose cross has an own
+        // maximum of at least t.  State maintains it incrementally, so the
+        // hot path can read High and the real legal set directly.
+        if (bits) {
+            ctx.high[s] = bits->coverage[s][7];
+            ctx.realLegal[s] = ctx.empty - bits->coverage[s][m];
+        } else {
+            for (int cell = 0; cell < nnue::kCells; ++cell) {
+                const int influence = crossMax[s][cell];
+                if (influence >= 7) ctx.high[s].set(cell);
+                if (influence < m && ctx.empty.test(cell)) ctx.realLegal[s].set(cell);
+            }
         }
         if (ctx.high[s].empty()) continue;
 
@@ -212,9 +163,10 @@ SynergyBreakdown evaluateSide(const std::int8_t* stones, const std::uint8_t rema
 }
 
 SynergyEval evaluateArrays(const std::int8_t* stones, const std::uint8_t remaining[2][10],
-                           const std::uint8_t crossMax[2][nnue::kCells]) {
+                           const std::uint8_t crossMax[2][nnue::kCells],
+                           const EvalBits* bits) {
     SynergyEval out;
-    const Context ctx = buildContext(stones, remaining, crossMax);
+    const Context ctx = buildContext(stones, remaining, crossMax, bits);
     out.red = evaluateSide(stones, remaining, ctx, 0, crossMax);
     out.black = evaluateSide(stones, remaining, ctx, 1, crossMax);
     return out;
@@ -237,12 +189,13 @@ double synergyWeight(const EvalParams& params, int ply) {
 }
 
 SynergyEval evaluateSynergy(const nnue::Board& board,
-                            const std::uint8_t crossMax[2][nnue::kCells]) {
+                            const std::uint8_t crossMax[2][nnue::kCells],
+                            const EvalBits* bits) {
     SynergyEval out;
     if (board.gameOver()) return out;  // terminal uses raw + A only
     std::uint8_t remaining[2][10] = {};
     boardCounts(board, remaining);
-    return evaluateArrays(board.stoneData(), remaining, crossMax);
+    return evaluateArrays(board.stoneData(), remaining, crossMax, bits);
 }
 
 SynergyEval evaluateSynergy(const nnue::Board& board) {
@@ -268,7 +221,7 @@ SynergyEval evaluateSynergyView(const PositionView& view) {
     }
     return evaluateArrays(view.stones.data(),
                           reinterpret_cast<const std::uint8_t(*)[10]>(view.remaining.data()),
-                          crossMax);
+                          crossMax, nullptr);
 }
 
 SynergyBreakdown strictSynergy(const nnue::Board& board, int side,
@@ -277,7 +230,7 @@ SynergyBreakdown strictSynergy(const nnue::Board& board, int side,
     if (board.gameOver()) return {};
     std::uint8_t remaining[2][10] = {};
     boardCounts(board, remaining);
-    const Context ctx = buildContext(board.stoneData(), remaining, crossMax);
+    const Context ctx = buildContext(board.stoneData(), remaining, crossMax, nullptr);
     return evaluateSide(board.stoneData(), remaining, ctx, side, crossMax);
 }
 

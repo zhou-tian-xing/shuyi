@@ -32,6 +32,7 @@ public:
     }
     const std::uint8_t (*crossMaxPtr() const)[nnue::kCells] { return crossMax_; }
     std::uint8_t symmetryMask() const { return symmetryMask_; }
+    const EvalBits& evalBits() const { return bits_; }
 
     // Plays (or, for the two pass-capable rule sets, passes) and updates the
     // incremental caches.  Returns false and leaves everything unchanged when
@@ -51,13 +52,16 @@ public:
     double fastOrderScore(std::uint16_t move, double lambda) const;
 
     double evaluate(const EvalParams& params) const {
-        return evaluateStmCross(board_, crossMax_, params);
+        return evaluateStmCross(board_, crossMax_, params, &bits_);
     }
     ProbEval evaluateRed(const EvalParams& params) const {
-        return evaluateRedCross(board_, crossMax_, params);
+        return evaluateRedCross(board_, crossMax_, params, &bits_);
     }
 
 private:
+    void changeCrossMax(int sideIndex, int cell, int value);
+    void rebuildBits();
+
     struct UndoRecord {
         std::uint16_t move = 0;
         std::uint8_t symmetryMask = 0;
@@ -67,6 +71,7 @@ private:
 
     nnue::Board board_;
     std::uint8_t crossMax_[2][nnue::kCells] = {};
+    EvalBits bits_;
     std::uint8_t symmetryMask_ = 0xFF;
     UndoRecord undo_[nnue::kMaxPly + 2] = {};
     int undos_ = 0;

@@ -243,3 +243,56 @@ TEST_CASE(test_raw_score_after_matches_a_played_move) {
         }
     }
 }
+
+TEST_CASE(test_incremental_eval_bits_and_legal_histogram) {
+    for (const State& state : samplePositions()) {
+        // Board's empty-cell histogram must agree with the from-scratch legal
+        // count table that the probability reference uses.
+        int legal[2][10] = {};
+        computeLegalCounts(state.board(), legal);
+        for (int s = 0; s < 2; ++s) {
+            int running = 0;
+            for (int n = 1; n <= 9; ++n) {
+                running += state.board().emptyReachCount(s, n - 1);
+                CHECK(running == legal[s][n]);
+            }
+        }
+
+        // The incremental masks are a cache of the board and cross maxima.  A
+        // mismatch here would make State::evaluate differ from the public
+        // evaluator, so compare both the masks and the resulting value.
+        EvalBits expected;
+        for (int cell = 0; cell < nnue::kCells; ++cell) {
+            const int stone = state.board().stoneAt(cell);
+            if (stone == 0) {
+                expected.empty.set(cell);
+            } else {
+                expected.stones[stone > 0 ? 0 : 1][stone > 0 ? stone : -stone].set(cell);
+            }
+        }
+        for (int side = 0; side < 2; ++side) {
+            for (int cell = 0; cell < nnue::kCells; ++cell) {
+                const int maximum = state.crossMax(side, cell);
+                for (int threshold = 1; threshold <= maximum; ++threshold)
+                    expected.coverage[side][threshold].set(cell);
+            }
+        }
+        const EvalBits& actual = state.evalBits();
+        CHECK(actual.empty.lo == expected.empty.lo && actual.empty.hi == expected.empty.hi);
+        for (int side = 0; side < 2; ++side) {
+            for (int n = 1; n <= 9; ++n) {
+                CHECK(actual.stones[side][n].lo == expected.stones[side][n].lo);
+                CHECK(actual.stones[side][n].hi == expected.stones[side][n].hi);
+                CHECK(actual.coverage[side][n].lo == expected.coverage[side][n].lo);
+                CHECK(actual.coverage[side][n].hi == expected.coverage[side][n].hi);
+            }
+        }
+        EvalParams params;
+        params.gamma = 6.0;
+        const ProbEval cached = state.evaluateRed(params);
+        const ProbEval fresh = evaluateRed(state.board(), params);
+        CHECK(std::fabs(cached.total - fresh.total) < 1e-12);
+        CHECK(std::fabs(cached.probability - fresh.probability) < 1e-12);
+        CHECK(std::fabs(cached.synergy - fresh.synergy) < 1e-12);
+    }
+}

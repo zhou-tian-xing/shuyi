@@ -89,6 +89,10 @@ public:
     int cellScore(int cell) const { return cellScore_[cell]; }
     int remaining(int sideIndex, int number) const { return remaining_[sideIndex][number]; }
     int blockReach(int sideIndex, int cell) const { return blockReach_[sideIndex][cell]; }
+    // Number of empty cells whose blockReach for `sideIndex` is `reach`.
+    int emptyReachCount(int sideIndex, int reach) const {
+        return hist_[sideIndex][reach];
+    }
     int maxAvail(int sideIndex) const { return maxAvail_[sideIndex]; }
     bool canPlaceAny(int sideIndex) const {
         if (emptyCount_ == 0) return false;

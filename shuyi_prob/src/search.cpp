@@ -113,10 +113,7 @@ double Searcher::terminalValue() const {
 }
 
 int Searcher::remainingPieces() const {
-    int total = 0;
-    for (int s = 0; s < 2; ++s)
-        for (int n = 1; n <= 9; ++n) total += state_.board().remaining(s, n);
-    return total;
+    return nnue::kTotalMoves - state_.board().stones();
 }
 
 void Searcher::checkClock() {
@@ -247,18 +244,10 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
                            (depth == 1 && limits_.fullWidthDepthOne);
     const int keep = fullWidth ? kept : std::min(kept, limits_.topK);
     const bool v4Order = usesV4Ordering(limits_) && ply < limits_.synergyOrderPlies;
-    orderMoves(frame.scored, kept, ttMove, nnue::kMoveNone,
-               limits_.order == OrderMode::ChildEval || v4Order);
-    std::partial_sort(frame.scored, frame.scored + keep, frame.scored + kept, scoreGreater);
 
     double best = -kInfinity;
     std::uint16_t bestMove = nnue::kMoveNone;
-    for (int i = 0; i < keep; ++i) {
-        const std::uint16_t move = frame.scored[i].move;
-        if (!state_.play(move)) continue;
-        const double value = -negamax(depth - 1, -beta, -alpha, ply + 1);
-        state_.undo();
-        if (stopped_) return 0.0;
+    const auto consider = [&](std::uint16_t move, double value) {
         if (value > best) {
             best = value;
             bestMove = move;
@@ -269,9 +258,56 @@ double Searcher::negamax(int depth, double alpha, double beta, int ply) {
             }
             if (value > alpha) alpha = value;
         }
-        if (alpha >= beta) {
-            ++stats_.cutoffs;
-            break;
+    };
+
+    // A transposition-table move is always tried first.  If it is good enough
+    // to cut off, the remaining moves never need to be scored: this is the
+    // same search order as before, without paying for child evaluations that
+    // the cutoff discards.
+    bool triedTtMove = false;
+    if (ttMove != nnue::kMoveNone) {
+        bool present = false;
+        for (int i = 0; i < kept; ++i) {
+            if (frame.scored[i].move == ttMove) {
+                present = true;
+                break;
+            }
+        }
+        if (present && state_.play(ttMove)) {
+            const double value = -negamax(depth - 1, -beta, -alpha, ply + 1);
+            state_.undo();
+            if (stopped_) return 0.0;
+            consider(ttMove, value);
+            triedTtMove = true;
+            if (alpha >= beta) {
+                ++stats_.cutoffs;
+                if (limits_.useTT) {
+                    int flag = 0;
+                    if (best <= alphaOriginal) flag = 2;
+                    else if (best >= betaOriginal) flag = 1;
+                    ttStore(key, best, depth, flag, bestMove);
+                }
+                return best;
+            }
+        }
+    }
+
+    if (!(triedTtMove && keep <= 1)) {
+        orderMoves(frame.scored, kept, ttMove, nnue::kMoveNone,
+                   limits_.order == OrderMode::ChildEval || v4Order);
+        std::partial_sort(frame.scored, frame.scored + keep, frame.scored + kept, scoreGreater);
+        for (int i = 0; i < keep; ++i) {
+            const std::uint16_t move = frame.scored[i].move;
+            if (triedTtMove && move == ttMove) continue;
+            if (!state_.play(move)) continue;
+            const double value = -negamax(depth - 1, -beta, -alpha, ply + 1);
+            state_.undo();
+            if (stopped_) return 0.0;
+            consider(move, value);
+            if (alpha >= beta) {
+                ++stats_.cutoffs;
+                break;
+            }
         }
     }
     if (bestMove == nnue::kMoveNone) return terminalValue();
