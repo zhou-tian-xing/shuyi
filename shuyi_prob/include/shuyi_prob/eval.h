@@ -81,6 +81,17 @@ struct EvalCorrections {
     }
 };
 
+// The tuned correction set of V5: V4's remaining-piece and formation terms
+// plus the five probability-territory corrections.
+inline constexpr EvalCorrections kV5Corrections{
+    true,   // withoutReplacement
+    true,   // lockCells
+    3.0,    // lockWeight w0
+    0.1,    // centerKappa
+    0.5,    // edgeBeta
+    0.1,    // crossEta
+};
+
 struct EvalParams {
     // Probability and the remaining-piece value are one term each; both are
     // exposed because the task asks for a parameter scan.

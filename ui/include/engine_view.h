@@ -48,7 +48,7 @@ struct EngineAnalysisView {
     std::string kind;
     std::string turn;
     std::string nn;
-    // The engine's own mode name (`v0`, `v4`, `v4e` for the traditional engine).
+    // The engine's own mode name (`v0`, `v4`, `v4e`, `v5` for the traditional engine).
     // Empty when the engine has no mode switch.
     std::string mode;
     Move best{};

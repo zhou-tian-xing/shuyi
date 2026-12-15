@@ -1,4 +1,4 @@
-# shuyi_prob — V4 概率领地 + 严格阵型协同的传统剪枝引擎
+# shuyi_prob — V5 概率领地修正 + 严格阵型协同的传统剪枝引擎
 
 这是一套**独立于主线**的数弈（Shuyi）CPU 引擎：Negamax + Alpha-Beta、迭代加深、
 Top-K 选择性宽度、棋盘对称性剪枝、可选置换表、可选的精确残局求解。
@@ -20,6 +20,14 @@ J_s=J_{\text{realized}}(s)+0.75\,J_{\text{potential}}(s).
 $$
 
 默认 $q=0.8$、$\lambda=0.55$、$\gamma=6.0$、$A=1.0$；$\gamma=0$ 时严格退化为 V0。V4-E 是独立配置，它把 $\gamma$ 按 $1-\operatorname{clamp}((t-14)/8,0,1)$ 随手数 $t$ 衰减到 0。严格协同只考虑高数字 7、8、9 对低数字 1、2、3 的、由不可逆封锁产生的额外稳定控制格；完整定义、公式里每个符号的解释和全部边界条件见 [`docs/MODES.zh-CN.md`](docs/MODES.zh-CN.md) 与 [`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.5 节。
+
+V5 保留 V4 的 $\lambda H$、$\gamma J$ 和 $A$，只把概率领地项替换为修正后的 $P_5$：
+
+$$
+E_5=P_5+\lambda H+\gamma J+A.
+$$
+
+$P_5$ 包含五项修正：同一数字的剩余棋子不放回抽样、永久锁定格及 $w_{\text{lock}}$、中心/拥挤折扣、高数字在 `b2/h2/b8/h8` 四个内缩角的几何先验、跨格相关性折扣。五项全部关闭时 $P_5=P$，V5 严格退化为 V4。引擎默认模式现在是 V5；V0、V4、V4-E 仍可显式选择，作为可复现基线。公式、符号定义、校准和实测见 [`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.8 节。
 
 它不链接 MCTS 引擎、神经网络推理或 UI；只复用仓库里已经用 `shuyi::Position`
 逐着法验证过的规则板（`shuyi_nnue/src/board.cpp`）和 `core` 的规则/计分。
@@ -48,8 +56,8 @@ cmake --build build -j 8
 
 | 可执行文件 | 用途 |
 | --- | --- |
-| `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e` |
-| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（48 个测试，71275 条断言） |
+| `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e,v5`，默认 `v5` |
+| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（49 个测试，71349 条断言） |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
 | `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
 | `prob_match` | 可复现的对抗测试（引擎 vs 引擎、引擎 vs 纯策略 argmax） |
@@ -70,11 +78,9 @@ cmake --build build -j 8
 # 置换表按阶段（剩余 5-12 子优先看）的收益；关闭精确求解以隔离普通搜索
 ./build/shuyi_prob/prob_bench --mode tt --positions 20 --depth 5 --exact-pieces 0
 
-# 实验性估值修正：对 V4 打开全部修正；v0/v4 别名本身保持基线
-./build/shuyi_prob/prob_match --red v4 --black probability --gamma 6 \
-  --no-replacement 1 --locks 1 --lock-weight 3 --center-kappa 0.1 \
-  --edge-beta 0.5 --cross-eta 0.1 --games 100 --depth 4 \
-  --exact-pieces 0 --seed 20261215
+# V5 对 V4，等时间 100 ms/步（V5 的默认修正已内置在 v5 别名里）
+./build/shuyi_prob/prob_match --red v5 --black v4 \
+  --games 40 --time-ms 100 --seed 20261215
 
 # 用随机合法补全校准概率模型（不进入搜索热路径）
 ./build/shuyi_prob/prob_bench --mode calibration --positions 30 --plies 32 \
@@ -98,20 +104,20 @@ cmake --build build -j 8
 
 ```bash
 cmake --build build/shuyi_prob --target shuyi_prob_engine
-# UI 的 引擎 → 传统引擎 → V0 / V4 / V4-E
+# UI 的 引擎 → 传统引擎 → V0 / V4 / V4-E / V5，默认 V5
 ```
 
 它只发布深度优先搜索真正有的东西：
 
 ```json
-{"engine":"shuyi_prob","mode":"v4","turn":"red","visits":1500,"nodes":1500,
+{"engine":"shuyi_prob","mode":"v5","turn":"red","visits":1500,"nodes":1500,
  "depth":4,"has_score":true,"score":1.636,"best":"b2:9","elapsed_ms":18,
  "pv":["b2:9","f4:1","g3:2","d3:1"]}
 ```
 
 没有 `winrate`、没有 `moves`、没有 `cells`。`capabilities` 明确写
 `display=search`，主 UI 因此显示“最优着法 / 主变 / 搜索量 / 层数 / 分值”的
-搜索面板，而不是空的 MCTS 面板；`modes=v0,v4,v4e` 让 UI 生成三个模式项，
+搜索面板，而不是空的 MCTS 面板；`modes=v0,v4,v4e,v5` 让 UI 生成四个模式项，默认 `mode=v5`，
 `stateless=1` 说明每次 `analyze` 都从头搜索，`visits` 是本次的节点上限
 （`0` = 不限，直到 `stop`）。不限量时它仍会逐层、并在搜索中约每 100 ms
 发布一次 `info`，所以窗口在停止前就能看到节点数、层数和主变在变；`stop`
@@ -126,13 +132,14 @@ python shuyi_prob/tests/prob_engine_smoke.py build/shuyi_prob/shuyi_prob_engine.
 `prob_match` 的 `--red` / `--black` 接受：
 
 ```
-v0 | v4 | v4e                                  # 三种配置
+v0 | v4 | v4e | v5                             # 四种配置；v5 是默认
 static | hand | matched | pure | probability   # V0 的估值对照
 policy                                        # 网络策略 argmax，一次前向/步
 random                                        # 均匀随机（基准）
 ```
 
-`probability` 默认也是 V4（`gamma=6`）；要跑 V0 请用 `v0` 或 `--gamma 0`。
+`probability` 默认仍是 V4 的 `gamma=6` 且不打开修正；要跑 V5 请用 `v5` 别名，
+要跑 V0 请用 `v0` 或 `--gamma 0`。
 `--gamma G`、`--early-only 0|1`、`--red-gamma G`、`--black-gamma G` 可分别覆盖；
 `--order-plies N` 控制 V4 精确排序的层数（默认 1，即只对根节点候选做完整 V4
 排序；更大的值更慢但排序更深）。
@@ -145,7 +152,7 @@ random                                        # 均匀随机（基准）
 ## 实测摘要
 
 全部来自本机实际运行；完整数字、命令和棋谱路径见
-[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 9 节。
+[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.8 节和第 9 节。
 
 - V4 对 b4c32 纯策略 argmax，300 ms/步，两个种子共 40 局：**38 胜 1 和 1 负，
   得分率 0.9625，平均净胜 +7.00**；V4 平均第 5.15 手使用第一枚 9（策略 argmax
@@ -166,11 +173,15 @@ random                                        # 均匀随机（基准）
   各阶段节点节省约 39%–46%；5–12 子范围中，9–12 子节点节省 40.1%，5–8 子
   38.9%（10 个局面/阶段）。5–8 子默认由精确求解器接管，其上下界置换表也把
   20 个局面中的求解数从 13 提到 14，精确节点减少约 15%。
-- 实验性估值修正（默认关闭，详见设计文档 3.8 节）：不放回抽样、永久锁定格
-  （含 $w_{\text{lock}}$ 扫描）、中心折扣、内缩四角的大数先验和跨格相关性折扣。
-  离线校准中不放回与适当的中心和跨格折扣降低逐格误差，模型锁定的格子在随机补全中
-  全部保持预期归属。固定深度 4、100 局组合修正对 V4 基准的两个种子得分率为
-  0.195 和 0.265；代价是完整估值约慢一倍，因此尚未设为默认。
+- V5（V4 + 五项概率领地修正，默认开启，详见设计文档 3.8 节）：不放回抽样、
+  永久锁定格（含 $w_{\text{lock}}$ 扫描）、中心折扣、内缩四角的大数先验和跨格
+  相关性折扣。离线校准中不放回与适当的中心和跨格折扣降低逐格误差，模型锁定的
+  格子在随机补全中全部保持预期归属。固定深度 4、100 局组合修正对 V4 基准的两个
+  种子得分率为 0.195 和 0.265。
+- V5 对 V4 的等时间对局：100 ms/步、40 局（seed 20261215）V5 为 **29 胜 3 和
+  8 负**，V4 得分率 0.2375；300 ms/步、20 局（seed 20261216）V5 为 **14 胜
+  1 和 5 负**，V4 得分率 0.2750。完整估值约慢一倍，但等时间仍明显提升，
+  因此 V5 成为引擎默认模式，V4 保留为可复现基线。
 
 ## 文档
 

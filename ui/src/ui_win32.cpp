@@ -122,6 +122,7 @@ constexpr int ID_SETTINGS = 5010;
 constexpr int ID_PROB_V0 = 5201;
 constexpr int ID_PROB_V4 = 5202;
 constexpr int ID_PROB_V4E = 5203;
+constexpr int ID_PROB_V5 = 5204;
 constexpr int ID_MODEL_RESCAN = 6090;
 constexpr int ID_MODEL_BASE = 6100;  // + model index
 constexpr int ID_MODEL_LIMIT = 6400; // exclusive upper bound, below nothing else
@@ -151,7 +152,7 @@ enum class EngineChoice { Off, Mcts, MctsNn, Prob };
 // The traditional engine's evaluation modes.  V0 is the original
 // P + 0.55H + A, V4 adds the strict formation term, V4-E tapers it early.
 // The names are the engine's own; the window only relays them.
-enum class ProbMode { V0, V4, V4E };
+enum class ProbMode { V0, V4, V4E, V5 };
 // A game is either against the engine or between two engines.  The difference is
 // not cosmetic: with nobody at the board the search's numbers are not advice, so
 // they stay on screen, and the moves come from two separate engine processes.
@@ -165,7 +166,7 @@ enum class SideBudget { Visits, TimeMs };
 struct SidePlan {
     EngineChoice choice = EngineChoice::MctsNn;
     std::string model;                 // .bin / .onnx path, empty for plain MCTS
-    ProbMode probMode = ProbMode::V4;  // used only when choice is Prob
+    ProbMode probMode = ProbMode::V5;  // used only when choice is Prob
     int visits = kDefaultVisits;
     int timeMs = 1000;
     SideBudget budget = SideBudget::Visits;
@@ -268,7 +269,7 @@ RECT g_chartOnScreen{};
 
 EngineClient g_engineClient;
 EngineChoice g_engineChoice = EngineChoice::Off;
-ProbMode g_probMode = ProbMode::V4;
+ProbMode g_probMode = ProbMode::V5;
 // The running engine advertises `display=search`: it is a depth-first search that
 // publishes best move, PV, nodes, depth and score, not an MCTS tree.  The window
 // then draws those numbers only -- no win rate, no margin, no candidate list and
@@ -283,7 +284,7 @@ struct AiEngine {
     EngineClient client;
     EngineChoice choice = EngineChoice::Off;
     std::string model;
-    ProbMode probMode = ProbMode::V4;
+    ProbMode probMode = ProbMode::V5;
     std::wstring path;
     bool ready = false;
     bool searchOnly = false;
@@ -891,6 +892,7 @@ const char* probModeName(ProbMode mode) {
     switch (mode) {
     case ProbMode::V0: return "v0";
     case ProbMode::V4E: return "v4e";
+    case ProbMode::V5: return "v5";
     case ProbMode::V4:
     default: return "v4";
     }
@@ -900,6 +902,7 @@ std::wstring probModeLabel(ProbMode mode) {
     switch (mode) {
     case ProbMode::V0: return L"V0";
     case ProbMode::V4E: return L"V4-E";
+    case ProbMode::V5: return L"V5";
     case ProbMode::V4:
     default: return L"V4";
     }
@@ -918,6 +921,10 @@ bool parseProbMode(const std::string& text, ProbMode& out) {
         out = ProbMode::V4E;
         return true;
     }
+    if (text == "v5") {
+        out = ProbMode::V5;
+        return true;
+    }
     return false;
 }
 
@@ -930,7 +937,7 @@ std::wstring fileNameOf(const std::string& path) {
 // What the record calls the machine on one side: the model it loaded, or the
 // model-free route's own name.  The human's side is 你, which is not a file.
 std::wstring engineSideName(EngineChoice choice, const std::string& model,
-                            ProbMode probMode = ProbMode::V4) {
+                            ProbMode probMode = ProbMode::V5) {
     if (choice == EngineChoice::Mcts) return L"MCTS";
     if (choice == EngineChoice::MctsNn) {
         if (model.empty()) return L"MCTS + 网络";
@@ -2307,7 +2314,7 @@ void stopAiEngines() {
         ai.ready = false;
         ai.choice = EngineChoice::Off;
         ai.model.clear();
-        ai.probMode = ProbMode::V4;
+        ai.probMode = ProbMode::V5;
         ai.path.clear();
         ai.searchOnly = false;
     }
@@ -2967,7 +2974,8 @@ void syncEngineChecks() {
         int probId = ID_PROB_V4;
         if (g_probMode == ProbMode::V0) probId = ID_PROB_V0;
         else if (g_probMode == ProbMode::V4E) probId = ID_PROB_V4E;
-        CheckMenuRadioItem(g_probMenu, ID_PROB_V0, ID_PROB_V4E, probId, MF_BYCOMMAND);
+        else if (g_probMode == ProbMode::V5) probId = ID_PROB_V5;
+        CheckMenuRadioItem(g_probMenu, ID_PROB_V0, ID_PROB_V5, probId, MF_BYCOMMAND);
     }
     syncModelChecks();
 }
@@ -4942,13 +4950,13 @@ bool g_gameAnalysisMode = true;
 SideBudget g_gameBudget = SideBudget::Visits;
 int g_gameTimeSec = 1;
 // Parallel to the combo box's entries: entry 0 is plain MCTS, then one per model.
-// One row of an engine combo box.  The traditional engine's modes are three
+// One row of an engine combo box.  The traditional engine's modes are four
 // separate rows because the mode is part of what the side is, not a submenu of
 // a running process.
 struct EngineMenuItem {
     EngineChoice choice = EngineChoice::Mcts;
     std::string model;
-    ProbMode probMode = ProbMode::V4;
+    ProbMode probMode = ProbMode::V5;
 };
 std::vector<EngineMenuItem> g_gameEngineItems;
 
@@ -5234,7 +5242,7 @@ void openGameDialog() {
     g_gameEngineItems.clear();
     SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
     g_gameEngineItems.push_back(EngineMenuItem{EngineChoice::Mcts, std::string(), ProbMode::V4});
-    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E};
+    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E, ProbMode::V5};
     for (ProbMode mode : probModes) {
         const std::wstring text = L"传统 · " + probModeLabel(mode);
         SendMessageW(g_gameEngineBox, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
@@ -5534,7 +5542,7 @@ void fillAiEngineBox(int side, const SidePlan& plan) {
     SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MCTS（无网络）"));
     g_aiEngineItems[side].push_back(
         EngineMenuItem{EngineChoice::Mcts, std::string(), ProbMode::V4});
-    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E};
+    const ProbMode probModes[] = {ProbMode::V0, ProbMode::V4, ProbMode::V4E, ProbMode::V5};
     for (ProbMode mode : probModes) {
         const std::wstring text = L"传统 · " + probModeLabel(mode);
         SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
@@ -6180,10 +6188,12 @@ void showGuide() {
     text += L"计分：单格分 = sgn(附近红子最大数字 − 附近黑子最大数字)，"
             L"“附近”指曼哈顿距离 ≤1 的格子（含该格自身）。\n";
     text += L"局面分 = 81 个格子分之和 + A值。局面分 >0 红胜，<0 黑胜，=0 平局。\n\n";
-    text += L"传统引擎（V0 / V4 / V4-E）\n\n";
-    text += L"· 引擎 → 传统引擎 的三个模式共用同一个程序 shuyi_prob_engine.exe：\n";
+    text += L"传统引擎（V0 / V4 / V4-E / V5）\n\n";
+    text += L"· 引擎 → 传统引擎 的四个模式共用同一个程序 shuyi_prob_engine.exe：\n";
     text += L"  V0 = P + 0.55H + A；V4 = V0 + 6J；V4-E = V4 的 J 项只在开局保留，"
             L"按 1 - clamp((手数-14)/8, 0, 1) 递减。J 是严格高低数字阵型的协同分。\n";
+    text += L"  V5 保留 V4 的 H/J/A 项，把概率领地 P 换成五项修正后的 P5：不放回抽样、"
+            L"锁定格、中心/拥挤折扣、内缩四角的大数先验和跨格相关性折扣；默认模式为 V5。\n";
     text += L"· 这是一个深度优先的 alpha-beta 搜索，不是 MCTS。它只发布：最优点、主变、"
             L"搜索量（节点）、搜索层数、分值、用时；没有胜率、没有目差、没有每个点的价值，"
             L"也没有候选列表。左侧面板因此只画这几项；棋盘只标最优点，棋谱行不画评估色块。"
@@ -6198,9 +6208,9 @@ void showGuide() {
             L"时间预算到点由窗口发 stop。它不保存搜索树（capabilities 里的 stateless=1），"
             L"所以自动分析不能靠“继续同一棵树”来扩展一个点，每个点都是一次独立搜索。\n";
     text += L"· 分值从行棋方看，已经包含 A值；A值仍然可用，改 A值会重建搜索。\n";
-    text += L"· 引擎菜单里的 V0 / V4 / V4-E 是单选，选中即启动或重启传统引擎；"
+    text += L"· 引擎菜单里的 V0 / V4 / V4-E / V5 是单选，选中即启动或重启传统引擎；"
             L"选 MCTS 会切回原来的 MCTS 引擎。传统引擎不会替换 MCTS，MCTS 也不会被它替换。\n";
-    text += L"· 新建人机对局和新建 AI 对局里，传统引擎的三种模式各是一行；"
+    text += L"· 新建人机对局和新建 AI 对局里，传统引擎的四种模式各是一行；"
             L"对局方式、每步预算、执红执黑都与 MCTS 相同。\n\n";
     text += L"操作\n\n";
     text += L"· 数字键 1–9：选择落子的数字（也可以点下方棋子）。\n";
@@ -6375,6 +6385,7 @@ void createMenuBar(HWND hwnd) {
     AppendMenuW(prob, MF_STRING, ID_PROB_V0, L"V0");
     AppendMenuW(prob, MF_STRING, ID_PROB_V4, L"V4");
     AppendMenuW(prob, MF_STRING, ID_PROB_V4E, L"V4-E");
+    AppendMenuW(prob, MF_STRING, ID_PROB_V5, L"V5");
     AppendMenuW(engine, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(prob), L"传统引擎(&P)");
     g_probMenuPosition = GetMenuItemCount(engine) - 1;
     AppendMenuW(engine, MF_SEPARATOR, 0, nullptr);
@@ -6628,6 +6639,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case ID_PROB_V0: setProbMode(ProbMode::V0); return 0;
         case ID_PROB_V4: setProbMode(ProbMode::V4); return 0;
         case ID_PROB_V4E: setProbMode(ProbMode::V4E); return 0;
+        case ID_PROB_V5: setProbMode(ProbMode::V5); return 0;
         case ID_ENGINE_PICK: pickEngineProgram(); return 0;
         case ID_ENGINE_AUTO: useAutoEngine(); return 0;
         case ID_ENGINE_INFO: showEngineInfo(); return 0;

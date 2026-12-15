@@ -131,6 +131,19 @@ bool parseSpec(const std::string& text, PlayerSpec& spec) {
         spec.synergyEarlyOnly = true;
         return true;
     }
+    if (text == "v5") {
+        spec.kind = PlayerKind::Probability;
+        spec.mode = EvalMode::Probability;
+        spec.gamma = 6.0;
+        spec.synergyEarlyOnly = false;
+        spec.withoutReplacement = kV5Corrections.withoutReplacement;
+        spec.lockCells = kV5Corrections.lockCells;
+        spec.lockWeight = kV5Corrections.lockWeight;
+        spec.centerKappa = kV5Corrections.centerKappa;
+        spec.edgeBeta = kV5Corrections.edgeBeta;
+        spec.crossEta = kV5Corrections.crossEta;
+        return true;
+    }
     EvalMode mode;
     if (parseEvalMode(text, mode)) {
         spec.kind = PlayerKind::Probability;
@@ -462,7 +475,7 @@ int main(int argc, char** argv) {
                               "           [--black-q Q] [--black-lambda L] [--black-gamma G] [--black-early 0|1]\n"
                               "           [--red-order M] [--black-order M] [--red-topk K] [--black-topk K]\n"
                               "           [--opening \"e5:5,a1:3\"] [--ruleset nopass] [--out FILE] [--quiet]\n"
-                              "SPEC = v0|v4|v4e|static|hand|matched|pure|probability|policy|random\n");
+                              "SPEC = v0|v4|v4e|v5|static|hand|matched|pure|probability|policy|random\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown option: %s\n", key.c_str());
@@ -506,7 +519,8 @@ int main(int argc, char** argv) {
         // inherit experimental correction flags.  Use the generic probability
         // spec when an experiment is intended.
         if (specName == "v0" || specName == "v4" || specName == "v4e" ||
-            specName == "v4-e" || spec.kind != PlayerKind::Probability)
+            specName == "v4-e" || specName == "v5" ||
+            spec.kind != PlayerKind::Probability)
             return;
         spec.withoutReplacement = options.withoutReplacement;
         spec.lockCells = options.lockCells;

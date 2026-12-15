@@ -23,7 +23,7 @@ struct EngineProbe {
     // publishes best move, PV, nodes, depth and score -- not an MCTS tree, so
     // the window must not draw win rates, candidate lists or a trend chart.
     std::string display;
-    // Traditional engine modes (`v0,v4,v4e`) and the active one.  Empty for an
+    // Traditional engine modes (`v0,v4,v4e,v5`) and the active one.  Empty for an
     // engine that has no mode switch.
     std::string modes;
     std::string mode;

@@ -45,12 +45,14 @@ struct Mode {
     EvalMode eval;
     double gamma;
     bool earlyOnly;
+    EvalCorrections corrections;
 };
 
 constexpr Mode kModes[] = {
-    {"v0", EvalMode::Probability, 0.0, false},
-    {"v4", EvalMode::Probability, 6.0, false},
-    {"v4e", EvalMode::Probability, 6.0, true},
+    {"v0", EvalMode::Probability, 0.0, false, EvalCorrections{}},
+    {"v4", EvalMode::Probability, 6.0, false, EvalCorrections{}},
+    {"v4e", EvalMode::Probability, 6.0, true, EvalCorrections{}},
+    {"v5", EvalMode::Probability, 6.0, false, kV5Corrections},
 };
 
 const Mode* findMode(const std::string& name) {
@@ -325,7 +327,7 @@ private:
         out << "engine=" << kEngineName << " proto=" << kProtocolVersion
             << " cuda=0 backend=cpu rulesets=classic,blocking,nopass visits=1 stream=1 json=1"
             << " report=1 model=0 a_input=0 ownership=0 display=search"
-            << " modes=v0,v4,v4e mode=" << mode_->name << " stateless=1";
+            << " modes=v0,v4,v4e,v5 mode=" << mode_->name << " stateless=1";
         respond(id, true, out.str());
     }
 
@@ -334,6 +336,7 @@ private:
         params_.mode = mode_->eval;
         params_.gamma = mode_->gamma;
         params_.synergyEarlyOnly = mode_->earlyOnly;
+        params_.corrections = mode_->corrections;
         params_.aValue = aValue_;
     }
 
@@ -548,7 +551,7 @@ private:
     State state_;
     Ruleset ruleset_ = kDefaultRuleset;
     EvalParams params_;
-    const Mode* mode_ = &kModes[1];
+    const Mode* mode_ = &kModes[3];
     double aValue_ = 1.0;
     int visits_ = 512;
     std::atomic<int> timeMs_{1000};

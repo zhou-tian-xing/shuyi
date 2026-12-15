@@ -73,7 +73,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `report` | `done visits=N` | the analysis the tree already holds for this position, published without a simulation; `visits=0` when it holds none |
 | `stop` | `stopped` | ends a running search; the tree is kept |
 | `set_engine <random\|mcts\|mcts_nn>` | the name | rebuilds the search, keeps the position |
-| `set_mode <name>` | the name | a mode of a traditional engine (`v0`, `v4`, `v4e` for `shuyi_prob`); unknown names are an error. Rebuilds the search, keeps the position |
+| `set_mode <name>` | the name | a mode of a traditional engine (`v0`, `v4`, `v4e`, `v5` for `shuyi_prob`); unknown names are an error. Rebuilds the search, keeps the position |
 | `set_backend <cpu\|cuda\|auto>` | the backend actually used | `cuda` fails on a CPU build |
 | `set_model <path>` | the path, plus `(no A input: v3 model)` when the file predates A conditioning | validated and rule-set checked before use |
 | `set_visits <n>` | `n` or `off` | default budget only; does not touch the tree |
@@ -165,7 +165,7 @@ cannot be read); a front end must keep whatever numbers it already had.
 | Field | Meaning |
 |---|---|
 | `engine` | `random`, `mcts`, `mcts_nn` or `shuyi_prob` |
-| `mode` | the traditional engine's own mode (`v0`, `v4`, `v4e`); absent for engines without one |
+| `mode` | the traditional engine's own mode (`v0`, `v4`, `v4e`, `v5`); absent for engines without one |
 | `turn` | side to move for this analysis (`red`/`black`); all values are from its point of view |
 | `backend` | which forward actually ran: `cpu` or `cuda` |
 | `nn` | network name, empty without one |

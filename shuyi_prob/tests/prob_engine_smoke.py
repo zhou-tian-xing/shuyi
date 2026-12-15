@@ -73,14 +73,15 @@ def main():
             "engine=shuyi_prob",
             "proto=2",
             "display=search",
-            "modes=v0,v4,v4e",
+            "modes=v0,v4,v4e,v5",
+            "mode=v5",
             "report=1",
             "visits=1",
             "stateless=1",
         ):
             check(key in caps, f"capabilities missing {key}: {caps}")
 
-        for mode in ("v0", "v4", "v4e"):
+        for mode in ("v0", "v4", "v4e", "v5"):
             check(engine.command(f"set_mode {mode}") == f"= {mode}", f"set_mode {mode}")
 
         ident = "7"

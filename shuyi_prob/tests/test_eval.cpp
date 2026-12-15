@@ -447,3 +447,24 @@ TEST_CASE(test_geometry_ranks_inset_corner_above_center_and_edge) {
     CHECK(b4 > b1);
     CHECK(b1 > a1);
 }
+
+TEST_CASE(test_v5_is_v4_plus_probability_corrections) {
+    REQUIRE(kV5Corrections.enabled());
+    EvalParams v4;
+    v4.gamma = 6.0;
+    EvalParams v5 = v4;
+    v5.corrections = kV5Corrections;
+    EvalParams v5WithoutCorrections = v5;
+    v5WithoutCorrections.corrections = EvalCorrections{};
+    bool sawDifference = false;
+    for (const State& state : samplePositions()) {
+        const ProbEval base = state.evaluateRed(v4);
+        const ProbEval corrected = state.evaluateRed(v5);
+        const ProbEval disabled = state.evaluateRed(v5WithoutCorrections);
+        CHECK(std::fabs(base.probability - disabled.probability) < 1e-12);
+        CHECK(std::fabs(base.synergyTerm - corrected.synergyTerm) < 1e-12);
+        if (std::fabs(corrected.probability - base.probability) > 1e-6)
+            sawDifference = true;
+    }
+    CHECK(sawDifference);
+}
