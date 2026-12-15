@@ -20,13 +20,17 @@ printf '\n最近完成的代\n'
 if [ -s "$RUN/generations.jsonl" ]; then tail -3 "$RUN/generations.jsonl"; fi
 printf '\n训练链进度\n'
 tail -5 "$RUN/oneway.log"
-current=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|training begins|trained:).*/\1/p' "$RUN/oneway.log" | tail -1)
+latest=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|self-play done|training begins|trained:|done;).*/\1 \2/p' "$RUN/oneway.log" | tail -1)
+current=${latest%% *}
 if [ -n "$current" ]; then
     for name in selfplay.log train.log arena_vs_parent.log; do
         path="$RUN/$current/$name"
         if [ -s "$path" ]; then
             printf '\n%s/%s\n' "$current" "$name"
             tail -2 "$path" | cut -c1-280
+        elif [ "$name" = selfplay.log ] && [ "$latest" = "$current self-play begins" ]; then
+            printf '\n%s/%s\n' "$current" "$name"
+            printf '自对弈已启动，等待首批对局完成后输出局数。\n'
         fi
     done
 fi
