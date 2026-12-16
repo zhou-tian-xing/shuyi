@@ -314,7 +314,16 @@ bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
     // Same run: the tree only grows, so a smaller snapshot is an older one -- a
     // proof excepted, which is exact however little it cost.
     if (fresh.proven != cached.proven) return fresh.proven;
+    // A partial win/loss proof still carries the visits it was found with.  The
+    // complete solver answer has visits == 0 because it simulated nothing; its
+    // smaller visit count is not an older snapshot, and it replaces the partial
+    // proof and all remaining network estimates in the same run.
+    if (analysisIsExact(fresh)) return true;
     return fresh.visits >= cached.visits;
+}
+
+bool analysisIsExact(const EngineAnalysisView& view) {
+    return view.valid && view.proven && view.visits == 0;
 }
 
 } // namespace shuyi

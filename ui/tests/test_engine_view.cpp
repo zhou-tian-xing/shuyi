@@ -263,6 +263,11 @@ void testAnalysisReplaces() {
     EngineAnalysisView provedCached = cached;
     provedCached.proven = true;
     check(!analysisReplaces(solved, 7, provedCached, 7), "a proof does not replace a larger proof");
+    EngineAnalysisView exact = solved;
+    exact.visits = 0;
+    check(analysisIsExact(exact), "the complete solver answer has no visits");
+    check(analysisReplaces(exact, 7, provedCached, 7),
+          "the complete exact answer replaces a larger partial proof");
 }
 
 // The ownership array is 81 numbers in the engine's own cell order, and a board

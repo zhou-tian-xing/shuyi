@@ -101,7 +101,10 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
 // only comparable inside one analysis run: a run is one search tree, and the tree
 // is gone once the board is rebuilt, so the next run begins again from zero.  A
 // snapshot that searched less is therefore stale only when it comes from the same
-// run; across runs the newer numbers are the ones the search actually has.
+// run; across runs the newer numbers are the ones the search actually has.  A
+// complete exact answer is different: it carries no visits, because the solver did
+// not simulate, and it must replace any partial proof the same run already showed.
+bool analysisIsExact(const EngineAnalysisView& view);
 bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
                       const EngineAnalysisView& cached, int cachedRun);
 

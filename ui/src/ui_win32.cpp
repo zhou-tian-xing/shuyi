@@ -958,7 +958,7 @@ std::wstring engineSideName(EngineChoice choice, const std::string& model,
 std::wstring analysisEffortText(const EngineAnalysisView& view, double rate) {
     // A solved position was not sampled: it has an answer and a node count, and a
     // rate would be a number about the clock, not about the search.
-    if (view.proven && view.visits == 0) {
+    if (analysisIsExact(view)) {
         return L"精确解算 · " + formatVisits(view.nodes) + L" 节点";
     }
     std::wstring text = formatVisits(view.visits) + L" 次";
@@ -1096,7 +1096,7 @@ void applyEngineAnalysis(int node, const std::string& payload, const std::string
     // A report is what the tree happens to hold, not new work: it must not replace
     // a deeper analysis the record already carries (from a file, or from a search
     // whose tree was rebuilt since).
-    if (g_snapshot && target.analysis.valid &&
+    if (g_snapshot && target.analysis.valid && !analysisIsExact(view) &&
         (target.analysis.proven || view.visits < target.analysis.visits)) {
         return;
     }
