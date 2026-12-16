@@ -3254,7 +3254,9 @@ std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
     if (rankedCells.empty()) return visible;
     // The list is ordered by attention now, so its first row is not necessarily
     // the highest number on the board: the colour ramp and the window below are
-    // relative to the best *evaluation*, which has to be searched for.
+    // relative to the best *evaluation*, which has to be searched for.  Solved
+    // points take the same visibility rule as the estimates; they are ranked in
+    // the list, not forced onto the board.
     double bestRate = 0.0;
     int mostVisits = 0;
     for (int index : rankedCells) {
@@ -3266,8 +3268,8 @@ std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
         const auto& info = analysis.cells[cellIndex];
         const bool topMark = rank < kMarkAlwaysShow;
         const double relative = info.winrate - bestRate;
-        if (!topMark && !info.proven && relative < -kMarkWinRateWindow) continue;
-        if (!topMark && !info.proven && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
+        if (!topMark && relative < -kMarkWinRateWindow) continue;
+        if (!topMark && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
             continue;
         }
         visible.push_back(cellIndex);
@@ -4150,31 +4152,14 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         line(dc, x, y, x + width, y, RGB(58, 66, 80));
         y += scale(8);
 
-        // 选点: one row per distinct move.  A solved move is a fact, so it is marked
-        // and never hidden by the visit floor.
+        // 选点: one row per distinct move.  Solved points are marked and take their
+        // place in the same order as the estimates (rankAnalysisCells).
         drawTextAt(dc, L"选点", x, y, scale(56), scale(18), g_fontSmall, kMuted,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += scale(20);
         if (analysis.valid && !rankedCells.empty()) {
             std::vector<int> rows = distinctSymmetricCells(rankedCells, analysis, g_position);
             int count = std::min<int>(5, static_cast<int>(rows.size()));
-            // A solved move is a fact, and a fact must not disappear because the
-            // ranking put it low: since a proof is a value and not a rank, a solved
-            // *loss* now sorts below the estimates.  The best solved row is pinned
-            // under the top ones, which is one row more than the ranking would show
-            // and one row less than nothing.  It is searched in the full ranking, not
-            // in the collapsed rows: an isometry can fold the one solved move into an
-            // estimate's row, and then the proof would be nowhere.
-            bool listedProven = false;
-            for (int i = 0; i < count; ++i) listedProven = listedProven || analysis.cells[rows[i]].proven;
-            if (!listedProven) {
-                for (int cell : rankedCells) {
-                    if (!analysis.cells[cell].proven) continue;
-                    rows.insert(rows.begin() + count, cell);
-                    ++count;
-                    break;
-                }
-            }
             for (int i = 0; i < count; ++i) {
                 const auto& info = analysis.cells[rows[i]];
                 const double value = info.winrate;

@@ -956,7 +956,7 @@ void testProgressiveExactEndgame() {
     auto engine = makeEngine(EngineKind::Mcts, options);  // no model needed
     SearchRequest request;
     request.visits = 0;
-    request.timeLimitMs = 3000;
+    request.timeLimitMs = 15000;
     const Analysis analysis = engine->search(late, request);
     CHECK(analysis.valid);
     CHECK(analysis.proven);
@@ -992,6 +992,67 @@ void testProgressiveExactEndgame() {
     CHECK(reported.proven && reported.hasScore);
     CHECK(reported.visits == 0);
     CHECK(reported.nodes == analysis.nodes);
+}
+
+// The progressive solver's first slice goes to the move the search has just
+// chosen, not to the first legal move in the list.  With a node budget equal to
+// that child's own solve, that point becomes exact while the rest stay estimates;
+// the solved point is then visible in the cell list with its exact margin.
+void testProgressiveStartsAtSearchChoice() {
+    Position late;
+    Move chosen{};
+    EndgameSolution childSolution;
+    bool found = false;
+    for (std::uint64_t seed = 1000; seed < 1100 && !found; ++seed) {
+        Position candidate = randomLate(4, seed, Ruleset::NoPass);
+        if (candidate.gameOver() || kTotalMoves - candidate.stones() != 4) continue;
+        EngineOptions base = optionsFor(88);
+        base.exactEndgamePlies = 0;
+        base.proofTopMoves = 0;
+        base.proofEveryVisits = 0;
+        auto baseEngine = makeEngine(EngineKind::Mcts, base);
+        SearchRequest one;
+        one.visits = 1;
+        one.timeLimitMs = 0;
+        const Analysis first = baseEngine->search(candidate, one);
+        if (!first.valid || !first.best.valid()) continue;
+        Position child = candidate;
+        if (!child.play(first.best)) continue;
+        const EndgameSolution solved = solveEndgame(child, base.aValue, 1000000, 0);
+        if (!solved.solved || solved.nodes >= 25000 || solved.score <= 0.0) continue;
+        late = candidate;
+        chosen = first.best;
+        childSolution = solved;
+        found = true;
+    }
+    CHECK(found);
+    if (!found) return;
+
+    EngineOptions options = optionsFor(88);
+    options.exactEndgameNodes = std::max<long long>(1, childSolution.nodes);
+    options.exactEndgameTimeMs = 0;
+    options.proofTopMoves = 0;
+    options.proofEveryVisits = 0;
+    auto engine = makeEngine(EngineKind::Mcts, options);
+    SearchRequest one;
+    one.visits = 64;
+    one.timeLimitMs = 0;
+    const Analysis analysis = engine->search(late, one);
+    CHECK(analysis.valid);
+    bool chosenProven = false;
+    bool allProven = true;
+    int cells = 0;
+    for (const CellAnalysis& info : analysis.cells) {
+        ++cells;
+        if (!info.proven) allProven = false;
+        if (info.cell != chosen.cell) continue;
+        chosenProven = info.proven && info.hasScore &&
+                       info.move == chosen &&
+                       std::fabs(info.averageScore + childSolution.score) < 1e-9;
+    }
+    CHECK(chosenProven);
+    CHECK(!allProven);   // the budget solved that point, not the whole position
+    CHECK(cells > 0);
 }
 
 // The exact answer is cached without the ownership map when the front end had
@@ -1676,6 +1737,7 @@ int runEngineTests() {    testEngineKinds();
     testExactEndgameAllRulesets();
     testEndgameSolverSplits();
     testProgressiveExactEndgame();
+    testProgressiveStartsAtSearchChoice();
     testSolvedOwnershipFromCache();
     testExactEndgameNeedsBudget();
     testSolverRespectsTheClock();

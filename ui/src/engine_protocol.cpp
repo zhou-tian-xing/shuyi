@@ -53,47 +53,67 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
             order.push_back(index);
         }
     }
-    // The same three tiers the engine's own candidate order uses (mcts.cpp,
-    // edgeTier): solved and at least as good as the best estimate; the estimates,
-    // by the visits the search spent; then solved moves that are worse than an
-    // estimate.  The tier comes from the position-wide best estimate, which is what
-    // keeps this a strict weak ordering -- a pairwise "value, except that two
-    // estimates compare by visits" has cycles.
-    double bestEstimate = -1.0;
+    // The same rule the engine uses (mcts.cpp, rankedRootPoints): solved and
+    // estimated points are two sequences, merged rather than compared pairwise.
+    //   * solved points: by exact win rate, then exact margin (a solved win is
+    //     first, and among wins the larger margin leads);
+    //   * estimates: by the visits the search spent, so its favourite is first
+    //     among the estimates;
+    //   * a solved point is inserted into the estimate order by its win rate.
+    // A pairwise "value, except that two estimates compare by visits" has cycles,
+    // and a sort given one is undefined; the merge keeps the order a total order.
+    std::vector<int> exactCells;
+    std::vector<int> estimateCells;
     for (int index : order) {
-        const CellAnalysisView& cell = view.cells[index];
-        if (!cell.proven) bestEstimate = std::max(bestEstimate, cell.winrate);
+        (view.cells[index].proven ? exactCells : estimateCells).push_back(index);
     }
-    const auto tier = [&](const CellAnalysisView& cell) {
-        if (!cell.proven) return 1;
-        return cell.winrate + 1e-9 >= bestEstimate ? 0 : 2;
-    };
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    std::stable_sort(exactCells.begin(), exactCells.end(), [&](int a, int b) {
         const CellAnalysisView& lhs = view.cells[a];
         const CellAnalysisView& rhs = view.cells[b];
-        const int lhsTier = tier(lhs);
-        const int rhsTier = tier(rhs);
-        if (lhsTier != rhsTier) return lhsTier < rhsTier;
-        if (lhsTier == 1) {
-            // Among estimates, the visit count -- that is the engine's own pick (the
-            // most visited root child), so the top row is the move the AI would make.
-            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
-            // Equal visits: the engine broke the tie by edge order, and `view.best`
-            // is that choice, so the representative goes first and the row and the
-            // move the AI plays cannot disagree.
-            if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
-            return lhs.winrate > rhs.winrate;
-        }
-        // Solved: the exact result decides, as it does in the search.  A solved move
-        // is not automatically first any more -- a solved loss is certain, not good,
-        // and it used to sit in row one with the header reading 0%.
-        if (lhs.winrate != rhs.winrate) return lhs.winrate > rhs.winrate;
+        if (std::fabs(lhs.winrate - rhs.winrate) > 1e-9) return lhs.winrate > rhs.winrate;
         if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
-        if (lhs.hasScore && lhs.averageScore != rhs.averageScore) {
+        if (lhs.hasScore && std::fabs(lhs.averageScore - rhs.averageScore) > 1e-9) {
             return lhs.averageScore > rhs.averageScore;
         }
+        if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
         return lhs.move == view.best && rhs.move != view.best;
     });
+    std::stable_sort(estimateCells.begin(), estimateCells.end(), [&](int a, int b) {
+        const CellAnalysisView& lhs = view.cells[a];
+        const CellAnalysisView& rhs = view.cells[b];
+        // Among estimates, the visit count -- that is the engine's own pick (the
+        // most visited root child), so the top row is the move the AI would make.
+        // Ranked by the confidence bound instead, a move the search had looked at
+        // a hundred visits less could sit above the one it spent the budget on:
+        // the list reported certainty rather than attention.
+        if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+        // Equal visits: the engine broke the tie by edge order, and `view.best`
+        // is that choice, so the representative goes first and the row and the
+        // move the AI plays cannot disagree.
+        if ((lhs.move == view.best) != (rhs.move == view.best)) return lhs.move == view.best;
+        return lhs.winrate > rhs.winrate;
+    });
+    std::vector<int> merged;
+    merged.reserve(order.size());
+    std::size_t solved = 0;
+    std::size_t estimated = 0;
+    while (solved < exactCells.size() || estimated < estimateCells.size()) {
+        if (estimated >= estimateCells.size()) {
+            merged.push_back(exactCells[solved++]);
+            continue;
+        }
+        if (solved >= exactCells.size()) {
+            merged.push_back(estimateCells[estimated++]);
+            continue;
+        }
+        if (view.cells[exactCells[solved]].winrate + 1e-9 >=
+            view.cells[estimateCells[estimated]].winrate) {
+            merged.push_back(exactCells[solved++]);
+        } else {
+            merged.push_back(estimateCells[estimated++]);
+        }
+    }
+    order.swap(merged);
     return order;
 }
 

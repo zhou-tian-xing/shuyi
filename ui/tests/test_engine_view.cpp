@@ -139,6 +139,21 @@ void testRankAnalysisCells() {
               losingOrder.back() == sq("b1"),
           "a solved loss ranks below every estimate that is better");
 
+    // A solved draw is inserted among the estimates by its win rate: after the
+    // solved win and before the first estimate with a lower rate.  Estimates keep
+    // their visit order relative to each other.
+    view.hasCell[sq("c4")] = true;
+    view.cells[sq("c4")].move = Move(sq("c4"), 2);
+    view.cells[sq("c4")].hasData = true;
+    view.cells[sq("c4")].proven = true;
+    view.cells[sq("c4")].hasScore = true;
+    view.cells[sq("c4")].winrate = 0.5;
+    view.cells[sq("c4")].averageScore = 0.0;
+    const auto drawOrder = rankAnalysisCells(view, position);
+    check(drawOrder == std::vector<int>{sq("d1"), sq("c4"), sq("c7"), sq("f5"), sq("a2"),
+                                        sq("b1")},
+          "a solved draw sits between estimates by win rate, not at the top or bottom");
+
     // A solved cell with no visits and no hasData flag is still a row: the endgame
     // solver answers without simulating anything.
     view.hasCell[sq("i9")] = true;
@@ -147,7 +162,7 @@ void testRankAnalysisCells() {
     view.cells[sq("i9")].proven = true;
     view.cells[sq("i9")].winrate = 1.0;
     const auto noDataOrder = rankAnalysisCells(view, position);
-    check(noDataOrder.size() == losingOrder.size() + 1 && noDataOrder[1] == sq("i9"),
+    check(noDataOrder.size() == drawOrder.size() + 1 && noDataOrder[1] == sq("i9"),
           "a proven cell without visits is still shown, and ranks with the solved moves");
 }
 

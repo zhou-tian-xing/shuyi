@@ -43,18 +43,48 @@ struct Edge {
     bool searchable = true;
 };
 
+// One legal root move while the progressive exact solve is running.  `score` is
+// from the root's side to move and includes the A value; `solved` means a full
+// minimax of that move's subtree finished, not merely that a win was proved
+// somewhere below it.
+struct RootMoveState {
+    Move move{};
+    bool solved = false;
+    double score = 0.0;
+};
+
+// A root move as a point in the panel's order.  Solved and estimated points are
+// kept as separate sequences and merged, so a solved point is placed among the
+// estimates by its win rate instead of being forced to the top or the bottom.
+struct RootPoint {
+    Move move{};
+    int state = -1;
+    int edge = -1;  // the representative tree edge carrying its numbers, if any
+    bool exact = false;
+    bool hasData = false;
+    bool hasScore = false;
+    double winrate = 0.5;
+    double score = 0.0;
+    int visits = 0;
+    double valueSum = 0.0;
+    float prior = 0.0f;
+};
+
 struct PathStep {
     int node = 0;
     int edge = 0;
     int child = 0;
 };
 
-// The exact root solve is progressive: small slices while the search runs, with a
-// persistent transposition table between them.  The duty cycle is what makes the
-// total longer than the old single 0.5 s block without making any one wait long:
-// over a 10 s analysis the solver may spend about 2 s, in slices of at most
-// 25 ms.  The per-request totals (endgame.time_ms / endgame.nodes) cap the whole
-// conversation and are deliberately much larger than one slice.
+// The exact root solve is progressive by root move: small slices while the search
+// runs, with a persistent transposition table between them.  It starts with the
+// current AI choice, publishes each solved point, and continues with the current
+// choice among the remaining moves until every legal root move is exact.  The
+// duty cycle is what makes the total longer than the old single 0.5 s block
+// without making any one wait long: over a 10 s analysis the solver may spend
+// about 2 s, in slices of at most 25 ms.  The per-request totals
+// (endgame.time_ms / endgame.nodes) cap the whole conversation and are deliberately
+// much larger than one slice.
 constexpr long long kEndgameSliceNodes = 25000;
 constexpr int kEndgameSliceTimeMs = 25;
 constexpr int kEndgameSliceIntervalMs = 50;
@@ -82,6 +112,8 @@ constexpr int kSolvedOwnershipTimeMs = 120;
 constexpr long long kSolvedLineNodes = 400000;
 constexpr int kSolvedLineTimeMs = 150;
 constexpr int kSolvedLinePlies = 8;
+
+enum class ExactSliceResult { None, Partial, Solved };
 
 class MctsEngine final : public Engine {
 public:
@@ -566,6 +598,7 @@ public:
             if (request.onUpdate) request.onUpdate(exact);
             return exact;
         }
+        ensureRoot(position);
 
         // The last few plies are a finite game, not a sampling problem.  Solving
         // them exactly makes the answer deterministic and complete: every legal
@@ -594,11 +627,11 @@ public:
             return true;
         };
 
-        const auto runExactSlice = [&](int timeCapMs) {
-            if (!exactGate || exactSolved_ || solverExhausted) return false;
+        const auto runExactSlice = [&](int timeCapMs) -> ExactSliceResult {
+            if (!exactGate || exactSolved_ || solverExhausted) return ExactSliceResult::None;
             if (!solverBudgetLeft()) {
                 solverExhausted = true;
-                return false;
+                return ExactSliceResult::None;
             }
             long long sliceNodes = kEndgameSliceNodes;
             if (options_.exactEndgameNodes > 0) {
@@ -611,39 +644,62 @@ public:
                     static_cast<double>(options_.exactEndgameTimeMs) - requestSolverMs;
                 sliceMs = std::min(sliceMs, std::max(1, static_cast<int>(std::ceil(left))));
             }
-            if (sliceNodes <= 0 || sliceMs <= 0) return false;
-            const auto sliceStarted = Clock::now();
-            const EndgameSolution solved =
-                endgameSolver_.solve(position, options_.aValue, sliceNodes, sliceMs);
-            requestSolverMs +=
-                std::chrono::duration<double, std::milli>(Clock::now() - sliceStarted).count();
-            requestSolverNodes += solved.nodes;
-            exactTotalNodes_ += solved.nodes;
-            if (solved.solved) {
-                exactSolution_ = solved;
-                exactCached_ = solvedAnalysis(position, solved, exactTotalNodes_);
-                exactSolved_ = true;
-                return true;
+            if (sliceNodes <= 0 || sliceMs <= 0) return ExactSliceResult::None;
+            prepareRootExactMoves(position);
+            syncRootMovesFromTree(position);
+            if (allRootMovesSolved()) {
+                if (assembleRootExact(position)) return ExactSliceResult::Solved;
+                return ExactSliceResult::None;
             }
-            return false;
+            const auto sliceStarted = Clock::now();
+            long long sliceUsedNodes = 0;
+            bool solvedAny = false;
+            while (sliceUsedNodes < sliceNodes) {
+                if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
+                if (options_.exactEndgameNodes > 0 &&
+                    requestSolverNodes >= options_.exactEndgameNodes) {
+                    break;
+                }
+                if (options_.exactEndgameTimeMs > 0 &&
+                    requestSolverMs >= static_cast<double>(options_.exactEndgameTimeMs)) {
+                    break;
+                }
+                const int target = nextRootExactTarget();
+                if (target < 0) break;
+                const long long usedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             Clock::now() - sliceStarted)
+                                             .count();
+                const int msLeft = static_cast<int>(sliceMs - usedMs);
+                if (msLeft <= 0) break;
+                long long nodesLeft = sliceNodes - sliceUsedNodes;
+                if (options_.exactEndgameNodes > 0) {
+                    nodesLeft = std::min(nodesLeft,
+                                         options_.exactEndgameNodes - requestSolverNodes);
+                }
+                if (nodesLeft <= 0) break;
+                Position child = position;
+                if (!child.play(rootMoves_[static_cast<std::size_t>(target)].move)) break;
+                const auto callStarted = Clock::now();
+                const EndgameSolution solved =
+                    endgameSolver_.solve(child, options_.aValue, nodesLeft, msLeft);
+                const double callMs =
+                    std::chrono::duration<double, std::milli>(Clock::now() - callStarted).count();
+                requestSolverMs += callMs;
+                requestSolverNodes += solved.nodes;
+                exactTotalNodes_ += solved.nodes;
+                sliceUsedNodes += solved.nodes;
+                if (!solved.solved) break;
+                applyRootSolved(position, rootMoves_[static_cast<std::size_t>(target)].move,
+                                -solved.score);
+                solvedAny = true;
+                if (allRootMovesSolved()) {
+                    if (assembleRootExact(position)) return ExactSliceResult::Solved;
+                    break;
+                }
+            }
+            return solvedAny ? ExactSliceResult::Partial : ExactSliceResult::None;
         };
 
-        // A first small slice keeps the old "easy endgame is exact at once"
-        // behaviour without turning it into a fixed long block.
-        if (exactGate && !(request.stop && request.stop->load(std::memory_order_relaxed))) {
-            int firstMs = kEndgameSliceTimeMs;
-            if (request.timeLimitMs > 0) {
-                firstMs = std::min(firstMs, std::max(1, request.timeLimitMs));
-            }
-            if (runExactSlice(firstMs)) {
-                Analysis exact = exactToPublish(position);
-                if (request.onUpdate) request.onUpdate(exact);
-                return exact;
-            }
-            lastSlice = Clock::now();
-        }
-
-        ensureRoot(position);
         // The budget is what the position should hold when the search is over,
         // not what this call may add: `analyze 1000` on a position that inherited
         // 300 visits from its parent spends 700, and the panel reads 1000 when it
@@ -653,6 +709,18 @@ public:
         // the return value.
         const int visitLimit = std::max(0, request.visits);
         if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) {
+            if (exactGate && !exactSolved_ && !solverExhausted && visits_[root_] > 0 &&
+                !(request.stop && request.stop->load(std::memory_order_relaxed))) {
+                int cap = kEndgameSliceTimeMs;
+                if (request.timeLimitMs > 0) {
+                    cap = std::min(cap, std::max(1, request.timeLimitMs));
+                }
+                if (runExactSlice(cap) == ExactSliceResult::Solved) {
+                    Analysis exact = exactToPublish(position);
+                    if (request.onUpdate) request.onUpdate(exact);
+                    return exact;
+                }
+            }
             Analysis held = snapshot(position);
             ensureOwnership(position);
             attachOwnership(held, position.key());
@@ -687,6 +755,7 @@ public:
                             ? options_.mctsRootWidth
                             : std::min(kRootOpeningWidth, rootCeiling);
         int simulated = 0;
+        bool exactSliceStarted = false;
         do {
             if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
             simulate(position);
@@ -697,6 +766,33 @@ public:
             widenRoot(static_cast<int>(visits_[root_]));
             if (options_.proofEveryVisits > 0 && simulated % options_.proofEveryVisits == 0) {
                 proveBestMoves(position);
+            }
+            // The current AI choice is the move the search has just spent its
+            // attention on, so the exact solver starts after the first simulation
+            // rather than guessing from an unvisited root.  The first slice is not
+            // delayed by the pacing interval: an easy endgame is still exact at
+            // once, while a hard one gets one bounded slice and then searches on.
+            if (exactGate && !exactSolved_ && !solverExhausted && !exactSliceStarted) {
+                exactSliceStarted = true;
+                int cap = kEndgameSliceTimeMs;
+                if (timeLimit > 0) {
+                    const long long used =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - started)
+                            .count();
+                    const int left = timeLimit - static_cast<int>(used);
+                    if (left > 0) cap = std::min(cap, left);
+                }
+                const ExactSliceResult outcome = runExactSlice(cap);
+                lastSlice = Clock::now();
+                if (outcome == ExactSliceResult::Solved) {
+                    Analysis exact = exactToPublish(position);
+                    if (request.onUpdate) request.onUpdate(exact);
+                    return exact;
+                }
+                if (outcome == ExactSliceResult::Partial && request.onUpdate) {
+                    request.onUpdate(snapshot(position));
+                }
             }
             // The position is solved with its exact margin: further visits cannot
             // change the result, so the rest of the budget stays unspent on
@@ -734,10 +830,14 @@ public:
                             const int left = timeLimit - static_cast<int>(used);
                             if (left > 0) cap = std::min(cap, left);
                         }
-                        if (runExactSlice(cap)) {
+                        const ExactSliceResult outcome = runExactSlice(cap);
+                        if (outcome == ExactSliceResult::Solved) {
                             Analysis exact = exactToPublish(position);
                             if (request.onUpdate) request.onUpdate(exact);
                             return exact;
+                        }
+                        if (outcome == ExactSliceResult::Partial && request.onUpdate) {
+                            request.onUpdate(snapshot(position));
                         }
                         lastSlice = Clock::now();
                     }
@@ -747,6 +847,14 @@ public:
 
         ensureOwnership(position);
         proveBestMoves(position, true);
+        if (exactGate && !exactSolved_ && rootMovesPrepared_) {
+            syncRootMovesFromTree(position);
+            if (allRootMovesSolved() && assembleRootExact(position)) {
+                Analysis exact = exactToPublish(position);
+                if (request.onUpdate) request.onUpdate(exact);
+                return exact;
+            }
+        }
         Analysis analysis = snapshot(position);
         if (request.onUpdate) request.onUpdate(analysis);
         return analysis;
@@ -763,6 +871,11 @@ private:
     Analysis exactCached_{};
     EndgameSolution exactSolution_{};
     long long exactTotalNodes_ = 0;
+    // The root moves the progressive solve is working through.  This list is all
+    // legal moves, independent of which of them the search tree has opened (a root
+    // carried in from its parent can hold only a subset).
+    std::vector<RootMoveState> rootMoves_;
+    bool rootMovesPrepared_ = false;
 
     void clearExactRoot() {
         exactRootValid_ = false;
@@ -771,6 +884,8 @@ private:
         exactCached_ = Analysis{};
         exactSolution_ = EndgameSolution{};
         exactTotalNodes_ = 0;
+        rootMoves_.clear();
+        rootMovesPrepared_ = false;
     }
 
     void beginExactRoot(const Position& position) {
@@ -778,6 +893,283 @@ private:
         clearExactRoot();
         exactRootValid_ = true;
         exactRootKey_ = position.key();
+    }
+
+    bool sameMoveBySymmetry(const Position& position, Move a, Move b) const {
+        if (a.number != b.number) return false;
+        if (isPass(a) || isPass(b)) return isPass(a) && isPass(b);
+        if (a.cell == b.cell) return true;
+        const std::uint8_t mask = position.symmetryMask();
+        for (int symmetry = 1; symmetry < Position::kSymmetryCount; ++symmetry) {
+            if (((mask >> symmetry) & 1u) == 0u) continue;
+            if (Position::transformCell(a.cell, symmetry) == b.cell) return true;
+        }
+        return false;
+    }
+
+    // The tree edge answering for `move`, including its mirror image.  Pass has no
+    // square, so it is matched by kind instead.  `image` is the symmetry that maps
+    // the chosen edge's cell onto this move's cell.
+    int rootEdgeForMove(Move move, int* image = nullptr) const {
+        if (image) *image = 0;
+        if (isPass(move)) {
+            int chosen = -1;
+            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+                const int e = firstEdge_[root_] + i;
+                const Edge& edge = edges_[e];
+                if (!isPass(edge.move)) continue;
+                if (chosen < 0) {
+                    chosen = e;
+                    continue;
+                }
+                const Edge& owner = edges_[edge.representative];
+                const Edge& incumbent = edges_[edges_[chosen].representative];
+                if (owner.visits > incumbent.visits ||
+                    (owner.visits == incumbent.visits && edge.prior > edges_[chosen].prior)) {
+                    chosen = e;
+                }
+            }
+            return chosen;
+        }
+        return rootEdgeForCell(move.cell, static_cast<int>(move.number), image);
+    }
+
+    bool markRootMoveSolved(const Position& position, Move move, double score) {
+        bool changed = false;
+        for (RootMoveState& state : rootMoves_) {
+            if (state.solved) continue;
+            if (!sameMoveBySymmetry(position, state.move, move)) continue;
+            state.solved = true;
+            state.score = score;
+            changed = true;
+        }
+        return changed;
+    }
+
+    void syncRootMovesFromTree(const Position& position) {
+        if (!rootMovesPrepared_) return;
+        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+            const int e = firstEdge_[root_] + i;
+            const Edge& edge = edges_[e];
+            if (edge.representative != e || edge.child < 0) continue;
+            if (provenValue_[edge.child] < 0.0 || scoreExact_[edge.child] == 0) continue;
+            markRootMoveSolved(position, edge.move, -provenScore_[edge.child]);
+        }
+    }
+
+    void prepareRootExactMoves(const Position& position) {
+        if (rootMovesPrepared_) return;
+        rootMoves_.clear();
+        for (const Move& move : position.searchMoves()) {
+            rootMoves_.push_back(RootMoveState{move, false, 0.0});
+        }
+        rootMovesPrepared_ = true;
+        syncRootMovesFromTree(position);
+    }
+
+    bool allRootMovesSolved() const {
+        if (rootMoves_.empty()) return false;
+        for (const RootMoveState& state : rootMoves_) {
+            if (!state.solved) return false;
+        }
+        return true;
+    }
+
+    // A root move as a point in the panel's order.  A solved move reads its exact
+    // win rate and margin; an estimate reads the edge that carries its search
+    // numbers (mirrored, if that is the edge this move shares).
+    std::vector<RootPoint> rootPointInfos() const {
+        std::vector<RootPoint> points;
+        points.reserve(rootMoves_.size());
+        for (int i = 0; i < static_cast<int>(rootMoves_.size()); ++i) {
+            const RootMoveState& state = rootMoves_[static_cast<std::size_t>(i)];
+            RootPoint point;
+            point.move = state.move;
+            point.state = i;
+            const int chosen = rootEdgeForMove(state.move);
+            if (chosen >= 0) {
+                const int ownerIndex = edges_[chosen].representative;
+                const Edge& owner = edges_[ownerIndex];
+                point.edge = ownerIndex;
+                point.visits = static_cast<int>(owner.visits);
+                point.valueSum = owner.valueSum;
+                point.prior = owner.prior;
+                if (!state.solved && owner.child >= 0 &&
+                    provenValue_[owner.child] >= 0.0) {
+                    point.exact = true;
+                    point.hasData = true;
+                    point.winrate = 1.0 - provenValue_[owner.child];
+                    if (scoreExact_[owner.child]) {
+                        point.hasScore = true;
+                        point.score = -provenScore_[owner.child];
+                    } else {
+                        const double sampled = edgeSampledScore(owner);
+                        if (std::isfinite(sampled)) {
+                            point.hasScore = true;
+                            point.score = sampled;
+                        }
+                    }
+                } else if (!state.solved && owner.visits > 0) {
+                    point.winrate = edgeValue(owner);
+                    point.hasScore = edgeHasScore(owner);
+                    point.score = point.hasScore ? edgeScore(owner) : 0.0;
+                    point.hasData = true;
+                }
+            }
+            if (state.solved) {
+                point.exact = true;
+                point.hasData = true;
+                point.hasScore = true;
+                point.score = state.score;
+                point.winrate =
+                    state.score > 0.0 ? 1.0 : (state.score < 0.0 ? 0.0 : 0.5);
+            }
+            points.push_back(point);
+        }
+        return points;
+    }
+
+    std::vector<int> rankedRootPoints(const std::vector<RootPoint>& points) const {
+        std::vector<int> exact;
+        std::vector<int> estimates;
+        for (int i = 0; i < static_cast<int>(points.size()); ++i) {
+            (points[static_cast<std::size_t>(i)].exact ? exact : estimates).push_back(i);
+        }
+        std::stable_sort(exact.begin(), exact.end(), [&](int a, int b) {
+            const RootPoint& lhs = points[static_cast<std::size_t>(a)];
+            const RootPoint& rhs = points[static_cast<std::size_t>(b)];
+            if (std::fabs(lhs.winrate - rhs.winrate) > 1e-9) {
+                return lhs.winrate > rhs.winrate;
+            }
+            if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
+            if (lhs.hasScore && std::fabs(lhs.score - rhs.score) > 1e-9) {
+                return lhs.score > rhs.score;
+            }
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            return lhs.prior > rhs.prior;
+        });
+        std::stable_sort(estimates.begin(), estimates.end(), [&](int a, int b) {
+            const RootPoint& lhs = points[static_cast<std::size_t>(a)];
+            const RootPoint& rhs = points[static_cast<std::size_t>(b)];
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            if (std::fabs(lhs.valueSum - rhs.valueSum) > 1e-12) {
+                return lhs.valueSum > rhs.valueSum;
+            }
+            return lhs.prior > rhs.prior;
+        });
+        std::vector<int> order;
+        order.reserve(points.size());
+        std::size_t solved = 0;
+        std::size_t estimated = 0;
+        while (solved < exact.size() || estimated < estimates.size()) {
+            if (estimated >= estimates.size()) {
+                order.push_back(exact[solved++]);
+                continue;
+            }
+            if (solved >= exact.size()) {
+                order.push_back(estimates[estimated++]);
+                continue;
+            }
+            if (points[static_cast<std::size_t>(exact[solved])].winrate + 1e-9 >=
+                points[static_cast<std::size_t>(estimates[estimated])].winrate) {
+                order.push_back(exact[solved++]);
+            } else {
+                order.push_back(estimates[estimated++]);
+            }
+        }
+        return order;
+    }
+
+    int nextRootExactTarget() const {
+        const std::vector<RootPoint> points = rootPointInfos();
+        const std::vector<int> order = rankedRootPoints(points);
+        for (int index : order) {
+            const int state = points[static_cast<std::size_t>(index)].state;
+            if (state >= 0 && !rootMoves_[static_cast<std::size_t>(state)].solved) {
+                return state;
+            }
+        }
+        return -1;
+    }
+
+    // Mark a root move's tree edge as solved (so visits stop there) and record the
+    // result for every legal move in its symmetry orbit.  The tree edge can be
+    // absent when the root was carried in as a pruned subtree; the move is still
+    // recorded and shown.
+    void applyRootSolved(const Position& position, Move move, double score) {
+        markRootMoveSolved(position, move, score);
+        const int chosen = rootEdgeForMove(move);
+        if (chosen >= 0) {
+            const int ownerIndex = edges_[chosen].representative;
+            Edge& owner = edges_[ownerIndex];
+            const bool already =
+                owner.child >= 0 && provenValue_[owner.child] >= 0.0 &&
+                scoreExact_[owner.child] != 0;
+            if (!already) {
+                int node = owner.child;
+                if (node < 0) {
+                    Position child = position;
+                    if (child.play(owner.move)) {
+                        node = newNode(root_, owner.move, child.gameOver());
+                        owner.child = node;
+                    }
+                }
+                if (node >= 0) {
+                    const double childScore = -score;
+                    provenValue_[node] =
+                        childScore > 0.0 ? 1.0 : (childScore < 0.0 ? 0.0 : 0.5);
+                    provenScore_[node] = childScore;
+                    scoreExact_[node] = 1;
+                    complete_[node] = 1;
+                }
+            }
+        }
+        updateProof(root_);
+        // A solved winning move makes the position a forced win even when the
+        // carried-in tree never opened that edge.  The margin can still improve
+        // with another winning move, so it stays provisional until all root moves
+        // are solved.
+        if (score > 0.0) {
+            if (provenValue_[root_] < 0.0) {
+                provenValue_[root_] = 1.0;
+                provenScore_[root_] = score;
+                scoreExact_[root_] = 0;
+            } else if (provenValue_[root_] > 0.0 + 1e-9 && scoreExact_[root_] == 0 &&
+                       score > provenScore_[root_]) {
+                provenScore_[root_] = score;
+            }
+        }
+    }
+
+    bool assembleRootExact(const Position& position) {
+        if (!allRootMovesSolved()) return false;
+        EndgameSolution solution;
+        solution.solved = true;
+        solution.nodes = exactTotalNodes_;
+        double best = -std::numeric_limits<double>::infinity();
+        Move bestMove{};
+        solution.moves.reserve(rootMoves_.size());
+        for (const RootMoveState& state : rootMoves_) {
+            solution.moves.push_back(EndgameMove{state.move, state.score});
+            if (state.score > best) {
+                best = state.score;
+                bestMove = state.move;
+            }
+        }
+        if (solution.moves.empty()) return false;
+        solution.score = best;
+        solution.best = bestMove;
+        std::stable_sort(solution.moves.begin(), solution.moves.end(),
+                         [](const EndgameMove& a, const EndgameMove& b) {
+                             return a.score > b.score;
+                         });
+        exactSolution_ = solution;
+        exactCached_ = solvedAnalysis(position, solution, exactTotalNodes_);
+        exactSolved_ = true;
+        provenValue_[root_] = best > 0.0 ? 1.0 : (best < 0.0 ? 0.0 : 0.5);
+        provenScore_[root_] = best;
+        scoreExact_[root_] = 1;
+        return true;
     }
 
     // How many adaptive proof passes have run for this tree; the per-move budget
@@ -1562,26 +1954,22 @@ private:
     // what a duplicate cell's line needs: its subtree was searched on the
     // representative's position, mirrored.
     //
-    // Each step takes the move a front end would put first: a solved one outranks
-    // every estimate, and among estimates the most visited -- the rule the panel's
-    // 选点 list now uses and the engine's own pick has always used.  Following the
-    // confidence bound instead drew a line whose first move was sometimes not the
-    // move the panel called best, which is the one thing a preview must not do.
+    // Each step takes the move a front end would put first (rankedEdges): a solved
+    // win is first, solved moves are ordered by their exact margin, and estimates
+    // keep the visits they spent.  A solved move is inserted into the estimate
+    // order by its win rate.  Following the confidence bound instead drew a line
+    // whose first move was sometimes not the move the panel called best, which is
+    // the one thing a preview must not do.
     std::string pvFrom(int node, int symmetry) const {
         if (nodesEmpty() || node < 0 || edgeCount_[node] == 0) return {};
         std::string pv;
         for (int depth = 0; depth < 8; ++depth) {
-            // The same rule as the move list and as `best` (edgeOutranks): the line a
+            // The same rule as the move list and as `best` (rankedEdges): the line a
             // preview draws has to start with the move the panel calls best, and a
             // solved loss is not it.
-            const double bestEstimate = bestEstimateValueAt(node);
-            int best = -1;
-            for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
-                const int e = firstEdge_[node] + i;
-                if (edges_[e].child < 0) continue;
-                if (best < 0 || edgeOutranks(e, best, bestEstimate)) best = e;
-            }
-            if (best < 0) break;
+            const std::vector<int> order = rankedEdges(node, false);
+            if (order.empty()) break;
+            const int best = order.front();
             if (!pv.empty()) pv += ",";
             const Move move = edges_[best].move;
             const int cell = symmetry == 0 ? move.cell : Position::transformCell(move.cell, symmetry);
@@ -1624,70 +2012,74 @@ private:
         if (edgeProven(edge)) return edgeScoreExact(edge) ? -provenScore_[edge.child] : 0.0;
         return edge.scoreVisits ? edge.scoreSum / static_cast<double>(edge.scoreVisits) : 0.0;
     }
-    // Ranking value for the experimental score search: points for the side to
-    // move at the parent.  A proven exact margin outranks a sample; an estimated
-    // margin is the visit average.  For the normal search this is the win rate.
-    double edgeSearchValue(const Edge& edge) const {
-        if (!scoreSearch()) return edgeValue(edge);
-        if (edgeProven(edge)) {
-            if (edgeScoreExact(edge)) return edgeScore(edge);
-            const double sampled = edgeSampledScore(edge);
-            return std::isfinite(sampled) ? sampled : edgeScore(edge);
-        }
-        return edge.scoreVisits ? edge.scoreSum / static_cast<double>(edge.scoreVisits)
-                                : -std::numeric_limits<double>::infinity();
-    }
-
-    // Where a root move belongs in the list, and which move the position plays:
-    // one question, two users.  Three tiers, because "a proof outranks an estimate"
-    // was too blunt in both directions ("a proof is not a rank"):
+    // Where a move belongs in the list, and which move the position plays: one
+    // question, two users.
     //
-    //   0  solved, and at least as good as the best estimate -- on top, by value
-    //   1  an estimate -- the search's own rule, the visits it spent, so the first
-    //      row of the list is the move the engine would actually make
-    //   2  solved, and worse than the best estimate -- below the estimates
+    //   * solved moves: exact win rate first, and the exact margin breaks a tie
+    //     between them (so a solved win is first, and among wins the larger margin
+    //     leads);
+    //   * estimates: the visits the search spent, so its favourite stays above the
+    //     other estimates;
+    //   * a solved move is inserted into the estimate order by its win rate: merge
+    //     takes the solved point while its rate is at least the next estimate's,
+    //     and otherwise takes that estimate; estimates keep their visit order.
     //
-    // The tier is computed once from the position-wide best estimate, so the
-    // comparison stays a strict weak ordering (a pairwise "value, except that two
-    // estimates compare by visits" has cycles, and a sort given one is undefined).
-    // What this buys: a solved win (1.0) is still first, a solved draw lands where a
-    // 0.5 belongs, and a solved *loss* sinks instead of being row one with the
-    // header reading 0%.
-    int edgeTier(const Edge& edge, double bestEstimate) const {
-        if (!edgeProven(edge)) return 1;
-        return edgeSearchValue(edge) + 1e-9 >= bestEstimate ? 0 : 2;
-    }
-    bool edgeOutranks(int a, int b, double bestEstimate) const {
-        const Edge& lhs = edges_[a];
-        const Edge& rhs = edges_[b];
-        const int lhsTier = edgeTier(lhs, bestEstimate);
-        const int rhsTier = edgeTier(rhs, bestEstimate);
-        if (lhsTier != rhsTier) return lhsTier < rhsTier;
-        if (lhsTier == 1) {
-            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
-            return lhs.valueSum > rhs.valueSum;
-        }
-        // Solved: the exact value decides, then the margin, then what was sampled.
-        const double lhsValue = edgeSearchValue(lhs);
-        const double rhsValue = edgeSearchValue(rhs);
-        if (std::fabs(lhsValue - rhsValue) > 1e-9) return lhsValue > rhsValue;
-        if (std::fabs(edgeScore(lhs) - edgeScore(rhs)) > 1e-9) {
-            return edgeScore(lhs) > edgeScore(rhs);
-        }
-        return lhs.visits > rhs.visits;
-    }
-    // The best estimate among a node's children, or -1 when every child is solved:
-    // the line the tiers are drawn against.  `snapshot` uses it on the root.
-    double bestEstimateValueAt(int node) const {
-        double best = -1.0;
+    // The two sequences are sorted by different keys, so they are merged instead of
+    // compared pairwise: a pairwise "value, except that two estimates compare by
+    // visits" has cycles, and a sort given one is undefined.
+    std::vector<int> rankedEdges(int node, bool includeUnopened) const {
+        std::vector<int> exact;
+        std::vector<int> estimates;
         for (int i = 0; i < static_cast<int>(edgeCount_[node]); ++i) {
-            const Edge& edge = edges_[firstEdge_[node] + i];
-            if (edge.child < 0 || edgeProven(edge)) continue;
-            best = std::max(best, edgeSearchValue(edge));
+            const int e = firstEdge_[node] + i;
+            const Edge& edge = edges_[e];
+            if (edge.representative != e) continue;
+            if (edge.child < 0 && !includeUnopened) continue;
+            (edgeProven(edge) ? exact : estimates).push_back(e);
         }
-        return best;
+        std::stable_sort(exact.begin(), exact.end(), [&](int a, int b) {
+            const Edge& lhs = edges_[a];
+            const Edge& rhs = edges_[b];
+            const double lhsRate = edgeValue(lhs);
+            const double rhsRate = edgeValue(rhs);
+            if (std::fabs(lhsRate - rhsRate) > 1e-9) return lhsRate > rhsRate;
+            const double lhsScore = edgeScore(lhs);
+            const double rhsScore = edgeScore(rhs);
+            if (std::fabs(lhsScore - rhsScore) > 1e-9) return lhsScore > rhsScore;
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            return lhs.prior > rhs.prior;
+        });
+        std::stable_sort(estimates.begin(), estimates.end(), [&](int a, int b) {
+            const Edge& lhs = edges_[a];
+            const Edge& rhs = edges_[b];
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            if (std::fabs(lhs.valueSum - rhs.valueSum) > 1e-12) {
+                return lhs.valueSum > rhs.valueSum;
+            }
+            return lhs.prior > rhs.prior;
+        });
+        std::vector<int> order;
+        order.reserve(exact.size() + estimates.size());
+        std::size_t solved = 0;
+        std::size_t estimated = 0;
+        while (solved < exact.size() || estimated < estimates.size()) {
+            if (estimated >= estimates.size()) {
+                order.push_back(exact[solved++]);
+                continue;
+            }
+            if (solved >= exact.size()) {
+                order.push_back(estimates[estimated++]);
+                continue;
+            }
+            if (edgeValue(edges_[exact[solved]]) + 1e-9 >=
+                edgeValue(edges_[estimates[estimated]])) {
+                order.push_back(exact[solved++]);
+            } else {
+                order.push_back(estimates[estimated++]);
+            }
+        }
+        return order;
     }
-    double bestEstimateValue() const { return bestEstimateValueAt(root_); }
 
     // The exact answer in the same shape as a search result: proven, with a
     // margin on every cell.  `visits` stays 0 because the solver did not
@@ -1859,28 +2251,47 @@ private:
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
 
-        // One line to rank against, for the pick and for the list below.
-        const double bestEstimate = bestEstimateValue();
-        int bestEdge = -1;
-        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-            const int e = firstEdge_[root_] + i;
-            const Edge& edge = edges_[e];
-            if (edge.child < 0) continue;
-            if (bestEdge < 0) {
-                bestEdge = e;
-                continue;
+        const bool exactMap =
+            rootMovesPrepared_ && exactRootValid_ && exactRootKey_ == position.key();
+        const auto token = [](Move move) {
+            if (isPass(move)) return std::string("pass");
+            return squareName(move.cell) + ":" + std::to_string(static_cast<int>(move.number));
+        };
+        const auto pvFor = [&](Move move) {
+            std::string pv = token(move);
+            int image = 0;
+            const int chosen = rootEdgeForMove(move, &image);
+            if (chosen < 0) return pv;
+            const Edge& own = edges_[chosen];
+            const Edge& edge = edges_[own.representative];
+            if (edge.child >= 0 && !terminal_[edge.child]) {
+                const int line = own.transform == 0 || image == 0
+                                     ? own.transform + image
+                                     : composeSymmetry(own.transform, image);
+                const std::string rest = pvFrom(edge.child, line);
+                if (!rest.empty()) pv += "," + rest;
             }
-            // One rule for the list and for the pick: a proven result is not a rank,
-            // the value is (see edgeOutranks).  A solved loss therefore never
-            // becomes the move this position plays.
-            if (edgeOutranks(e, bestEdge, bestEstimate)) bestEdge = e;
+            return pv;
+        };
+        int bestEdge = -1;
+        std::vector<RootPoint> points;
+        std::vector<int> pointOrder;
+        if (exactMap) {
+            points = rootPointInfos();
+            pointOrder = rankedRootPoints(points);
+            if (pointOrder.empty()) return analysis;
+        } else {
+            const std::vector<int> order = rankedEdges(root_, false);
+            if (order.empty()) return analysis;
+            bestEdge = order.front();
         }
-        if (bestEdge < 0) return analysis;
+        const RootPoint* topPoint =
+            exactMap ? &points[static_cast<std::size_t>(pointOrder.front())] : nullptr;
 
         const bool rootProven = provenValue_[root_] >= 0.0;
         analysis.valid = true;
         analysis.proven = rootProven;
-        analysis.best = edges_[bestEdge].move;
+        analysis.best = exactMap ? topPoint->move : edges_[bestEdge].move;
         // Simulations actually run, not the sum of root-edge visits: the first
         // simulation only expands the root and lands on no edge, so the edge sum
         // is one short.  A rating needs "how much search did this move get",
@@ -1890,55 +2301,76 @@ private:
         analysis.depth = 1;
         // The position's win rate is the value of the line the engine would play,
         // not an average over moves it rejects.
-        analysis.winrate = rootProven ? provenValue_[root_] : edgeValue(edges_[bestEdge]);
-        if (rootProven) {
-            // The margin is published only when it is a true minimax margin: the
-            // whole tree when that is solved, otherwise the margin of the line the
-            // engine would actually play.
-            analysis.hasScore = scoreExact_[root_] != 0 || edgeScoreExact(edges_[bestEdge]);
-            if (!analysis.hasScore) {
-                // Solved, but the proof stopped at the first winning line so the
-                // margin is not final.  Every visit to that line still ended the
-                // game, so their average is a real measurement (a lower bound on a
-                // win) and far better than "--": this is the phase where the
-                // number matters and where the panel used to go blank.
-                const double sampled = edgeSampledScore(edges_[bestEdge]);
-                if (std::isfinite(sampled)) {
+        if (exactMap) {
+            if (rootProven) {
+                analysis.winrate = provenValue_[root_];
+                if (scoreExact_[root_]) {
                     analysis.hasScore = true;
-                    analysis.averageScore = sampled;
+                    analysis.averageScore = provenScore_[root_];
+                } else if (topPoint->hasScore) {
+                    analysis.hasScore = true;
+                    analysis.averageScore = topPoint->score;
                 } else {
+                    analysis.hasScore = false;
                     analysis.averageScore = 0.0;
                 }
-            } else if (scoreExact_[root_]) {
-                analysis.averageScore = provenScore_[root_];
             } else {
-                analysis.averageScore = edgeScore(edges_[bestEdge]);
+                analysis.winrate = topPoint->winrate;
+                analysis.hasScore = topPoint->hasScore;
+                analysis.averageScore = topPoint->hasScore ? topPoint->score : 0.0;
             }
-        } else if (scoreSearch()) {
-            // The score search plays the best estimated margin, so publish that
-            // line's margin rather than an average over moves it rejects.
-            analysis.hasScore = edgeHasScore(edges_[bestEdge]);
-            analysis.averageScore = analysis.hasScore ? edgeScore(edges_[bestEdge]) : 0.0;
         } else {
-            // A score is reported only when some visits carried a real one: an
-            // exact terminal result or a trained score head.  Otherwise the third
-            // row of the UI stays empty instead of showing a guess.
-            double weighted = 0.0;
-            double weight = 0.0;
-            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-                const Edge& edge = edges_[firstEdge_[root_] + i];
-                if (!edgeHasScore(edge)) continue;
-                const double w = std::max(1.0, static_cast<double>(edge.visits));
-                weighted += edgeScore(edge) * w;
-                weight += w;
+            analysis.winrate = rootProven ? provenValue_[root_] : edgeValue(edges_[bestEdge]);
+            if (rootProven) {
+                // The margin is published only when it is a true minimax margin: the
+                // whole tree when that is solved, otherwise the margin of the line the
+                // engine would actually play.
+                analysis.hasScore = scoreExact_[root_] != 0 || edgeScoreExact(edges_[bestEdge]);
+                if (!analysis.hasScore) {
+                    // Solved, but the proof stopped at the first winning line so the
+                    // margin is not final.  Every visit to that line still ended the
+                    // game, so their average is a real measurement (a lower bound on a
+                    // win) and far better than "--": this is the phase where the
+                    // number matters and where the panel used to go blank.
+                    const double sampled = edgeSampledScore(edges_[bestEdge]);
+                    if (std::isfinite(sampled)) {
+                        analysis.hasScore = true;
+                        analysis.averageScore = sampled;
+                    } else {
+                        analysis.averageScore = 0.0;
+                    }
+                } else if (scoreExact_[root_]) {
+                    analysis.averageScore = provenScore_[root_];
+                } else {
+                    analysis.averageScore = edgeScore(edges_[bestEdge]);
+                }
+            } else if (scoreSearch()) {
+                // The score search plays the best estimated margin, so publish that
+                // line's margin rather than an average over moves it rejects.
+                analysis.hasScore = edgeHasScore(edges_[bestEdge]);
+                analysis.averageScore =
+                    analysis.hasScore ? edgeScore(edges_[bestEdge]) : 0.0;
+            } else {
+                // A score is reported only when some visits carried a real one: an
+                // exact terminal result or a trained score head.  Otherwise the third
+                // row of the UI stays empty instead of showing a guess.
+                double weighted = 0.0;
+                double weight = 0.0;
+                for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+                    const Edge& edge = edges_[firstEdge_[root_] + i];
+                    if (!edgeHasScore(edge)) continue;
+                    const double w = std::max(1.0, static_cast<double>(edge.visits));
+                    weighted += edgeScore(edge) * w;
+                    weight += w;
+                }
+                analysis.hasScore = weight > 0.0;
+                analysis.averageScore = weight > 0.0 ? weighted / weight : 0.0;
             }
-            analysis.hasScore = weight > 0.0;
-            analysis.averageScore = weight > 0.0 ? weighted / weight : 0.0;
         }
         analysis.score = analysis.hasScore
                              ? static_cast<int>(std::lround(analysis.averageScore))
                              : 0;
-        analysis.pv = pvFromRoot();
+        analysis.pv = exactMap ? pvFor(analysis.best) : pvFromRoot();
         // The positional overlays the front end asked for (if any): the network's
         // per-cell control of this same position, not of the line, and the map of
         // the move under its pointer so the board can paint what that move leads
@@ -1946,94 +2378,172 @@ private:
         attachOwnership(analysis, rootKey_);
         attachHoveredOwnership(analysis, position, allowCostlyHover);
 
-        std::vector<int> order;
-        for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-            const int e = firstEdge_[root_] + i;
-            if (edges_[e].child >= 0) order.push_back(e);
-        }
-        std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return edgeOutranks(a, b, bestEstimate); });
-        const int top = std::min<int>(8, static_cast<int>(order.size()));
-        for (int i = 0; i < top; ++i) {
-            const Edge& edge = edges_[order[i]];
-            AnalysisCandidate candidate;
-            candidate.move = edge.move;
-            candidate.visits = static_cast<int>(edge.visits);
-            candidate.winrate = edgeValue(edge);
-            candidate.averageScore = edgeScore(edge);
-            candidate.score = static_cast<int>(std::lround(candidate.averageScore));
-            analysis.candidates.push_back(candidate);
-        }
-
-        // One recommendation for every empty cell, even if that particular
-        // (cell, number) edge was not selected for search.  Unvisited cells
-        // retain their prior and are marked hasData=false.
-        //
-        // A cell does not have to own the edge it reports.  Two moves related by a
-        // symmetry of this position lead to the same game, so the search keeps one
-        // of them; the other point has to read the representative's numbers or it
-        // shows a one-visit leftover instead -- f1 holding the 628 visits and its
-        // mirror i4 showing a 1-visit 3 is what that looked like.  The root can also
-        // hold a *subset* of its moves (a node the parent's search expanded as an
-        // interior node and `play` carried into the root position); then the
-        // representative is the only edge of its class that exists at all, and the
-        // image has to be derived from the position's symmetry, not from an edge.
-        // `rootEdgeForCell` is that rule, and the hovered map reads it too.
-        for (int cell = 0; cell < kCells; ++cell) {
-            int chosenSymmetry = 0;
-            const int chosen = rootEdgeForCell(cell, 0, &chosenSymmetry);
-            if (chosen < 0) continue;
-            const Edge& own = edges_[chosen];
-            const Edge& edge = edges_[own.representative];
-            CellAnalysis cellInfo;
-            cellInfo.cell = cell;
-            // By symmetry the equivalent move carries the same number at this
-            // cell; the transforms preserve stone numbers.
-            cellInfo.move = Move(cell, edge.move.number);
-            // A cell the search never opened and the solver did not prove has
-            // nothing to report: it used to ride along in the vector with
-            // `hasData = false` and the serializer dropped it, which made the
-            // protocol and the engine's own view of `cells` disagree.
-            cellInfo.proven = edgeProven(edge);
-            cellInfo.hasData = edge.visits > 0 || cellInfo.proven;
-            if (!cellInfo.hasData) continue;
-            // The line the engine expects after this move, starting with the move
-            // itself.  A duplicate has no subtree of its own: the representative's
-            // was searched on the mirrored position, so `transform` maps it back --
-            // and an image reached through the position's symmetry adds its own
-            // rotation on top of that.
-            cellInfo.pv = squareName(cell) + ":" +
-                          std::to_string(static_cast<int>(edge.move.number));
-            if (edge.child >= 0 && !terminal_[edge.child]) {
-                const int line = own.transform == 0 || chosenSymmetry == 0
-                                     ? own.transform + chosenSymmetry
-                                     : composeSymmetry(own.transform, chosenSymmetry);
-                const std::string rest = pvFrom(edge.child, line);
-                if (!rest.empty()) cellInfo.pv += "," + rest;
-            }
-            cellInfo.visits = static_cast<int>(edge.visits);
-            cellInfo.winrate = edgeValue(edge);
-            cellInfo.averageScore = edgeScore(edge);
-            cellInfo.hasScore = edgeHasScore(edge);
-            if (!cellInfo.hasScore && cellInfo.proven) {
-                // Solved without a final margin (see snapshot): the visits to the
-                // proven line are terminal results, so their average is real.
-                const double sampled = edgeSampledScore(edge);
-                if (std::isfinite(sampled)) {
-                    cellInfo.hasScore = true;
-                    cellInfo.averageScore = sampled;
+        if (exactMap) {
+            // One recommendation per cell: the highest-ranked point on that cell.
+            // Solved points are in the same order as the estimates, so they appear
+            // where their win rate puts them instead of in a separate block.
+            std::array<int, kCells> chosenPoint{};
+            chosenPoint.fill(-1);
+            for (int index : pointOrder) {
+                const RootPoint& point = points[static_cast<std::size_t>(index)];
+                if (!point.hasData) continue;
+                const int cell = point.move.cell;
+                if (cell < 0 || cell >= kCells) continue;
+                if (chosenPoint[static_cast<std::size_t>(cell)] < 0) {
+                    chosenPoint[static_cast<std::size_t>(cell)] = index;
                 }
             }
-            // A solved move has an exact margin even when no visit carried a
-            // score: the line ends in a terminal value.  Without this a move that
-            // loses by 18 reported the sampled 0.0 -- the same number as a drawn
-            // position -- because a scoreless network never fills scoreSum.
-            if (cellInfo.proven && edge.child >= 0 && scoreExact_[edge.child] &&
-                provenValue_[edge.child] >= 0.0) {
-                cellInfo.averageScore = -provenScore_[edge.child];
-                cellInfo.hasScore = true;
+            for (int cell = 0; cell < kCells; ++cell) {
+                const int index = chosenPoint[static_cast<std::size_t>(cell)];
+                if (index < 0) continue;
+                const RootPoint& point = points[static_cast<std::size_t>(index)];
+                CellAnalysis cellInfo;
+                cellInfo.cell = cell;
+                cellInfo.move = Move(cell, point.move.number);
+                cellInfo.pv = pvFor(point.move);
+                cellInfo.proven = point.exact;
+                cellInfo.hasData = true;
+                cellInfo.visits = point.visits;
+                cellInfo.winrate = point.winrate;
+                cellInfo.averageScore = point.score;
+                cellInfo.hasScore = point.hasScore;
+                analysis.cells.push_back(cellInfo);
             }
-            analysis.cells.push_back(cellInfo);
+        } else {
+            // One recommendation for every empty cell, even if that particular
+            // (cell, number) edge was not selected for search.  Unvisited cells
+            // retain their prior and are marked hasData=false.
+            //
+            // A cell does not have to own the edge it reports.  Two moves related by a
+            // symmetry of this position lead to the same game, so the search keeps one
+            // of them; the other point has to read the representative's numbers or it
+            // shows a one-visit leftover instead -- f1 holding the 628 visits and its
+            // mirror i4 showing a 1-visit 3 is what that looked like.  The root can also
+            // hold a *subset* of its moves (a node the parent's search expanded as an
+            // interior node and `play` carried into the root position); then the
+            // representative is the only edge of its class that exists at all, and the
+            // image has to be derived from the position's symmetry, not from an edge.
+            // `rootEdgeForCell` is that rule, and the hovered map reads it too.
+            for (int cell = 0; cell < kCells; ++cell) {
+                int chosenSymmetry = 0;
+                const int chosen = rootEdgeForCell(cell, 0, &chosenSymmetry);
+                if (chosen < 0) continue;
+                const Edge& own = edges_[chosen];
+                const Edge& edge = edges_[own.representative];
+                CellAnalysis cellInfo;
+                cellInfo.cell = cell;
+                // By symmetry the equivalent move carries the same number at this
+                // cell; the transforms preserve stone numbers.
+                cellInfo.move = Move(cell, edge.move.number);
+                // A cell the search never opened and the solver did not prove has
+                // nothing to report: it used to ride along in the vector with
+                // `hasData = false` and the serializer dropped it, which made the
+                // protocol and the engine's own view of `cells` disagree.
+                cellInfo.proven = edgeProven(edge);
+                cellInfo.hasData = edge.visits > 0 || cellInfo.proven;
+                if (!cellInfo.hasData) continue;
+                // The line the engine expects after this move, starting with the move
+                // itself.  A duplicate has no subtree of its own: the representative's
+                // was searched on the mirrored position, so `transform` maps it back --
+                // and an image reached through the position's symmetry adds its own
+                // rotation on top of that.
+                cellInfo.pv = squareName(cell) + ":" +
+                              std::to_string(static_cast<int>(edge.move.number));
+                if (edge.child >= 0 && !terminal_[edge.child]) {
+                    const int line = own.transform == 0 || chosenSymmetry == 0
+                                         ? own.transform + chosenSymmetry
+                                         : composeSymmetry(own.transform, chosenSymmetry);
+                    const std::string rest = pvFrom(edge.child, line);
+                    if (!rest.empty()) cellInfo.pv += "," + rest;
+                }
+                cellInfo.visits = static_cast<int>(edge.visits);
+                cellInfo.winrate = edgeValue(edge);
+                cellInfo.averageScore = edgeScore(edge);
+                cellInfo.hasScore = edgeHasScore(edge);
+                if (!cellInfo.hasScore && cellInfo.proven) {
+                    // Solved without a final margin (see snapshot): the visits to the
+                    // proven line are terminal results, so their average is real.
+                    const double sampled = edgeSampledScore(edge);
+                    if (std::isfinite(sampled)) {
+                        cellInfo.hasScore = true;
+                        cellInfo.averageScore = sampled;
+                    }
+                }
+                // A solved move has an exact margin even when no visit carried a
+                // score: the line ends in a terminal value.  Without this a move that
+                // loses by 18 reported the sampled 0.0 -- the same number as a drawn
+                // position -- because a scoreless network never fills scoreSum.
+                if (cellInfo.proven && edge.child >= 0 && scoreExact_[edge.child] &&
+                    provenValue_[edge.child] >= 0.0) {
+                    cellInfo.averageScore = -provenScore_[edge.child];
+                    cellInfo.hasScore = true;
+                }
+                analysis.cells.push_back(cellInfo);
+            }
+        }
+
+        // The candidate list is the same order as the panel: solved points by
+        // exact win rate then margin, estimates by visits, and a solved point
+        // inserted among the estimates by its win rate.
+        std::vector<int> exactCells;
+        std::vector<int> estimateCells;
+        for (int i = 0; i < static_cast<int>(analysis.cells.size()); ++i) {
+            (analysis.cells[static_cast<std::size_t>(i)].proven ? exactCells : estimateCells)
+                .push_back(i);
+        }
+        std::stable_sort(exactCells.begin(), exactCells.end(), [&](int a, int b) {
+            const CellAnalysis& lhs = analysis.cells[static_cast<std::size_t>(a)];
+            const CellAnalysis& rhs = analysis.cells[static_cast<std::size_t>(b)];
+            if (std::fabs(lhs.winrate - rhs.winrate) > 1e-9) return lhs.winrate > rhs.winrate;
+            if (lhs.hasScore != rhs.hasScore) return lhs.hasScore;
+            if (lhs.hasScore && std::fabs(lhs.averageScore - rhs.averageScore) > 1e-9) {
+                return lhs.averageScore > rhs.averageScore;
+            }
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            return lhs.move == analysis.best && rhs.move != analysis.best;
+        });
+        std::stable_sort(estimateCells.begin(), estimateCells.end(), [&](int a, int b) {
+            const CellAnalysis& lhs = analysis.cells[static_cast<std::size_t>(a)];
+            const CellAnalysis& rhs = analysis.cells[static_cast<std::size_t>(b)];
+            if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
+            if ((lhs.move == analysis.best) != (rhs.move == analysis.best)) {
+                return lhs.move == analysis.best;
+            }
+            return lhs.winrate > rhs.winrate;
+        });
+        std::vector<int> cellOrder;
+        cellOrder.reserve(analysis.cells.size());
+        std::size_t exactAt = 0;
+        std::size_t estimateAt = 0;
+        while (exactAt < exactCells.size() || estimateAt < estimateCells.size()) {
+            if (estimateAt >= estimateCells.size()) {
+                cellOrder.push_back(exactCells[exactAt++]);
+                continue;
+            }
+            if (exactAt >= exactCells.size()) {
+                cellOrder.push_back(estimateCells[estimateAt++]);
+                continue;
+            }
+            const double exactRate =
+                analysis.cells[static_cast<std::size_t>(exactCells[exactAt])].winrate;
+            const double estimateRate =
+                analysis.cells[static_cast<std::size_t>(estimateCells[estimateAt])].winrate;
+            if (exactRate + 1e-9 >= estimateRate) {
+                cellOrder.push_back(exactCells[exactAt++]);
+            } else {
+                cellOrder.push_back(estimateCells[estimateAt++]);
+            }
+        }
+        const int top = std::min<int>(8, static_cast<int>(cellOrder.size()));
+        for (int i = 0; i < top; ++i) {
+            const CellAnalysis& info = analysis.cells[static_cast<std::size_t>(cellOrder[i])];
+            AnalysisCandidate candidate;
+            candidate.move = info.move;
+            candidate.visits = info.visits;
+            candidate.winrate = info.winrate;
+            candidate.averageScore = info.averageScore;
+            candidate.score = static_cast<int>(std::lround(candidate.averageScore));
+            analysis.candidates.push_back(candidate);
         }
         return analysis;
     }
