@@ -136,6 +136,26 @@ while pgrep -f shuyi_selfplay_gpu >/dev/null 2>&1; do
     sleep 60
 done
 
+if [[ -s "$RUN/search_value_trial_after" ]]; then
+    read -r trial_gen < "$RUN/search_value_trial_after"
+    if [[ "$trial_gen" =~ ^gen_[0-9]+$ && "$GEN" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} == 10#${trial_gen#gen_} + 1 )); then
+        while :; do
+            gpu_pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader) || exit 1
+            [ -n "$gpu_pids" ] || break
+            log "gpu busy, search Value trial waiting"
+            sleep 60
+        done
+        log "$trial_gen search Value trial begins"
+        if ! .venv/bin/python training/search_value_trial.py "$RUN" "$trial_gen" >> "$LOG" 2>&1; then
+            log "$trial_gen search Value trial failed"
+            exit 1
+        fi
+        rm -- "$RUN/search_value_trial_after" || exit 1
+        log "$trial_gen search Value trial done"
+    fi
+fi
+
 source .venv/bin/activate 2>/dev/null || true
 
 # 自对弈产物：正常是一次跑完写的 shard_000.bin。自对弈现在每下完一块（64 局）就落一份

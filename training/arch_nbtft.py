@@ -406,6 +406,7 @@ class NbtftNet(nn.Module):
         self.policy_head = PolicyHead(channels, globals_, WIDE_POLICY if wide_heads else POLICY_CHANNELS)
         self.value_head = WideValueHead(channels, globals_) if wide_heads else ValueHead(channels, globals_)
         self.ownership_head = OwnershipHead(channels, ownership_classes)
+        self.search_value_head = None
 
     def trunk_features(self, x, global_features):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
@@ -424,7 +425,11 @@ class NbtftNet(nn.Module):
         h = self.trunk_features(x, global_features)
         logits = self.policy_head(h, global_features)
         value, score = self.value_head(h, global_features)
-        return logits, value, score, self.ownership_head(h)
+        outputs = (logits, value, score, self.ownership_head(h))
+        if self.search_value_head is None:
+            return outputs
+        pooled = torch.cat((h.mean(dim=(2, 3)), global_features), dim=1)
+        return (*outputs, self.search_value_head(pooled).squeeze(1).sigmoid())
 
 
 def fixed_scale_init(model):
