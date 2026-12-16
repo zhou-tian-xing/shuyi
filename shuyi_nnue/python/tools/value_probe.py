@@ -17,9 +17,9 @@ intact; it measures how much of the head's ranking comes from the hand
 distribution rather than from the board.
 
     python shuyi_nnue/python/tools/value_probe.py \
-        --torch-model build/shuyi_nnue/runs/spatial5_best.pt \
-        --match build/shuyi_nnue/runs/match_gate_v5_s5_narrow.json \
-        --corpus build/shuyi_nnue/runs/corpus_gen022.npz
+        --torch-model runs/nnue/spatial5_best.pt \
+        --match runs/nnue/match_gate_v5_s5_narrow.json \
+        --corpus runs/nnue/corpus_gen022.npz
 """
 
 from __future__ import annotations

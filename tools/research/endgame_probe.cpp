@@ -42,7 +42,7 @@ static double solveMove(const Position& position, Move move) {
 }
 
 int main(int argc, char** argv) {
-    const std::string model = argc > 1 ? argv[1] : "models/shuyi_resnet_v1.bin";
+    const std::string model = argc > 1 ? argv[1] : "data/test_models/classic-v2.bin";
     const int targetPly = argc > 2 ? std::atoi(argv[2]) : 52;
     const int seedStart = argc > 3 ? std::atoi(argv[3]) : 0;
     const int rulesetArg = argc > 4 ? std::atoi(argv[4]) : 0;

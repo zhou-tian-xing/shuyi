@@ -12,12 +12,10 @@ What is asserted:
 * ids are sequential from ID_MODEL_BASE, and the rescan entry is present;
 * every entry carries a rule-set tag (read from the model header, not guessed
   from the file name);
-* both rule sets show up, because the repository ships classic and blocking
-  models -- this is the regression that made the menu look empty;
-* every *.bin under models/ is offered, so the window cannot silently hide
-  hand-made fixtures;
-* no two entries carry the same label: the build tree holds a copy of the
-  fixtures, and listing it produced the same model twice;
+* both rule sets show up, from the classic and blocking test fixtures -- this
+  is the regression that made the menu look empty;
+* every fixture file is offered, so the window cannot silently hide models;
+* no two entries carry the same label, even when several roots hold copies;
 * a model whose header says `nopass` (2) is listed as such.  `readModelRuleset`
   used to collapse every non-blocking byte onto classic, which hid a nopass model
   under the nopass rule set -- the same way the v4 header bug emptied the menu;
@@ -25,21 +23,25 @@ What is asserted:
   file exists, so choosing it can start `numerith_onnx_engine.exe` rather than
   handing an .onnx file to the SHUYINN loader.
 """
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "data" / "test_models"
 ID_MODEL_BASE = 6100
 ID_MODEL_LIMIT = 6400
 ID_MODEL_RESCAN = 6090
 TAGS = ("[现行]", "[阻挡]", "[无过手]", "[未知]", "[ONNX]")
 
 
-def dump(binary, out):
+def dump(binary, out, env=None):
     proc = subprocess.run([str(binary), "--dump-models", str(out)],
-                          cwd=str(REPO), capture_output=True, text=True)
+                          cwd=str(REPO), env=env, capture_output=True, text=True)
     if proc.returncode != 0 or not out.exists():
         raise RuntimeError(f"dump failed rc={proc.returncode} {proc.stdout} {proc.stderr}")
     lines = out.read_text(encoding="utf-8").splitlines()
@@ -56,10 +58,10 @@ def entries_of(lines):
     return int(header.group(1)), models
 
 
-def check_first_dump(binary, problems):
+def check_first_dump(binary, problems, fixtures_dir, env):
     out = (REPO / "build" / "ui_models_dump.txt").resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    lines = dump(binary, out)
+    lines = dump(binary, out, env)
     count, model_entries = entries_of(lines)
 
     if count != len(model_entries):
@@ -87,9 +89,9 @@ def check_first_dump(binary, problems):
         problems.append(f"the same model is listed more than once: {duplicates}")
 
     offered = {label.split("  [")[0].split("/")[-1] for label in labels}
-    for fixture in sorted((REPO / "models").glob("*.bin")):
+    for fixture in sorted(fixtures_dir.glob("*.bin")):
         if fixture.name not in offered:
-            problems.append(f"models/{fixture.name} is not offered in the menu")
+            problems.append(f"test fixture {fixture.name} is not offered in the menu")
 
     onnx_fixture = REPO / "numerith_onnx" / "model" / "numerith_fp32.onnx"
     if onnx_fixture.is_file():
@@ -100,22 +102,22 @@ def check_first_dump(binary, problems):
             problems.append(f"the ONNX fixture is not offered: {matches}")
 
 
-def check_nopass_tag(binary, problems):
+def check_nopass_tag(binary, problems, fixtures_dir, env):
     """One temporary copy of a blocking model with ruleset byte 2 must be tagged."""
-    sources = sorted((REPO / "models").glob("b*.bin"))
-    if not sources:
+    source = fixtures_dir / "blocking-v4.bin"
+    if not source.is_file():
         problems.append("no blocking model to build the nopass probe from")
         return
-    probe = REPO / "models" / "zz-nopass-probe.bin"
-    data = bytearray(sources[0].read_bytes())
+    probe = fixtures_dir / "zz-nopass-probe.bin"
+    data = bytearray(source.read_bytes())
     if len(data) < 36:
-        problems.append(f"{sources[0].name} is too short to be a model")
+        problems.append(f"{source.name} is too short to be a model")
         return
     data[32] = 2
     try:
         probe.write_bytes(bytes(data))
         out = (REPO / "build" / "ui_models_nopass.txt").resolve()
-        _, model_entries = entries_of(dump(binary, out))
+        _, model_entries = entries_of(dump(binary, out, env))
     finally:
         probe.unlink(missing_ok=True)
     matches = [label for _, label in model_entries if label.rstrip().endswith("[无过手]")]
@@ -135,12 +137,21 @@ def main(argv):
         return 1
 
     problems = []
+    temp = tempfile.TemporaryDirectory(prefix="shuyi_ui_models_")
+    fixtures_dir = Path(temp.name) / "models"
+    fixtures_dir.mkdir()
+    for name in ("classic-v2.bin", "blocking-v4.bin"):
+        shutil.copy2(FIXTURES / name, fixtures_dir / name)
+    env = os.environ.copy()
+    env["SHUYI_MODEL_DIRS"] = temp.name
     try:
-        check_first_dump(binary, problems)
-        check_nopass_tag(binary, problems)
+        check_first_dump(binary, problems, fixtures_dir, env)
+        check_nopass_tag(binary, problems, fixtures_dir, env)
     except RuntimeError as error:
         print(f"FAIL {error}")
         return 1
+    finally:
+        temp.cleanup()
 
     if problems:
         for problem in problems:

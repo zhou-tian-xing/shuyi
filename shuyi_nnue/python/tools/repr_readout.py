@@ -15,7 +15,7 @@ optimiser are fine and the summary is the wall; if ridge is much worse, the
 signal is there but the head fails to use it.
 
     python shuyi_nnue/python/tools/repr_readout.py --data corpus_gen020.npz \
-        --model build/shuyi_nnue/runs/nnue_v2a.bin
+        --model runs/nnue/nnue_v2a.bin
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ def ctx_chunks(boards, sides, plies, raw, a_half, codebook, chunk=CHUNK):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
-    parser.add_argument("--model", default=str(REPO / "build/shuyi_nnue/runs/nnue_v2a.bin"))
+    parser.add_argument("--model", default=str(REPO / "runs/nnue/nnue_v2a.bin"))
     parser.add_argument("--score-field", default="score")
     parser.add_argument("--val-fraction", type=float, default=0.05,
                         help="games held out; split is by game, like the trainer")

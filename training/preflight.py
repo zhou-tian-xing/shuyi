@@ -20,7 +20,7 @@ epoch later, with identical weights -- not a difference worth trusting a gate to
 The arena still decides Elo.  This only screens out recipes that already lose on
 the trainer's own held-out set, which is what the mis-set rate did.
 
-  python training/preflight.py --model models/b6c96-s457407-d4852674.bin \
+  python training/preflight.py --model runs/training/b6c96-nopass-20261129a/models/b6c96-s457407-d4852674.bin \
       --data runs/training/<run>/gen_000/selfplay/shard_000.bin \
       --lrs 1e-5,2e-5,5e-5,2e-4
 

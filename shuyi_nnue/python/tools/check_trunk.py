@@ -7,8 +7,8 @@ model it was exported from; anything above float noise means the file layout or
 the trunk state disagrees with the prototype.
 
     python shuyi_nnue/python/tools/check_trunk.py \
-        --checkpoint build/shuyi_nnue/runs/spatial4_best.pt \
-        --bin build/shuyi_nnue/runs/nnue_v5.bin --positions 8
+        --checkpoint runs/nnue/spatial4_best.pt \
+        --bin runs/nnue/nnue_v5.bin --positions 8
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def move_token(cell: int, number: int) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--bin", default=str(REPO / "build/shuyi_nnue/runs/nnue_v5.bin"))
+    parser.add_argument("--bin", default=str(REPO / "runs/nnue/nnue_v5.bin"))
     parser.add_argument("--positions", type=int, default=8)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--ply", type=int, default=20)

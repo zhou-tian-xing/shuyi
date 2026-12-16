@@ -15,7 +15,7 @@ using namespace shuyi;
 int main(int argc, char** argv) {
     shuyi::Utf8Args utf8Args(argc, argv);
     argv = utf8Args.pointers();
-    const std::string path = argc > 1 ? argv[1] : "models/shuyi_resnet_v2.bin";
+    const std::string path = argc > 1 ? argv[1] : "data/test_models/classic-v2.bin";
     const int iterations = argc > 2 ? std::atoi(argv[2]) : 20000;
     PolicyValueNet net;
     std::string error;

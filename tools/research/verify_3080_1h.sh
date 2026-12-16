@@ -18,7 +18,7 @@ cd /root/shuyi
 source .venv/bin/activate
 
 A2=/tmp/a2.bin
-PARENT=models/b6c96-s457407-d4852674.bin
+PARENT=runs/training/b6c96-nopass-20261129a/models/b6c96-s457407-d4852674.bin
 OUT=/root/verify
 mkdir -p "$OUT"
 SHARD=$OUT/gen1_shard.bin

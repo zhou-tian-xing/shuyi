@@ -39,7 +39,8 @@ def model_list(directories: list[Path], include: str, skip: str) -> dict[str, Pa
 
     A table row is a *name*, so two different files sharing one name would merge
     into a single row without anyone noticing.  Same name + same size is the same
-    model copied twice (the repo keeps a few in `models/`); anything else stops.
+    model copied twice (for example a training run and an archived/released copy);
+    anything else stops.
     """
     skipped = [name for name in skip.split(",") if name.strip()]
     index: dict[str, Path] = {}

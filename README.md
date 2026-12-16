@@ -79,8 +79,8 @@ CPU/CUDA 包里是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `sh
 | `tools/` | 自对弈、锦标赛、证明检查、bench 等开发工具 |
 | `training/` | Python 训练与评测流水线 |
 | `release/` | 打包与发布脚本 |
-| `models/` | 少量随仓库的权重与格式夹具；完整权重见下文"权重" |
-| `data/` | 终局分数见证等测试夹具 |
+| `runs/` | 训练与评测输出（不入库）；权重在 `runs/training/`，选型榜单在 `runs/leaderboard/` |
+| `data/` | 终局分数见证等测试夹具（含 `data/test_models/` 的两个小模型夹具） |
 | `docs/` | 规则、架构、评测方法、运行报告 |
 
 传统引擎的三种模式怎么算、实测有多强，见
@@ -143,17 +143,27 @@ A 值默认 nopass +0.5、blocking +1.26、classic −0.5，可在界面设置�
 
 ## 权重
 
-权重不进仓库：它只是数据，而且一直在变。**发布时的最强模型随界面包走**
-（`shuyi-<版本>-ui.zip` 的 `models/` 里就是），所以下载界面包和任一引擎包就能直接下棋；
-引擎包本身从不带权重，换模型只是换 `models/` 里那个文件。
-[Releases](https://github.com/zhou-tian-xing/shuyi/releases) 里每个版本都记着它带的是哪一代。
+权重不进仓库：它只是数据，而且一直在变；源码树里不再保留 `models/` 目录，权重只作为
+`runs/training/` 下的训练输出存在，或由发布页/发布包提供。本地选模型看两个地方：
 
-把任意 `.bin` 放进 `models/`，界面菜单会自动列出；规则集写在模型头里，不在文件名里。
-文件名按 `tfA-bMcNnbt-sX-dY.bin`（v5/v6 的 nbt+注意力主干）或 `b<blocks>c<channels>-s<steps>-d<data>.bin`
-（ResNet）命名，两种都能读。
+- **权重**：`runs/training/<run>/gen_XXX/models/*.bin`，每个 run 的 manifest 记着它的来历；
+- **强弱**：[`runs/leaderboard/leaderboard.md`](runs/leaderboard/leaderboard.md) 及
+  `runs/leaderboard/matches_<visits>.csv`，先在榜单选名字，再到 `runs/training/` 找同名文件。
 
-ONNX 路由的 `.onnx` 模型也可以直接放进 `models/` 或 `model/`：菜单里标成 `[ONNX]`，
-选中后界面会自动改用 `numerith_onnx_engine.exe`。ONNX 文件没有 SHUYINN 头，界面不猜
+**发布时的最强模型随界面包走**（`shuyi-<版本>-ui.zip` 里有一个运行时的 `models/`
+目录），所以下载界面包和任一引擎包就能直接下棋；引擎包本身从不带权重，换模型只是换
+界面包 `models/` 里那个文件。[Releases](https://github.com/zhou-tian-xing/shuyi/releases)
+里每个版本都记着它带的是哪一代。
+
+在开发树里从仓库根目录启动界面时，它会自动扫描 `runs/training/.../models/` 并列出
+模型；也可以把任意 `.bin` 放进名为 `models/` 的目录，或用 `SHUYI_MODEL_DIRS` 指定
+扫描根。规则集写在模型头里，不在文件名里。文件名按
+`tfA-bMcNnbt-sX-dY.bin`（`SHUYINN5` 的 nbt+注意力主干）或
+`b<blocks>c<channels>-s<steps>-d<data>.bin`（ResNet）命名，两种都能读。
+模型结构、格式和选型细节见 [`docs/MODELS.zh-CN.md`](docs/MODELS.zh-CN.md)。
+
+ONNX 路由的 `.onnx` 模型走 `numerith_onnx_engine.exe`：放进 `models/` 或 `model/`
+时菜单里标成 `[ONNX]`，选中后界面自动切换引擎。ONNX 文件没有 SHUYINN 头，界面不猜
 它的规则集。
 
 ## 评测
@@ -186,6 +196,7 @@ HOURS=8 MODEL=<起始 .bin> RUN_NAME=<名字> bash training/run_session.sh
 
 - [`docs/MAINTAINERS.zh-CN.md`](docs/MAINTAINERS.zh-CN.md)：文件地图
 - [`protocol/ENGINE_PROTOCOL.md`](protocol/ENGINE_PROTOCOL.md)：协议 v2
+- [`docs/MODELS.zh-CN.md`](docs/MODELS.zh-CN.md)：模型选型入口与网络设计
 - [`training/README.md`](training/README.md)：训练手册
 - [`docs/README.md`](docs/README.md)：文档索引
 - [`docs/reports/`](docs/reports/)：历次运行报告
@@ -195,10 +206,9 @@ HOURS=8 MODEL=<起始 .bin> RUN_NAME=<名字> bash training/run_session.sh
 - 坐标 `x,y = 0..8`，`a1` 在左下；81 位 bitboard 用两个 64 位字；Zobrist 含行棋方。
 - α-β：迭代加深 + aspiration window + PVS + 置换表，预算按节点数。
 - MCTS：SoA 节点与边、PUCT、根与内部宽度上限；同一局面的树可被后续 `analyze` 复用。
-- 终局按求解处理：剩余 6 手以内精确解算，7 手在搜索后再解一次，8 手只证明少数着法；已证明节点不再展开。
-- 网络：两条主干都能读——ResNet（策略头 + 价值头 + 可选分数头）和 v5/v6 的 nbt+注意力主干
-  （4 个瓶颈卷积块 + 2 层注意力、256/128 通道、价值头 81 格均值池化）；格式 5 和 6 都读，
-  CPU 与 CUDA（im2col + cuBLAS，v5/v6 走批量前向）双后端，`--check` 逐位对拍。
+- 终局按求解处理：剩余 10 手内尝试精确求解，按短切片渐进进行，单次分析请求有时间/节点总预算；已证明节点不再展开。
+- 网络：ResNet（策略头 + 价值头 + 可选分数头）和 `SHUYINN5` 的 nbt+注意力主干都能读；CPU 与 CUDA
+  （im2col + cuBLAS，批量前向）双后端，`--check` 逐位对拍。
 - 界面：选点按**访问量**排序，和引擎落子的规则一致（已解算的优先）；标记上的胜率就是搜索给出的胜率估计，已解算的用精确值显示目差。
 
 ## 已知限制

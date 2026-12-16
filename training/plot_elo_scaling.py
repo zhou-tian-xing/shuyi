@@ -74,34 +74,33 @@ def v5_shape(header):
 
 def inventory():
     """(relative path, name, architecture, cumulative positions) per weight file."""
-    for scope in (REPO / "models", REPO / "runs"):
-        for path in sorted(scope.rglob("*.bin")):
-            if scope.name == "runs" and path.parent.name != "models":
-                continue
-            with path.open("rb") as handle:
-                header = handle.read(48)
-            magic = header[:8]
+    for path in sorted((REPO / "runs").rglob("*.bin")):
+        if path.parent.name != "models":
+            continue
+        with path.open("rb") as handle:
+            header = handle.read(48)
+        magic = header[:8]
+        if magic in RESNET_MAGIC:
+            _, channels, blocks, _, _ = struct.unpack("<IIIII", header[8:28])
+            family, nbt_blocks = "", blocks
+        elif magic == NBT_MAGIC:
+            family, nbt_blocks, channels = v5_shape(header)
+        else:
+            continue
+        match = NAME.fullmatch(path.stem)
+        if match:
+            blocks_in_name, channels_in_name, family_in_name, _, positions = match.groups()
             if magic in RESNET_MAGIC:
-                _, channels, blocks, _, _ = struct.unpack("<IIIII", header[8:28])
-                family, nbt_blocks = "", blocks
-            elif magic == NBT_MAGIC:
-                family, nbt_blocks, channels = v5_shape(header)
-            else:
-                continue
-            match = NAME.fullmatch(path.stem)
-            if match:
-                blocks_in_name, channels_in_name, family_in_name, _, positions = match.groups()
-                if magic in RESNET_MAGIC:
-                    if f"b{blocks_in_name}c{channels_in_name}" != f"b{blocks}c{channels}":
-                        raise ValueError(f"{path}: name and header disagree about the architecture")
-                elif family_in_name and family_in_name != family:
-                    raise ValueError(f"{path}: name says {family_in_name}, blocks say {family}")
-                arch = f"b{blocks_in_name}c{channels_in_name}{family_in_name or family}"
-            else:
-                positions = None
-                arch = (f"b{blocks}c{channels}" if magic in RESNET_MAGIC
-                        else f"b{nbt_blocks}c{channels}{family}")
-            yield path.relative_to(REPO), path.stem, arch, int(positions) if positions else None
+                if f"b{blocks_in_name}c{channels_in_name}" != f"b{blocks}c{channels}":
+                    raise ValueError(f"{path}: name and header disagree about the architecture")
+            elif family_in_name and family_in_name != family:
+                raise ValueError(f"{path}: name says {family_in_name}, blocks say {family}")
+            arch = f"b{blocks_in_name}c{channels_in_name}{family_in_name or family}"
+        else:
+            positions = None
+            arch = (f"b{blocks}c{channels}" if magic in RESNET_MAGIC
+                    else f"b{nbt_blocks}c{channels}{family}")
+        yield path.relative_to(REPO), path.stem, arch, int(positions) if positions else None
 
 
 def match_sets(board, visits):

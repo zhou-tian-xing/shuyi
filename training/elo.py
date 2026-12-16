@@ -14,7 +14,8 @@ So: play a round robin (or a gauntlet against one anchor) with
 a bootstrap confidence interval.  Everything is on the GPU; models may differ in
 size and in input-plane layout.
 
-    python training/elo.py --models models/a.bin models/b.bin ... --games 40
+    python training/elo.py --models runs/training/<run>/models/a.bin \
+        runs/training/<run>/models/b.bin ... --games 40
     python training/elo.py --report games.json          # refit from saved games
 
 Model files are matched by name, so mixed b2c16 / b10c128 / 37-plane models can

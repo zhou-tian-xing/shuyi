@@ -16,9 +16,8 @@
 ├── tools/           开发工具：bench、证明检查、自对弈、锦标赛。不随发布
 ├── training/        Python 训练流水线。不随发布
 ├── release/         打包脚本（alpha 包由这里生成）
-├── data/            共享测试夹具（终局见证等）
-├── models/          少量权重与测试夹具（shuyi_resnet_v1/v2、b4c32 系列）；发布包不带权重
-├── runs/            训练与评测输出（不入库；布局与命名见 runs/README.md）
+├── data/            共享测试夹具（终局见证、data/test_models/ 的小模型）
+├── runs/            训练与评测输出（不入库；权重在 runs/training/，榜单在 runs/leaderboard/）
 ├── shuyi_nnue/      NNUE：模式码本求值器 + PVS α-β 搜索 + 训练/导出/对拍（一期，独立构建）
 ├── docs/            规则、架构、评测方法、计划、历次运行报告
 ├── build/           CPU 构建目录（MinGW）
@@ -176,6 +175,7 @@ CUDA 构建走 `tools\build_cuda.bat`：nvcc 不接受中文路径，所以源�
 | 搜索行为（PUCT、预算、证明、对称） | `engine/src/mcts.cpp` |
 | 终盘精确求解 | `engine/src/endgame.cpp`、`engine/include/shuyi/endgame.h` |
 | 网络格式/特征 | `engine/src/nn.cpp`、`training/train_model.py`（必须同步） |
+| 模型选型/网络设计 | `docs/MODELS.zh-CN.md`、`training/arch_nbtft.py`、`engine/src/nn_v5.cpp` |
 | 协议命令或字段 | `engine/src/protocol.cpp`、`engine/src/protocol_json.cpp`、`protocol/ENGINE_PROTOCOL.md` |
 | 界面绘制/交互 | `ui/src/ui_win32.cpp` |
 | 棋谱树、棋谱文件、每手颜色 | `ui/src/game_record.cpp`、`ui/tests/test_game_record.cpp`、`docs/RECORD_FORMAT.zh-CN.md` |

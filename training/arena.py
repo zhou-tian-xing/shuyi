@@ -17,8 +17,8 @@ training/rule_probe.py's scorer, which is the same formula both engines use; no
 third-party result reporting is involved.
 
     python training/arena.py --games 16 --visits 128 \
-        --players random mcts mcts_nn:models/shuyi_resnet_v2.bin \
-                  gpu:docs/srv1_run/models/gen_002.bin
+        --players random mcts mcts_nn:runs/training/b6c96-nopass-20261126a/models/b6c96-s305983-d3226791.bin \
+                  gpu:runs/training/tf2-b4c128nbt-nopass-20261204/gen_022/models/tf2-b4c128nbt-s850859-d14305071.bin
     python training/elo.py --report runs/probes/arena/classic.json --anchor random
 """
 import argparse

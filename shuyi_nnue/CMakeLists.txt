@@ -2,7 +2,8 @@
 #
 # Every build of this tree writes *only* under its own binary directory, which is
 # `build/shuyi_nnue` whether it is configured on its own or pulled in by the
-# umbrella build.  Artifacts (models, corpora, logs) live in `build/shuyi_nnue/runs`.
+# umbrella build.  Artifacts (models, corpora, logs) live in the repository's
+# `runs/nnue`.
 #
 #   cmake -S shuyi_nnue -B build/shuyi_nnue -G Ninja -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build/shuyi_nnue -j 8

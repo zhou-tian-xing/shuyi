@@ -6,7 +6,8 @@ engine as the default and can also include a CUDA engine and a model file.
 
     python release/build_release.py                     # CPU build, no model
     python release/build_release.py --cuda-build build-cuda
-    python release/build_release.py --cuda-build build-cuda --model models/b4c32-s42012-d595499.bin
+    python release/build_release.py --cuda-build build-cuda \
+        --model runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin
 
 What it refuses to do:
 * ship a UI without an engine next to it (the pair is the product);

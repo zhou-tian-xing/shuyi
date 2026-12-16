@@ -305,6 +305,10 @@ cmake --build build-ui
 
 界面扫描名为 `models/` 或 `model/` 的目录，两类模型都列进 **引擎 → MCTS + 网络**：
 
+从仓库根目录启动时会自动扫描 `runs/training/*/gen_*/models/`（仓库本身不再有顶层
+`models/`）；去哪里找权重、怎么看 `runs/leaderboard/` 的强弱榜，以及网络设计，
+见 [`docs/MODELS.zh-CN.md`](../docs/MODELS.zh-CN.md)。
+
 * `*.bin`：主线 SHUYINN 权重，标签里带 `[现行]` / `[阻挡]` / `[无过手]`，规则集从文件头读；
   不匹配当前规则的模型不会被静默选中。
 * `*.onnx`：ONNX 路由的模型，标签是 `[ONNX]`。ONNX 文件没有 SHUYINN 头，界面不猜它的

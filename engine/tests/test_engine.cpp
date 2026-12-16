@@ -48,7 +48,7 @@ EngineOptions optionsFor(std::uint64_t seed) {
 //   * with two plies left the search reaches terminals, so a score exists even
 //     without a score head.
 void testEndgameExactScore() {
-    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
     Position opening = classicStart();
 
     EngineOptions options = optionsFor(4242);
@@ -91,7 +91,7 @@ void testEndgameExactScore() {
 // ~35k visits on an empty board.  There is no cap any more, so this pins the
 // invariant instead: without a proof, values stay samples.
 void testNoHardValueWithoutProof() {
-    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
     EngineOptions options = optionsFor(24680);
     options.nnModelPath = headless;
     options.nnValueBlend = 1.0;  // value head only: it cannot output exactly 1.0 here
@@ -1116,7 +1116,7 @@ void testAdaptiveProof() {
 }
 
 void testTerminalProof() {
-    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
 
     auto exactValueForMover = [](const Position& position, Move move) {
         // The move ends the game here, so the result is a hard fact.
@@ -1194,7 +1194,7 @@ void testTerminalProof() {
 // symmetries apply, and its Zobrist key is 0, which used to collide with the
 // "no tree yet" sentinel and left the root with the identity mask only.
 void testSymmetryReport() {
-    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+    const std::string headless = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
     EngineOptions options = optionsFor(31337);
     options.nnModelPath = headless;
     options.nnValueBlend = 1.0;
@@ -1363,7 +1363,7 @@ void testEngineKinds() {
     request.timeLimitMs = 35;
     for (EngineKind kind : {EngineKind::Random, EngineKind::Mcts, EngineKind::MctsNn}) {
         EngineOptions options = optionsFor(1234 + static_cast<int>(kind));
-        options.nnModelPath = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+        options.nnModelPath = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
         auto engine = makeEngine(kind, options);
         CHECK(engine != nullptr);
         const Analysis analysis = engine->search(position, request);
@@ -1416,7 +1416,7 @@ void testDirichletRoot() {
 void testNnModel() {
     PolicyValueNet net;
     std::string error;
-    const std::string path = std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin";
+    const std::string path = std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin";
     CHECK(net.load(path, &error));
     if (!error.empty()) std::cerr << error << "\n";
     Position position = classicStart();
@@ -1473,7 +1473,7 @@ void testNnModel() {
     std::filesystem::remove(temp);
 
     PolicyValueNet aBlind;
-    CHECK(aBlind.load(std::string(SHUYI_SOURCE_DIR) + "/models/shuyi_resnet_v1.bin", &error));
+    CHECK(aBlind.load(std::string(SHUYI_SOURCE_DIR) + "/data/test_models/classic-v2.bin", &error));
     CHECK(!aBlind.aInput());
     const float blindLow = aBlind.evaluate(position, -6.0).value;
     const float blindHigh = aBlind.evaluate(position, 6.0).value;
@@ -1557,9 +1557,9 @@ void testNnModel() {
 // the two numbers would differ.
 void testNoPassUsesTheModel() {
     const std::string model =
-        std::string(SHUYI_SOURCE_DIR) + "/models/b4c32-s42012-d595499.bin";
+        std::string(SHUYI_SOURCE_DIR) + "/data/test_models/blocking-v4.bin";
     if (!std::filesystem::exists(model)) {
-        CHECK(false);  // the shipped model is part of the repository
+        CHECK(false);  // the test fixture is part of the repository
         return;
     }
     auto evaluate = [&](Ruleset ruleset) {

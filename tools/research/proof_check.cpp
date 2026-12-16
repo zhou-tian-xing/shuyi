@@ -49,7 +49,7 @@ static std::pair<double, double> solve(const Position& position) {
 }
 
 int main(int argc, char** argv) {
-    const std::string model = argc > 1 ? argv[1] : "models/shuyi_resnet_v1.bin";
+    const std::string model = argc > 1 ? argv[1] : "data/test_models/classic-v2.bin";
     const int games = argc > 2 ? std::atoi(argv[2]) : 60;
     const int visits = argc > 3 ? std::atoi(argv[3]) : 64;
 

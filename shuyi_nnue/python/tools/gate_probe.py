@@ -20,8 +20,8 @@ side to move:
 The match file records the exact moves, so this is deterministic and reusable.
 
     python shuyi_nnue/python/tools/gate_probe.py \
-        --match build/shuyi_nnue/runs/match_gate_v2m32b_v0.json \
-        --model build/shuyi_nnue/runs/nnue_v2m32b_best.bin
+        --match runs/nnue/match_gate_v2m32b_v0.json \
+        --model runs/nnue/nnue_v2m32b_best.bin
 """
 
 from __future__ import annotations
@@ -187,8 +187,8 @@ def within_side_corr(pred: np.ndarray, target: np.ndarray, sides: np.ndarray) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--match", default=str(REPO / "build/shuyi_nnue/runs/match_gate_v2m32b_v0.json"))
-    parser.add_argument("--model", default=str(REPO / "build/shuyi_nnue/runs/nnue_v2m32b_best.bin"))
+    parser.add_argument("--match", default=str(REPO / "runs/nnue/match_gate_v2m32b_v0.json"))
+    parser.add_argument("--model", default=str(REPO / "runs/nnue/nnue_v2m32b_best.bin"))
     parser.add_argument("--torch-model", default="",
                         help="torch checkpoint from a --trunk-blocks training run "
                              "(takes precedence over --model)")

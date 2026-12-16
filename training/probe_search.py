@@ -14,7 +14,7 @@
 
     python training/probe_search.py --engine build-cuda/shuyi_engine.exe \
         --model runs/training/.../gen_008/models/tf2-...-s549279-d8858527.bin \
-        --model models/b6c96-s305983-d3226791.bin \
+        --model runs/training/b6c96-nopass-20261126a/models/b6c96-s305983-d3226791.bin \
         --a 1 --visits 5000 --play "black e5 1" --play "red f5 1"
 """
 from __future__ import annotations

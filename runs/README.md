@@ -3,6 +3,15 @@
 这个目录**不入库**（见 `.gitignore`）：里面是二进制权重、自对弈数据、日志和评测
 结果，都可以由 `training/` 下的脚本重新生成。人写的说明在 `docs/`。
 
+## 选模型看哪里
+
+- **权重**在 `runs/training/<run>/gen_XXX/models/`（每个 run 的 manifest 记着来历）。
+- **强弱**看 `runs/leaderboard/leaderboard.md` 和 `matches_<visits>.csv`；榜单本身
+  不存权重，先在榜单里选名字，再到 `runs/training/` 找同名文件。
+
+完整的模型选择、命名规则和网络设计见
+[`../docs/MODELS.zh-CN.md`](../docs/MODELS.zh-CN.md)。
+
 ## 命名约定
 
 1. **一个 run 一个目录**，目录名固定三段：
@@ -61,6 +70,7 @@ runs/
 │   ├── v64/                        15 个模型 × 105 对 × 20 局，2100 局
 │   ├── v128/                       同一批模型，128 visits
 │   └── v256/                       6 个代表模型，256 visits（跨预算对照）
+├── nnue/                           shuyi_nnue 的语料、模型、检查点与实验日志
 └── archive/                        已结束的历史 run，不再追加
     ├── b2c16-classic-20261122/     onehour：16×2，15 代
     ├── b10c128-classic-20261122/   b10c128 三小时（结论：容量不是瓶颈）
@@ -68,6 +78,13 @@ runs/
     ├── b6c64-classic-20261122/     v3fix：目标里加位置信息后的修复 run
     └── …
 ```
+
+## shuyi_nnue 产物
+
+`runs/nnue/` 是 `shuyi_nnue/` 的语料、模型、检查点和实验日志，格式与命名见
+[`../shuyi_nnue/README.md`](../shuyi_nnue/README.md)。它和主线 MCTS 训练产物分开：
+主线模型名是 `b<blocks>c<channels>-s<steps>-d<samples>.bin`，NNUE 模型是 `SHUYINUE`。
+原始分片目前只保留 `.zst` 压缩文件，需要时解压；`build/shuyi_nnue/runs` 不再使用。
 
 ## 训练 run 一览
 
@@ -211,4 +228,3 @@ A 输入，会自己补偿。结论在 `docs/RULES.zh-CN.md` §4.4。
 
 `training/b10c128-grow`（扩宽的起点，字节等同 `training/b10c128-init/b10c128-s346359-d3675586.bin`）
 和 `training/b10c128-plan` 也一并回来，是那一轮扩宽的输入和计划。
-

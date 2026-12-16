@@ -15,10 +15,10 @@ cmake --build build/shuyi_nnue -j 8
 ctest --test-dir build/shuyi_nnue --output-on-failure
 
 :: 吞吐
-shuyi_nnue\build\nnue_bench.exe --random-net --depth 5 --games 6
+build\shuyi_nnue\nnue_bench.exe --random-net --depth 5 --games 6
 
 :: 单局面走子（没有模型也能跑，随机权重只用于看吞吐）
-shuyi_nnue\build\nnue_move.exe --model some.bin --moves "e5-5 c4-3" --depth 8 --pv
+build\shuyi_nnue\nnue_move.exe --model some.bin --moves "e5-5 c4-3" --depth 8 --pv
 ```
 
 也可以从仓库根一起构建（`-DSHUYI_BUILD_NNUE=ON`，默认开）。
@@ -41,7 +41,7 @@ python/
   shuyi_nnue/   patterns（编码）、board（规则）、model（torch）、export（读写格式）
   tools/        distill_data（教师标注）、train_distill（训练+导出）
   tests/        test_patterns（编码性质）、test_parity（Python↔C++ 前向对拍）
-runs/           本地产物（语料、模型、日志），不入库
+../runs/nnue/   本地产物（语料、模型、日志），不入库；布局见 ../runs/README.md
 ```
 
 ## 现状（二期，2026-12-13）

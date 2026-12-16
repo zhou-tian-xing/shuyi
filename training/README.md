@@ -16,6 +16,7 @@
 | 计分互校 | `rule_probe.py`（独立实现） |
 | 目标分布闸门 | `target_stats.py` |
 | 把服务器产物拉回本地 | `pull.py` |
+| 模型选型与网络设计 | [../docs/MODELS.zh-CN.md](../docs/MODELS.zh-CN.md) |
 
 ---
 
@@ -184,8 +185,10 @@ python training/leaderboard.py
 让两侧用不同的访问数，权重完全相同：
 
 ```bash
-shuyi_selfplay_gpu --mode match --model models/b4c32-s42012-d595499.bin \\
-    --model-b models/b4c32-s42012-d595499.bin --visits 64 --visits-b 256 \\
+shuyi_selfplay_gpu --mode match \
+    --model runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin \
+    --model-b runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin \
+    --visits 64 --visits-b 256 \\
     --ruleset nopass --komi 0.5 --games 200
 ```
 
@@ -222,7 +225,8 @@ python training/rename_models.py --apply    # 改名并同步更新 manifest 里
 
 ```bash
 python release/build_release.py --cuda-build build-cuda     # 引擎与界面都取 CUDA 树
-python release/build_release.py --cuda-build build-cuda --model models/b4c32-s42012-d595499.bin
+python release/build_release.py --cuda-build build-cuda \
+    --model runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin
 ```
 
 - 权重是数据，不是产品：模型几乎每天都在变，二进制不是。没有模型也能启动，
@@ -449,7 +453,7 @@ komi 仍用 1.26——不过要重新标定，因为终局更早、颜色平衡�
 
 ### 2026-11-24 · 第一轮 v4 训练（3090，3 小时，3000 visits/步）
 
-配置：从 `models/b4c32-s34760-d470705.bin`（v3，A 盲）热启动，`--a-cond`、
+配置：从 `runs/training/b4c32-blocking-20261122/models/b4c32-s34760-d470705.bin`（v3，A 盲）热启动，`--a-cond`、
 `--a-anchor 1.26`、`--lr 5e-4`、14 epoch、自对弈 3000 visits/步 × 800 局/代、
 `--root-k 32 --top-k 16`、arena 120 局 @3000 visits、ELO 每代一次 @800 visits。
 
@@ -484,7 +488,7 @@ komi 仍用 1.26——不过要重新标定，因为终局更早、颜色平衡�
 | v4 gen_003 | 0.057 | 0.301 | 0.544 | 0.699 | 0.903 | 0.979 |
 | v3 `s34760` | 0.294 | 0.294 | 0.294 | 0.294 | 0.294 | 0.294 |
 
-发布模型：`models/b4c32-s42012-d595499.bin`（步数/数据是跨两轮的累计值：
+发布模型：`runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin`（步数/数据是跨两轮的累计值：
 34,760+7,252，470,705+202,770−77,976）。
 
 **租机器踩到的坑**（都已在仓库里修掉）：
@@ -548,7 +552,7 @@ komi 仍用 1.26——不过要重新标定，因为终局更早、颜色平衡�
 
 ```bash
 # 从现有模型继续：gen0 用已有数据微调，并与起点模型打一场 arena
-INIT_MODEL=models/b4c32-s34760-d470705.bin INIT_DATA="runs/training/b4c32-blocking-20261122/gen_00*/selfplay" VISITS=3000 GAMES=1200 GENERATIONS=6 bash training/run_generation.sh
+INIT_MODEL=runs/training/b4c32-blocking-20261122/models/b4c32-s34760-d470705.bin INIT_DATA="runs/training/b4c32-blocking-20261122/gen_00*/selfplay" VISITS=3000 GAMES=1200 GENERATIONS=6 bash training/run_generation.sh
 ```
 
 - gen0 的 `mode=warm`：不产新数据，`train_model --init-model <起点> --data <init-data>`，

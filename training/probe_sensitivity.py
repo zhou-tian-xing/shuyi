@@ -22,7 +22,7 @@ b*c 老网（globals=22）不接受 A，扫 A 时它的输出必然完全不变�
 对照组，也说明它的稳定不是本事，是 A 根本没进网络。
 
     python training/probe_sensitivity.py --shard runs/analysis/selfplay_sample/shard.bin \
-        --model models/b6c96-s305983-d3226791.bin \
+        --model runs/training/b6c96-nopass-20261126a/models/b6c96-s305983-d3226791.bin \
         --model runs/training/.../gen_008/models/tf2-b4c128nbt-s549279-d8858527.bin
 """
 from __future__ import annotations

@@ -17,6 +17,7 @@
 | [RULES.zh-CN.md](RULES.zh-CN.md) | 棋盘、落子、计分、A值、三套规则（现行/阻挡/无过手）的完整定义 |
 | [A_VALUE_ANALYSIS.zh-CN.md](A_VALUE_ANALYSIS.zh-CN.md) | A值的平局可达性：`P ∈ [-73, 73]` 的证明与 147 个见证 |
 | [plans/PLAN_BLOCK_RULE.zh-CN.md](plans/PLAN_BLOCK_RULE.zh-CN.md) | 阻挡规则的设计、实测数据、A值标定结果 |
+| [MODELS.zh-CN.md](MODELS.zh-CN.md) | 模型的选型入口（`runs/training`、`runs/leaderboard`）与主线网络设计 |
 
 ## 引擎
 
@@ -63,3 +64,5 @@
 
 > 报告里的命令路径可能还停留在旧目录结构（`tools/`、`training/`），
 > 现在的对应位置见 [MAINTAINERS.zh-CN.md](MAINTAINERS.zh-CN.md)。
+> 历史计划和报告里的 `models/...` 也是旧路径；当前权重在 `runs/training/`，选型看
+> `runs/leaderboard/`，完整约定见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。

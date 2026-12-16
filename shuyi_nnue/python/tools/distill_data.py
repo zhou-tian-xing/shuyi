@@ -23,7 +23,7 @@ visit distributions at 512+ visits) and labels them with the teacher in batches
 exercised end to end on one machine without a shard corpus.
 
     python shuyi_nnue/python/tools/distill_data.py --teacher <teacher.bin> \
-        --games 400 --policy random --out build/shuyi_nnue/runs/corpus.npz
+        --games 400 --policy random --out runs/nnue/corpus.npz
 """
 
 from __future__ import annotations

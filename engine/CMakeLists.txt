@@ -168,7 +168,7 @@ if(SHUYI_ENGINE_TESTS)
         tests/test_config.cpp
     )
     target_link_libraries(shuyi_tests PRIVATE shuyi_search)
-    # Tests read fixtures (data/score_witnesses.txt, models/shuyi_resnet_v1.bin)
+    # Tests read fixtures (data/score_witnesses.txt, data/test_models/classic-v2.bin)
     # from the repository root.
     target_compile_definitions(shuyi_tests PRIVATE
         SHUYI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."
@@ -204,7 +204,7 @@ if(SHUYI_ENGINE_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/../protocol/tests/visit_budget_smoke.py
                     $<TARGET_FILE:shuyi_engine>
-                    ${CMAKE_CURRENT_SOURCE_DIR}/../models/shuyi_resnet_v1.bin)
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../data/test_models/classic-v2.bin)
         set_tests_properties(shuyi_protocol shuyi_visit_budget PROPERTIES
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
     endif()

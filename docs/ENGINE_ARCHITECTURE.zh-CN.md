@@ -124,7 +124,12 @@ edgePrior[]       NN 先验 / 均匀先验
   - 输出：729 个 `(格子,数字)` 的 policy logits + 一个 value（当前行棋方胜率）；
     可选分数头输出终局 raw score；
   - 通道数/残差块数不是编译期常量：模型头记录 shape，C++ 运行时按头加载。
-    仓库里的 b4c32 是 32 通道 × 4 块，v1 基线是 16×2。
+  - 主线还支持 `SHUYINN5` 的 NBT + 注意力主干（版本 5–8，37/40 输入平面、24 维全局量、
+    三分类 ownership）；格式、层数和训练端入口见
+    [MODELS.zh-CN.md](MODELS.zh-CN.md)。
+- 仓库不再随附训练权重。测试夹具是 `data/test_models/classic-v2.bin`（16×2 v2）和
+  `blocking-v4.bin`（随机初始化的阻挡规则 v4）；实际模型在 `runs/training/`，按
+  `runs/leaderboard/` 选型，见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。
 - 网络推理只发生在 MCTS 的扩展/叶评估点；当前 value 已不再与随机 rollout 平均
   （`nnValueBlend=1.0`），以缩短短时限下的 NN 评估成本。
 - 权重从外部文件加载。`set_model` 会拒绝与当前规则不匹配的模型；缺少可加载模型时
@@ -221,7 +226,7 @@ info engine=mcts visits=20000 winrate=0.57 best=e5:7 moves=e5:7:0.57:9000,c4:3:0
 ## 9. 当前实现状态
 
 - `Position` 已有 81 位双字 bitboard、Zobrist 增量键、增量计分和 `validate()` 自检。
-- 终盘 ≤6 手用 negamax 精确求解，节点预算与墙钟双限。
+- 终盘 ≤10 手会尝试 negamax 精确求解，按短切片渐进进行，节点预算与墙钟双限。
 - `shuyi_engine.exe` 已实现命令循环、搜索工作线程、`stop` 取消、`info` 100ms 节流。
 - UI 通过 `CreateProcessW` + 匿名管道启动引擎；reader 线程入队，100ms Timer 消费并重绘。
 - MCTS 节点/边使用 SoA；`onPlay()` 尝试把根推进到对应子节点，失败则重置。
@@ -229,16 +234,16 @@ info engine=mcts visits=20000 winrate=0.57 best=e5:7 moves=e5:7:0.57:9000,c4:3:0
   v3/v4 是 37 个（再加 18 个手牌平面）；全局向量 v3 为 22 维、v4 为 24 维
   （末尾 A/10 与 |A|/10，这样 A 才是网络的输入而不只是终局判定的一部分）。
   策略头输出 729 个 `(格子,数字)` logits，价值头融合双方手牌、行棋方、当前局面分、
-  手数、空格数。仓库基线模型 `models/shuyi_resnet_v1.bin` 是 16×2，
-  仓库里的 `models/b4c32-*.bin` 是 4 块 32 通道（发布包不带权重）；
-  服务器训练脚本默认 32×4，导出格式相同。
+  手数、空格数。仓库不再保存训练权重；测试夹具是 `data/test_models/classic-v2.bin`
+  （16×2 v2），实际模型和选型见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。
 - 根节点支持 Dirichlet 噪声；`shuyi_selfplay` 以根访问分布为 policy target、
   终局胜负为 value target 生成 v2 数据，`training/train_model.py` 用 PyTorch
   训练并导出 C++ 可直接推理的二进制权重；`training/pipeline.py` 负责
   15 代自对弈、训练、双模型晋升的编排。
 - 当前默认融合为 `0.5 * policy + 0.5 * uniform`、纯 value head
-  （`nnValueBlend=1.0`）；MCTS-NN 根宽度按 `max(32, visits/16)` 自动开
-  （512 visits 为 32），内部节点 `mctsMaxChildren=48`，最后 6 手不剪宽。
+  （`nnValueBlend=1.0`）；根宽度渐进打开（开 8 个，之后每约 16 次访问多开一个，
+  上限 64；`search.root_width > 0` 可钉死），内部节点 `mctsMaxChildren=48`，
+  最后 6 手不剪宽。
 - ELO 工具已实现随机基准、先后手交替、随机开局、Bradley-Terry 拟合和 200 次 bootstrap CI。
 
 ### 异步协议的一个细节

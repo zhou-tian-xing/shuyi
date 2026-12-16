@@ -4,7 +4,7 @@
 #
 #   bash training/run_generation.sh                        # 8 generations
 #   GENERATIONS=6 VISITS=3000 bash training/run_generation.sh
-#   INIT_MODEL=models/b4c32-s34760-d470705.bin \
+#   INIT_MODEL=runs/training/b4c32-blocking-20261122/models/b4c32-s34760-d470705.bin \
 #   INIT_DATA="runs/training/b4c32-blocking-20261122/gen_00*/selfplay" bash training/run_generation.sh
 #
 # INIT_MODEL/INIT_DATA continue from an existing model instead of starting a

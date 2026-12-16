@@ -257,8 +257,8 @@ GPU 上约 1 分钟（首 epoch 有 CUDA 预热）。这次开局诊断 `corner=
 
 二进制格式 `SHUYINN2` 头部记录 `channels / blocks / inputs / globals`，
 C++ `PolicyValueNet` 运行时按头部加载。因此服务器训练的 32×4 模型可以
-直接被 Windows UI 的 `mcts_nn` 使用；旧的 16×2 `shuyi_resnet_v1.bin`
-（v2 头 + 19 平面，`kResInputPlanes`）也仍能加载。
+直接被 Windows UI 的 `mcts_nn` 使用；v2 格式的 16×2 小模型仍能加载，
+现在只留作 `data/test_models/classic-v2.bin` 回归夹具（不是发布权重）。
 
 ## 7. 自对弈数据格式（v2）
 
@@ -314,9 +314,10 @@ python training/diagnose_openings.py \
 
 - 每代晋升只看对上一代的 40 局，置信区间很宽；不要把单代 0.55 当作真实
   ELO 提升。正式结论用 `shuyi_tournament`/`shuyi_match` 跑更多局。
-- 服务器训练完成后，把 `runs/training/<run>/models/b4c32-s<steps>-d<data>.bin`
-  放进仓库 `models/`，在 UI 里选择 MCTS+NN 即可（名字保持原样，别改成
-  `shuyi_resnet_*.bin`：UI 按名字里的 `s`/`d` 排序显示）；
+- 服务器训练完成后，权重留在 `runs/training/<run>/gen_XXX/models/`；从仓库根启动
+  UI 时它会扫描到这些模型，在 引擎 → MCTS + 网络 里选择即可（名字保持原样，别改成
+  `shuyi_resnet_*.bin`：UI 按名字里的 `s`/`d` 排序显示）。仓库本身不再有顶层
+  `models/`，模型选型入口见 [MODELS.zh-CN.md](MODELS.zh-CN.md)；
 - 如果 final ELO 仍不理想，优先增加 `--games-per-gen`、`--time-ms` 和
   `--promotion-games`，而不是只堆 epoch。自对弈数据质量比重复拟合旧数据更重要。
 

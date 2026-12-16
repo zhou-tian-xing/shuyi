@@ -14,7 +14,7 @@ from engine_client import EngineProcess
 
 REPO = Path(__file__).resolve().parents[2]
 # A classic-rule network: the classic/blocking mismatch is part of the contract.
-MODEL = REPO / "models" / "shuyi_resnet_v1.bin"
+MODEL = REPO / "data" / "test_models" / "classic-v2.bin"
 
 
 def check(condition, message):

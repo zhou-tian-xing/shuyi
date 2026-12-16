@@ -2,7 +2,7 @@
 """Diagnose where the policy net wants to play in the opening.
 
 Example:
-  python training/diagnose_openings.py --model models/shuyi_resnet_v2.bin \
+  python training/diagnose_openings.py --model runs/training/b6c96-nopass-20261126a/models/b6c96-s305983-d3226791.bin \
       --data runs/run_xxx/gen_*/selfplay/shard_*.bin --ply 8
 """
 import argparse
