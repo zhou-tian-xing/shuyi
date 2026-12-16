@@ -1082,10 +1082,10 @@ void applyEngineAnalysis(int node, const std::string& payload, const std::string
     // answers for the cell under the pointer, the board can paint it.
     noteHoverOwnership(view);
     noteSnapshotRate(commandId, view);
-    // A snapshot is not a search: it must not claim to be analysing a position the
-    // user paused.  An automatic run keeps its own "自动分析 k/n" line instead of
-    // "分析中", which would only say what the run already implies.
-    if (!g_snapshot && !g_auto.active) {
+    // A snapshot is not a search, and a stop still draining its last `info` already
+    // belongs to the pause: neither may claim the position is still being analysed.
+    // An automatic run keeps its own "自动分析 k/n" line instead.
+    if (!g_snapshot && !g_auto.active && g_analysisOn && !g_analysisStopping) {
         g_engineMessage = g_enginePending ? L"引擎思考中…" : L"分析中…";
     }
     if (!g_record.contains(node)) return;
