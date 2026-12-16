@@ -20,9 +20,26 @@ printf '\n最近完成的代\n'
 if [ -s "$RUN/generations.jsonl" ]; then tail -3 "$RUN/generations.jsonl"; fi
 printf '\n训练链进度\n'
 tail -5 "$RUN/oneway.log"
-latest=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|self-play done|training begins|trained:|done;).*/\1 \2/p' "$RUN/oneway.log" | tail -1)
+latest=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|self-play done|training begins|trained:|done;|search Value trial (begins|done|failed)).*/\1 \2/p' "$RUN/oneway.log" | tail -1)
 current=${latest%% *}
-if [ -n "$current" ]; then
+if [[ "$latest" == "$current search Value trial "* ]]; then
+    trial="${current}a"
+    if [ -s "$RUN/$trial/train.log" ]; then
+        printf '\n%s/train.log\n' "$trial"
+        grep '^epoch .* train=' "$RUN/$trial/train.log" | tail -1
+        tail -2 "$RUN/$trial/train.log" | cut -c1-280
+    fi
+    if [ -f "$RUN/$trial/arena.log" ]; then
+        printf '\n%s/arena.log\n' "$trial"
+        if [ -s "$RUN/$trial/arena.log" ]; then
+            tail -2 "$RUN/$trial/arena.log" | cut -c1-280
+        elif [ "$latest" = "$current search Value trial begins" ]; then
+            printf '等待评测输出首批局数。\n'
+        fi
+    elif [ ! -s "$RUN/$trial/train.log" ] && [ "$latest" = "$current search Value trial begins" ]; then
+        printf '\n%s/train.log\n等待训练输出。\n' "$trial"
+    fi
+elif [ -n "$current" ]; then
     for name in selfplay.log train.log arena_vs_parent.log; do
         path="$RUN/$current/$name"
         if [ -s "$path" ]; then
