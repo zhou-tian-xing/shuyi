@@ -33,7 +33,7 @@ from shuyi_nnue.board import Board, legal_masks  # noqa: E402
 from shuyi_nnue import export, patterns  # noqa: E402
 
 TEACHER = REPO / "runs/training/tf2-b12c336nbt2-nopass-20261208/gen_019/models/tf2-b12c336nbt2-s1181419-d22463501.bin"
-MODEL = REPO / "runs/nnue/nnue_v2a.bin"
+MODEL = REPO / "runs/nnue/models/nnue_v2a.bin"
 NNUE_MOVE = REPO / "build/shuyi_nnue/nnue_move.exe"
 
 

@@ -23,7 +23,7 @@ The teacher is the v5 trunk; "one-ply" means the head is evaluated on the positi
 after the move and the sign is flipped, which is exactly what a depth-1 leaf does.
 
     python shuyi_nnue/python/tools/diagnose_value.py --positions 8 --model \
-        runs/nnue/nnue_v2a.bin
+        runs/nnue/models/nnue_v2a.bin
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def spread(values: np.ndarray, k: int) -> float:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--positions", type=int, default=8)
-    parser.add_argument("--model", default=str(REPO / "runs/nnue/nnue_v2a.bin"))
+    parser.add_argument("--model", default=str(REPO / "runs/nnue/models/nnue_v2a.bin"))
     parser.add_argument("--top", type=int, default=20)
     parser.add_argument("--root-cells", type=int, default=40,
                         help="root cell shortlist the C++ search uses")

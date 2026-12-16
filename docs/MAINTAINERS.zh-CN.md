@@ -16,7 +16,8 @@
 ├── tools/           开发工具：bench、证明检查、自对弈、锦标赛。不随发布
 ├── training/        Python 训练流水线。不随发布
 ├── release/         打包脚本（alpha 包由这里生成）
-├── data/            共享测试夹具（终局见证、data/test_models/ 的小模型）
+├── conclusions/     结论与证据：FINDINGS、终局分数见证、ONNX 对照报告、同步校验
+├── data/            回归测试夹具（data/test_models/ 的两个小模型）
 ├── runs/            训练与评测输出（不入库；权重在 runs/training/，榜单在 runs/leaderboard/）
 ├── shuyi_nnue/      NNUE：模式码本求值器 + PVS α-β 搜索 + 训练/导出/对拍（一期，独立构建）
 ├── docs/            规则、架构、评测方法、计划、历次运行报告

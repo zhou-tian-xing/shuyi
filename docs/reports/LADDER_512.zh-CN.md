@@ -87,6 +87,6 @@
 python training/pair_budget.py --table runs/leaderboard/matches_64.csv \
     --budget 23500 --visits 512 --keep '^b6c96-' --cap 2000 \
     --plan runs/analysis/plan_512.json
-# 服务器上：
-bash runs/diagnosis/ladder512.sh
+# 原服务器一次性脚本 runs/diagnosis/ladder512.sh 已删除；按上面的 plan 用
+# training/roundrobin.py 在服务器上跑该批对局。
 ```

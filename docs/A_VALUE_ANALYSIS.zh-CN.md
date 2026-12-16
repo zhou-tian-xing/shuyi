@@ -111,7 +111,7 @@ L9 = 2|N9| - (被红 9 覆盖的 N9 格数)
 P = 81 - L ≤ 81 - 8 = 73
 ```
 
-这个上界可以取到：`data/score_witnesses.txt` 中分数为 73 的终局给出了达到上界的构造。
+这个上界可以取到：`conclusions/score_witnesses.txt` 中分数为 73 的终局给出了达到上界的构造。
 
 程序输出（`./build/shuyi_a9_lemma.exe`）：
 
@@ -141,7 +141,7 @@ max P = 73,   min P = -73
 
 ### 3.3 中间每个整数都可取到
 
-`data/score_witnesses.txt` 给出 147 个终局见证，分别对应
+`conclusions/score_witnesses.txt` 给出 147 个终局见证，分别对应
 
 ```
 -73, -72, ..., -1, 0, 1, ..., 72, 73
@@ -170,7 +170,7 @@ max P = 73,   min P = -73
 文件校验和（SHA-256）：
 
 ```
-5ae25986f67b9429e592b724b0b918de4d1db6c6fee8fd9c13cdc77ce2d2869b  data/score_witnesses.txt
+5ae25986f67b9429e592b724b0b918de4d1db6c6fee8fd9c13cdc77ce2d2869b  conclusions/score_witnesses.txt
 ```
 
 > 见证由 `tools/research/komi_explore.cpp` 中的局部搜索发现，但搜索过程不参与证明。证明链是：
@@ -230,7 +230,7 @@ ctest --test-dir build --output-on-failure
 若需要重新生成见证（非证明步骤，使用随机局部搜索）：
 
 ```bash
-./build/shuyi_explore.exe ladder 0 1200000 20261121 > data/score_witnesses.txt
+./build/shuyi_explore.exe ladder 0 1200000 20261121 > conclusions/score_witnesses.txt
 ```
 
 该命令会尝试为 `-73` 到 `73` 的每个分数寻找终局；生成后仍应运行测试重新验证。

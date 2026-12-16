@@ -194,7 +194,7 @@ The CPU EP result is therefore a handicap; the CUDA EP is now wired.
 Controls: b10 vs b10 through the same harness split 1–1 by colour (no harness
 bias), and b10 beat the shipped `b6c96-s305983` 2–0 at 64 visits.  Full game
 records, per-game margins and the control JSON are in
-[`../runs/onnx_match/main_20261201/summary.md`](../runs/onnx_match/main_20261201/summary.md)
+[`../conclusions/onnx_match/main_20261201/summary.md`](../conclusions/onnx_match/main_20261201/summary.md)
 (git-ignored).
 
 This is a small sample (12 games, correlated openings), and the hardware differed

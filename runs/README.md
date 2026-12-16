@@ -42,35 +42,38 @@
 4. **`s`/`d` 是整条链的累计值**，不是"这次训练"的计数：接着
    `b4c32-s34760-d470705` 训出来的 gen0 是 `-s36776-`。历史文件已用
    `training/rename_models.py` 对齐，所以 `training/b4c32-blocking-20261123`
-   的第三代现在就叫 `b4c32-s42012-d595499.bin`，与 `models/` 里发出去的是同一个名字。
+   的第三代现在就叫 `b4c32-s42012-d595499.bin`。源码树没有 `models/`，发布副本由打包脚本
+   放进界面包。
 
-5. **同一份权重只出现一次**：`models/` 里的发布副本和 `runs/training/<run>/models/`
-   里产出它的副本字节相同，界面菜单按内容去重、只显示路径更浅的那个
-   （`models/b4c32-s42012-d595499.bin` 与那个 run 里同名的那份就是一对，
-   只是发布副本在 `models/`，产出副本在 run 目录）。
+5. **同一份权重只出现一次**：`runs/training/<run>/models/` 只留产出副本；发布时再由
+   打包脚本复制进界面包的 `models/`。界面菜单按内容去重。
 
 ## 布局
 
 ```
 runs/
-├── training/                       真正用来出模型的 run
+├── training/                       真正用来出模型的 run（独立记录，不做去重/删除）
 │   ├── b4c32-blocking-20261122/    blk1：阻挡规则 6 代，b4c32 第一代基线
 │   ├── b4c32-blocking-20261123/    acon：A 进网络（v4）+ 热启动，4 代
 │   └── b6c96-nopass-20261124/      两小时试水：nopass，随机起步，5 代
-├── smoke/                          pipeline 冒烟测试，几秒一轮，不产出可用模型
-│   ├── acond-20261123/             A 条件化管线（dry/dry2/dry3/e2e）
-│   ├── b2c16-20261122/             小模型全流程（3 代 × 8 局）
-│   └── b2c16-oneply-20261122/      单步价值自对弈探针
+├── nnue/                           shuyi_nnue 的产物，按类型分目录
+│   ├── models/                     导出的 SHUYINUE 模型（当前/测试默认引用的）
+│   ├── checkpoints/                PyTorch 检查点
+│   ├── corpora/                    训练语料 .npz
+│   ├── shards/                     原始自对弈分片 .zst
+│   └── matches/                    对局原始 JSON
+├── eval/                           按预算组织的两两对局原始结果（排行榜/报告的数据）
+├── leaderboard/                    当前榜单表、来源账本、历史榜与旧源数据
 ├── probes/                         一次性测量输出，纯记录，不参与训练
 │   ├── arena/                      横向对局矩阵（blocking / blocking512 / probe）
 │   ├── avalue/                     A 值标定（komi 扫描）
 │   ├── branching/                  分支因子测量
-│   └── elo/                        早期 elo 合并结果
-├── eval/                           按预算组织的两两对局（排行榜的原始数据）
-│   ├── v64/                        15 个模型 × 105 对 × 20 局，2100 局
-│   ├── v128/                       同一批模型，128 visits
-│   └── v256/                       6 个代表模型，256 visits（跨预算对照）
-├── nnue/                           shuyi_nnue 的语料、模型、检查点与实验日志
+│   ├── elo/                        早期 elo 合并结果
+│   ├── a_balance/ cpuct/ utility/  搜索/效用/A 值对照
+│   ├── eval_a1/                    A=1 的三份对照对局
+│   └── teacher_ab/                 教师访问预算 A/B 实验
+├── onnx_match/                     与 Numerith ONNX 对照的原始结果（手写摘要见 conclusions/）
+├── analysis/                       分析用样本和计划
 └── archive/                        已结束的历史 run，不再追加
     ├── b2c16-classic-20261122/     onehour：16×2，15 代
     ├── b10c128-classic-20261122/   b10c128 三小时（结论：容量不是瓶颈）
@@ -79,9 +82,14 @@ runs/
     └── …
 ```
 
+跨实验的结论和终局见证不在 `runs/` 里：它们在仓库根目录的 [`conclusions/`](../conclusions/README.md)
+（`FINDINGS.md`、`SYNC.md`、`score_witnesses.txt`、`onnx_match/` 摘要）。`data/` 只剩
+`data/test_models/` 的两个回归测试夹具。
+
 ## shuyi_nnue 产物
 
-`runs/nnue/` 是 `shuyi_nnue/` 的语料、模型、检查点和实验日志，格式与命名见
+`runs/nnue/` 是 `shuyi_nnue/` 的语料、模型和检查点，按 `models/`、`checkpoints/`、
+`corpora/`、`shards/`、`matches/` 分目录。格式与命名见
 [`../shuyi_nnue/README.md`](../shuyi_nnue/README.md)。它和主线 MCTS 训练产物分开：
 主线模型名是 `b<blocks>c<channels>-s<steps>-d<samples>.bin`，NNUE 模型是 `SHUYINUE`。
 原始分片目前只保留 `.zst` 压缩文件，需要时解压；`build/shuyi_nnue/runs` 不再使用。
@@ -201,12 +209,12 @@ A 输入，会自己补偿。结论在 `docs/RULES.zh-CN.md` §4.4。
 
 | 取回的东西 | 落到哪里 |
 | --- | --- |
-| 模型权重（105 个文件 / 538 MB） | `training/<run>/models/`；其中 29 个是新文件，76 个按 sha256 判定与本地已有字节相同、直接跳过。teacher_ab 的四个臂归 `diagnosis/teacher_ab/` |
+| 模型权重（105 个文件 / 538 MB） | `training/<run>/models/`；其中 29 个是新文件，76 个按 sha256 判定与本地已有字节相同、直接跳过。teacher_ab 的四个臂归 `probes/teacher_ab/` |
 | manifest、plan、日志、`gen_XXX/arena/`、`train_summary.json`、`train_metrics.csv` | `training/<run>/`（11 份 manifest、57 份 `match.json`、215 个 log） |
 | 评测原始 JSON | `eval/{b10arms,b10windows,b6c96-nopass-20261127a-v256,b6c96-nopass-20261127a-v512,value64,ladder512,…}` |
 | 排行榜 | `leaderboard/matches_{64,128,256,512}.csv`（与本地同内容，未覆盖） |
 
-合并脚本是 `diagnosis/merge_server_data.py`：按 sha256 去重，同名但内容不同只报告不覆盖。
+当时的合并脚本按 sha256 去重，同名但内容不同只报告不覆盖；该一次性脚本已随旧服务器清理删除。
 
 **没取的（都能重建，所以不占地方）**：`gen_XXX/selfplay/shard_*.bin`（约 30 GB，参数和
 种子在 manifest 里）、`gen_XXX/checkpoints/*.pt`（续训的优化器状态）、conda 环境、
@@ -228,3 +236,26 @@ A 输入，会自己补偿。结论在 `docs/RULES.zh-CN.md` §4.4。
 
 `training/b10c128-grow`（扩宽的起点，字节等同 `training/b10c128-init/b10c128-s346359-d3675586.bin`）
 和 `training/b10c128-plan` 也一并回来，是那一轮扩宽的输入和计划。
+
+## 2026-12-16 整理记录
+
+`training/` 一行未动；其余目录按“结论 / 原始数据 / 临时产物”重新归类：
+
+- **结论迁到 `conclusions/`**：`FINDINGS.md`、`SYNC.md`、`data/score_witnesses.txt`，
+  以及 `onnx_match/*/summary.md` 手写报告。`data/` 现在只剩两个测试模型夹具。
+- **删除的临时/过期目录**：`logs/`（旧运行日志）、`smoke/`（pipeline 冒烟）、
+  `avalue/`（旧源码快照和 smoke）、`eval-stale/`（与 `eval/v512-20261201/` 重复）、
+  `search_util/`（无元数据的一次性对局 CSV）、`diagnosis/`（旧服务器一次性脚本）。
+- **合并进 `probes/` 的实验**：`a_balance/`、`cpuct/`、`utility/`、`eval-a1/` 和
+  `diagnosis/teacher_ab/`；`FINDINGS.md` 里的路径引用同步更新。
+- **ONNX 对照**：删除 `smoke/`、`smoke_cuda/`、被 genmove 修复作废的
+  `tf2_vs_onnx_20261205/` 与 `..._after_genmove_fix/`，其余原始 JSON 留在
+  `onnx_match/`，摘要移到 `conclusions/onnx_match/`。
+- **评测目录**：去掉空目录、旧服务器一次性启动脚本、临时日志和匿名 A/B 测试
+  （`fill64/`、`t_micro/`）；有来源/文档引用的原始对局结果保留。
+- **排行榜**：删除 `.bak*` 和与当前表字节相同的 `legacy/matches_256.csv`；历史表与
+  旧源数据保留。
+- **NNUE**：相同模型副本只留一份，删除 smoke/随机测试/一次性分析脚本和过期中间产物；
+  保留当前模型（`v6_s10`、`v5_s5`）、文档/工具引用的旧基线与对应检查点、当前训练语料
+  （`gen024..027`）及被引用的 `gen020`/`gen022`/`teacher400k`。模型、检查点、语料、
+  分片、对局分别归到 `models/`、`checkpoints/`、`corpora/`、`shards/`、`matches/`。

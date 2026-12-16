@@ -29,7 +29,7 @@ GPU build，CUDA 12.4 + cuDNN 9），`--backend auto` 默认走 CUDA、失败回
 | 同为 1000 ms/步 | 6 | **6–0–0** | 1.000 | +2.00 | 934 | 948 |
 
 控制组：主线 b10 打自己 1–0–1（同模型红黑各胜，对局流程无偏向）；b10 打
-`b6c96-s305983` 2–0。逐局记录见 `runs/onnx_match/main_20261201/summary.md`。
+`b6c96-s305983` 2–0。逐局记录见 `conclusions/onnx_match/main_20261201/summary.md`。
 
 **关键读法**：它不是靠算力赢的。64 visits 那一组它每步 1792 ms，主线 170 ms——它每步慢
 10.6 倍；换成"同样 1000 ms/步"它仍然 6–0。所以差距在**每次评估的质量**，也就是
@@ -142,7 +142,7 @@ A/B（同一个 b10c128、CUDA、512/64 visits、3 开局 × 红黑互换）：
 所以 **只把 Q 换成目差不是免费提升**：当前 b10 的 score head 是 `--score-weight 0.5`
 的辅助头，单独驱动搜索在低 visits 下反而更弱。这与本报告 §6 的判断一致：
 **分差目标 + 分差头/池化 + 分差搜索要一起改**，只接搜索这一项不够。原始结果见
-`runs/onnx_match/search_ab/summary.md`。
+`conclusions/onnx_match/search_ab/summary.md`。
 
 ---
 

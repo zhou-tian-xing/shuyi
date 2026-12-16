@@ -135,7 +135,7 @@ bool buildPosition(const Witness& witness, Position& position, std::string& erro
 } // namespace
 
 int runKomiTests() {
-    const std::string path = std::string(SHUYI_SOURCE_DIR) + "/data/score_witnesses.txt";
+    const std::string path = std::string(SHUYI_SOURCE_DIR) + "/conclusions/score_witnesses.txt";
     std::vector<Witness> witnesses;
     std::string error;
     CHECK(parseWitnesses(path, witnesses, error));

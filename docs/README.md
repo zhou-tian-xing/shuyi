@@ -2,6 +2,12 @@
 
 维护者先看 [MAINTAINERS.zh-CN.md](MAINTAINERS.zh-CN.md)（文件地图：每个文件在哪、干什么）。
 
+## 结论与证据
+
+| 文档 | 内容 |
+|---|---|
+| [../conclusions/README.md](../conclusions/README.md) | 结论索引：对局结论、147 个终局分数见证、ONNX 对照报告、同步校验 |
+
 ## 两个产品
 
 | 文档 | 内容 |

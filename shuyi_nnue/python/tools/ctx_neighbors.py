@@ -45,8 +45,8 @@ def build_ctx(boards, sides, plies, raw, a_half, codebook, chunk=8192):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default=str(REPO / "runs/nnue/corpus_gen020.npz"))
-    parser.add_argument("--model", default=str(REPO / "runs/nnue/nnue_v2a.bin"))
+    parser.add_argument("--data", default=str(REPO / "runs/nnue/corpora/corpus_gen020.npz"))
+    parser.add_argument("--model", default=str(REPO / "runs/nnue/models/nnue_v2a.bin"))
     parser.add_argument("--positions", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=5)
     args = parser.parse_args()

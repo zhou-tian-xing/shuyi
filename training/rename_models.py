@@ -88,14 +88,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--include-smoke", action="store_true",
-                    help="also rename runs/smoke (pipeline tests, not a lineage)")
     args = ap.parse_args(argv)
 
     plans = []
     for manifest in sorted((REPO / "runs").rglob("manifest.json")):
-        if not args.include_smoke and "smoke" in manifest.parts:
-            continue
         try:
             actions = plan_for(manifest)
         except Exception as exc:  # noqa: BLE001 - one broken run must not stop the scan

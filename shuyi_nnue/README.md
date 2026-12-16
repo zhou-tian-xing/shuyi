@@ -41,7 +41,7 @@ python/
   shuyi_nnue/   patterns（编码）、board（规则）、model（torch）、export（读写格式）
   tools/        distill_data（教师标注）、train_distill（训练+导出）
   tests/        test_patterns（编码性质）、test_parity（Python↔C++ 前向对拍）
-../runs/nnue/   本地产物（语料、模型、日志），不入库；布局见 ../runs/README.md
+../runs/nnue/   本地产物（models / checkpoints / corpora / shards / matches），不入库；布局见 ../runs/README.md
 ```
 
 ## 现状（二期，2026-12-13）

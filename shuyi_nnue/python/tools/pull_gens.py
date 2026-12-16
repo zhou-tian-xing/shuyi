@@ -31,6 +31,7 @@ REPO = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 RUNS = REPO / "runs/nnue"
 SHARDS = RUNS / "shards"
+CORPORA = RUNS / "corpora"
 REMOTE = "/root/shuyi/runs/training/tf2-b12c336nbt2-nopass-20261208"
 
 
@@ -71,9 +72,10 @@ def main() -> int:
     args = parser.parse_args()
 
     SHARDS.mkdir(parents=True, exist_ok=True)
+    CORPORA.mkdir(parents=True, exist_ok=True)
     for gen in parse_gens(args.gens):
         tag = f"gen{gen:03d}"
-        corpus = RUNS / f"corpus_{tag}.npz"
+        corpus = CORPORA / f"corpus_{tag}.npz"
         if corpus.exists():
             print(f"{tag}: corpus already present", flush=True)
             continue

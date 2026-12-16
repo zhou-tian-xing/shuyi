@@ -168,7 +168,7 @@ if(SHUYI_ENGINE_TESTS)
         tests/test_config.cpp
     )
     target_link_libraries(shuyi_tests PRIVATE shuyi_search)
-    # Tests read fixtures (data/score_witnesses.txt, data/test_models/classic-v2.bin)
+    # Tests read fixtures (conclusions/score_witnesses.txt, data/test_models/classic-v2.bin)
     # from the repository root.
     target_compile_definitions(shuyi_tests PRIVATE
         SHUYI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/.."

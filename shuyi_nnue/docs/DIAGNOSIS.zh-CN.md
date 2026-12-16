@@ -223,8 +223,8 @@ value 2.40 / scoreMAE 1.23），之后变差；3 epoch 排程的末端（余弦�
 
 ```
 python shuyi_nnue/python/tools/gate_probe.py \
-    --match runs/nnue/match_gate_v2m32b_v0.json \
-    --model runs/nnue/nnue_v2m32b_best.bin
+    --match runs/nnue/matches/match_gate_v2m32b_v0.json \
+    --model runs/nnue/models/nnue_v2m32b_best.bin
 ```
 
 10 局、539 个局面，A=1.0，行动方终局分差 std 10.6、|分差|≥8 占 70%：

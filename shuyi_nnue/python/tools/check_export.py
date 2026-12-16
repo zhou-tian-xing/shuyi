@@ -10,7 +10,7 @@ suggest, with no error anywhere.
 `numpy_forward` is bit-exact with the C++ (`test_parity`), so comparing it with
 the torch forward measures exactly what the export costs.
 
-    python shuyi_nnue/python/tools/check_export.py --model runs/nnue/nnue_v2a.bin
+    python shuyi_nnue/python/tools/check_export.py --model runs/nnue/models/nnue_v2a.bin
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ POLICY = 729
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default=str(REPO / "runs/nnue/corpus_gen020.npz"))
-    parser.add_argument("--model", default=str(REPO / "runs/nnue/nnue_v2a.bin"))
+    parser.add_argument("--data", default=str(REPO / "runs/nnue/corpora/corpus_gen020.npz"))
+    parser.add_argument("--model", default=str(REPO / "runs/nnue/models/nnue_v2a.bin"))
     parser.add_argument("--positions", type=int, default=2048)
     args = parser.parse_args()
 
