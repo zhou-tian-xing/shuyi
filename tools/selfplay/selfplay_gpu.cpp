@@ -317,7 +317,7 @@ struct Options {
     std::string nameB = "B";
     // --model-b random: side B plays uniform-random moves (the Elo anchor).
     bool randomB = false;
-    std::string out = "data/selfplay.bin";
+    std::string out = "runs/selfplay.bin";
     std::string jsonOut;
     std::string csvOut;
     std::string dumpFeatures;

@@ -44,7 +44,7 @@ def main(argv):
         print(__doc__)
         return 2
     binary = Path(argv[1])
-    model = Path(argv[2]) if len(argv) > 2 else REPO / "data" / "test_models" / "classic-v2.bin"
+    model = Path(argv[2]) if len(argv) > 2 else REPO / "fixtures" / "classic-v2.bin"
     problems = []
 
     for kind in ("mcts", "mcts_nn"):

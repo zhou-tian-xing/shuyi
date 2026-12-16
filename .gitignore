@@ -12,7 +12,7 @@ __pycache__/
 *.pyc
 # Training runs: models, self-play data and logs are big binaries produced by the
 # training scripts (and on the server), not source.  The source tree keeps only
-# the small regression fixtures under data/test_models/.  runs/README.md is
+# the small regression fixtures under fixtures/.  runs/README.md is
 # tracked: it is the document that says what the layout is and how things are
 # named.
 runs/*

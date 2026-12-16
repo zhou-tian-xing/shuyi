@@ -54,7 +54,7 @@ python training/remote_deploy.py \
   --setup --start --workers 24
 ```
 
-助手会排除 `build/`、`runs/`、`.venv/` 和 `data/*.bin`，在服务器上重新构建。
+助手会排除 `build/`、`runs/` 和 `.venv/`，在服务器上重新构建。
 
 脚本会：
 
@@ -258,7 +258,7 @@ GPU 上约 1 分钟（首 epoch 有 CUDA 预热）。这次开局诊断 `corner=
 二进制格式 `SHUYINN2` 头部记录 `channels / blocks / inputs / globals`，
 C++ `PolicyValueNet` 运行时按头部加载。因此服务器训练的 32×4 模型可以
 直接被 Windows UI 的 `mcts_nn` 使用；v2 格式的 16×2 小模型仍能加载，
-现在只留作 `data/test_models/classic-v2.bin` 回归夹具（不是发布权重）。
+现在只留作 `fixtures/classic-v2.bin` 回归夹具（不是发布权重）。
 
 ## 7. 自对弈数据格式（v2）
 

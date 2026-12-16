@@ -14,4 +14,4 @@
 - **`runs/` 里的实验报告**仍和原始数据放在一起（例如 `runs/probes/arena/*/REPORT.md`、`runs/archive/*/elo_gen_*/ELO_REPORT.md`），由对应脚本生成，不搬到这里。
 - **当前强弱榜**是 `runs/leaderboard/leaderboard.md`（生成文件），按 `docs/MODELS.zh-CN.md` 使用。
 - 历史运行报告和设计文档在 [`docs/reports/`](../docs/reports/) 与 [`docs/`](../docs/)。
-- `data/` 现在只剩 `data/test_models/` 的两个回归测试夹具（`classic-v2.bin`、`blocking-v4.bin`）。
+- 回归测试夹具在仓库根目录的 `fixtures/`（`classic-v2.bin`、`blocking-v4.bin`）。

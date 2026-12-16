@@ -7,7 +7,7 @@ the moves.  The match harness reads the engine number, so this is the end-to-end
 check that the number matches the rules.
 
     python tools/research/terminal_score_probe.py
-    python tools/research/terminal_score_probe.py --model data/test_models/classic-v2.bin \
+    python tools/research/terminal_score_probe.py --model fixtures/classic-v2.bin \
         --ruleset classic --games 3 --visits 16
 """
 import argparse
@@ -50,7 +50,7 @@ def play(engine, visits, a):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", default=str(ROOT / "build" / "shuyi_engine.exe"))
-    parser.add_argument("--model", default=str(ROOT / "data" / "test_models" / "classic-v2.bin"))
+    parser.add_argument("--model", default=str(ROOT / "fixtures" / "classic-v2.bin"))
     parser.add_argument("--ruleset", default="classic",
                         choices=("classic", "blocking", "nopass"))
     parser.add_argument("--games", type=int, default=3)

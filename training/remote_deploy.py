@@ -9,11 +9,10 @@ variable so it never appears in the process list:
   python training/remote_deploy.py --host 1.2.3.4 --user ubuntu \
       --remote-dir /home/ubuntu/shuyi --setup --start --generations 8
 
-The archive excludes build/, runs/, .venv/ and data/*.bin; the server rebuilds
+The archive excludes build/, runs/ and .venv/; the server rebuilds
 the C++ binaries with training/setup_ubuntu.sh.
 """
 import argparse
-import fnmatch
 import io
 import os
 import shlex
@@ -40,8 +39,6 @@ def build_archive(path):
                 full = Path(root) / name
                 relative = full.relative_to(REPO)
                 if any(part in exclusions for part in relative.parts):
-                    continue
-                if fnmatch.fnmatch(str(relative), "data/*.bin"):
                     continue
                 if name.endswith((".pyc", ".o", ".obj", ".exe")):
                     continue

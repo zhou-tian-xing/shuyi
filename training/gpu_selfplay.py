@@ -418,7 +418,7 @@ def main(argv=None):
     ap.add_argument("--opening", type=int, default=2)
     ap.add_argument("--seed", type=int, default=20261122)
     ap.add_argument("--game-offset", type=int, default=0)
-    ap.add_argument("--out", default="data/selfplay.bin")
+    ap.add_argument("--out", default="runs/selfplay.bin")
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--komi", type=float, default=1.0, help="points awarded to Red")
     ap.add_argument("--device", default="cuda")

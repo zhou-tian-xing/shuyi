@@ -53,7 +53,7 @@ def main(argv=None):
     ap.add_argument("--opening", type=int, default=2)
     ap.add_argument("--seed", type=int, default=99)
     ap.add_argument("--komi", type=float, default=-5.0)
-    ap.add_argument("--out", default="data/oneply.bin")
+    ap.add_argument("--out", default="runs/oneply.bin")
     args = ap.parse_args(argv)
 
     G.KOMI = float(args.komi)

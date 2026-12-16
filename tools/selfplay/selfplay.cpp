@@ -66,7 +66,7 @@ struct Options {
     std::uint64_t seed = 20261122;
     EngineKind kind = EngineKind::Mcts;
     std::string modelPath;
-    std::string output = "data/selfplay.bin";
+    std::string output = "runs/selfplay.bin";
 };
 
 void usage() {

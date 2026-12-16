@@ -127,8 +127,8 @@ edgePrior[]       NN 先验 / 均匀先验
   - 主线还支持 `SHUYINN5` 的 NBT + 注意力主干（版本 5–8，37/40 输入平面、24 维全局量、
     三分类 ownership）；格式、层数和训练端入口见
     [MODELS.zh-CN.md](MODELS.zh-CN.md)。
-- 仓库不再随附训练权重。测试夹具是 `data/test_models/classic-v2.bin`（16×2 v2）和
-  `blocking-v4.bin`（随机初始化的阻挡规则 v4）；实际模型在 `runs/training/`，按
+- 仓库不再随附训练权重。测试夹具是 `fixtures/classic-v2.bin`（16×2 v2）和
+  `fixtures/blocking-v4.bin`（随机初始化的阻挡规则 v4）；实际模型在 `runs/training/`，按
   `runs/leaderboard/` 选型，见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。
 - 网络推理只发生在 MCTS 的扩展/叶评估点；当前 value 已不再与随机 rollout 平均
   （`nnValueBlend=1.0`），以缩短短时限下的 NN 评估成本。
@@ -234,7 +234,7 @@ info engine=mcts visits=20000 winrate=0.57 best=e5:7 moves=e5:7:0.57:9000,c4:3:0
   v3/v4 是 37 个（再加 18 个手牌平面）；全局向量 v3 为 22 维、v4 为 24 维
   （末尾 A/10 与 |A|/10，这样 A 才是网络的输入而不只是终局判定的一部分）。
   策略头输出 729 个 `(格子,数字)` logits，价值头融合双方手牌、行棋方、当前局面分、
-  手数、空格数。仓库不再保存训练权重；测试夹具是 `data/test_models/classic-v2.bin`
+  手数、空格数。仓库不再保存训练权重；测试夹具是 `fixtures/classic-v2.bin`
   （16×2 v2），实际模型和选型见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。
 - 根节点支持 Dirichlet 噪声；`shuyi_selfplay` 以根访问分布为 policy target、
   终局胜负为 value target 生成 v2 数据，`training/train_model.py` 用 PyTorch

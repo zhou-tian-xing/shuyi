@@ -32,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURES = REPO / "data" / "test_models"
+FIXTURES = REPO / "fixtures"
 ID_MODEL_BASE = 6100
 ID_MODEL_LIMIT = 6400
 ID_MODEL_RESCAN = 6090

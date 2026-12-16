@@ -81,7 +81,7 @@ CPU/CUDA 包里是 `shuyi_engine.exe`，覆盖就是换后端；也可以在 `sh
 | `release/` | 打包与发布脚本 |
 | `runs/` | 训练与评测输出（不入库）；权重在 `runs/training/`，选型榜单在 `runs/leaderboard/` |
 | `conclusions/` | 结论与证据：对局结论、终局分数见证、ONNX 对照报告、同步校验 |
-| `data/` | 回归测试夹具（`data/test_models/` 的两个小模型；终局见证在 `conclusions/`） |
+| `fixtures/` | 回归测试夹具（`classic-v2.bin`、`blocking-v4.bin` 两个小模型） |
 | `docs/` | 规则、架构、评测方法、运行报告 |
 
 传统引擎的三种模式怎么算、实测有多强，见

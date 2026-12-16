@@ -65,7 +65,7 @@ ONNX 模型走 `model/` 目录和 `numerith_onnx_engine.exe`，与 SHUYINN 权�
 
 ## 3. 测试夹具
 
-`data/test_models/` 里的两个小文件只是回归测试夹具，不是可用的棋力模型：
+`fixtures/` 里的两个小文件只是回归测试夹具，不是可用的棋力模型：
 
 - `classic-v2.bin`：v2 格式、16×2、A 盲、经典规则，覆盖老格式加载与无分数头路径；
 - `blocking-v4.bin`：随机初始化的 v4、阻挡规则，覆盖规则集兼容和阻挡模型在

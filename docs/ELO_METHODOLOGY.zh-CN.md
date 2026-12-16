@@ -75,7 +75,7 @@ P(A 得分期望) = 1 / (1 + 10^(-(R_A - R_B)/400))
 - 100 ms/手；
 - 2 手随机开局；
 - MCTS-NN 使用当时的 `models/shuyi_resnet_v1.bin`；该文件已删除，同一份内容现在是
-  `data/test_models/classic-v2.bin` 回归夹具（只用于格式/加载测试，不是棋力模型）；
+  `fixtures/classic-v2.bin` 回归夹具（只用于格式/加载测试，不是棋力模型）；
 - 200 次 bootstrap。
 
 不能把这张表当作“某种搜索必然更强”的长期结论；它只是一次固定预算下的测量。
@@ -87,7 +87,7 @@ P(A 得分期望) = 1 / (1 + 10^(-(R_A - R_B)/400))
 ```bash
 ./build/shuyi_tournament.exe \
   --games 10 --time 100 --seed 20261126 \
-  --nn data/test_models/classic-v2.bin \
+  --nn fixtures/classic-v2.bin \
   --out docs/ELO_REPORT.md \
   --csv docs/elo_results.csv
 ```
