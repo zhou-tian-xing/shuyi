@@ -980,8 +980,10 @@ private:
     }
 
     // A root move as a point in the panel's order.  A solved move reads its exact
-    // win rate and margin; an estimate reads the edge that carries its search
-    // numbers (mirrored, if that is the edge this move shares).
+    // win rate and margin; a proven result whose margin is not final reads the
+    // exact win rate and no score (never a sampled network value); an estimate
+    // reads the edge that carries its search numbers (mirrored, if that is the
+    // edge this move shares).
     std::vector<RootPoint> rootPointInfos() const {
         std::vector<RootPoint> points;
         points.reserve(rootMoves_.size());
@@ -1006,12 +1008,6 @@ private:
                     if (scoreExact_[owner.child]) {
                         point.hasScore = true;
                         point.score = -provenScore_[owner.child];
-                    } else {
-                        const double sampled = edgeSampledScore(owner);
-                        if (std::isfinite(sampled)) {
-                            point.hasScore = true;
-                            point.score = sampled;
-                        }
                     }
                 } else if (!state.solved && owner.visits > 0) {
                     point.winrate = edgeValue(owner);
@@ -2027,13 +2023,6 @@ private:
         if (edgeProven(edge)) return edgeScoreExact(edge);
         return edge.scoreWeight > 0.0;
     }
-    // The average of the scores the visits measured, ignoring the proof.  A
-    // proven line whose margin is not final deliberately has no edgeScore, but
-    // the samples behind it are terminal results and are worth reporting.
-    double edgeSampledScore(const Edge& edge) const {
-        if (edge.scoreWeight == 0.0) return std::numeric_limits<double>::quiet_NaN();
-        return edge.scoreSum / edge.scoreWeight;
-    }
     double edgeScore(const Edge& edge) const {
         // A proven line with an unfinished margin reports nothing rather than a
         // lower bound that looks like a result.
@@ -2352,21 +2341,11 @@ private:
             if (rootProven) {
                 // The margin is published only when it is a true minimax margin: the
                 // whole tree when that is solved, otherwise the margin of the line the
-                // engine would actually play.
+                // engine would actually play.  A win proven without that margin has no
+                // score -- a sampled network value is an estimate, not the solved value.
                 analysis.hasScore = scoreExact_[root_] != 0 || edgeScoreExact(edges_[bestEdge]);
                 if (!analysis.hasScore) {
-                    // Solved, but the proof stopped at the first winning line so the
-                    // margin is not final.  Every visit to that line still ended the
-                    // game, so their average is a real measurement (a lower bound on a
-                    // win) and far better than "--": this is the phase where the
-                    // number matters and where the panel used to go blank.
-                    const double sampled = edgeSampledScore(edges_[bestEdge]);
-                    if (std::isfinite(sampled)) {
-                        analysis.hasScore = true;
-                        analysis.averageScore = sampled;
-                    } else {
-                        analysis.averageScore = 0.0;
-                    }
+                    analysis.averageScore = 0.0;
                 } else if (scoreExact_[root_]) {
                     analysis.averageScore = provenScore_[root_];
                 } else {
@@ -2488,15 +2467,6 @@ private:
                 cellInfo.winrate = edgeValue(edge);
                 cellInfo.averageScore = edgeScore(edge);
                 cellInfo.hasScore = edgeHasScore(edge);
-                if (!cellInfo.hasScore && cellInfo.proven) {
-                    // Solved without a final margin (see snapshot): the visits to the
-                    // proven line are terminal results, so their average is real.
-                    const double sampled = edgeSampledScore(edge);
-                    if (std::isfinite(sampled)) {
-                        cellInfo.hasScore = true;
-                        cellInfo.averageScore = sampled;
-                    }
-                }
                 // A solved move has an exact margin even when no visit carried a
                 // score: the line ends in a terminal value.  Without this a move that
                 // loses by 18 reported the sampled 0.0 -- the same number as a drawn

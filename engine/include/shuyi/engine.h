@@ -181,9 +181,10 @@ struct CellAnalysis {
     // same as 0.0: a position lost by 18 points used to report 0.0 because no
     // visit carried a score, and the board then read like an even game.
     bool hasScore = false;
-    // This move's subtree is solved, so winrate and averageScore are exact
-    // rather than sampled.  The UI trusts proven cells even with a low visit
-    // count, which a confidence bound could never do.
+    // This move's subtree is solved: winrate is exact rather than sampled.  When
+    // hasScore is set, averageScore is the exact minimax margin; a proven
+    // win/loss whose margin is not final yet has hasScore false, never a sampled
+    // network value.  The UI trusts proven cells even with a low visit count.
     bool proven = false;
 };
 
@@ -200,9 +201,11 @@ struct Analysis {
     // so when this is false the UI shows "--" and no score is transmitted.
     bool hasScore = false;
     bool valid = false;
-    // The search solved the position: win rate, score and best move are exact
+    // The search solved the position's result: win rate and best move are exact
     // game-theoretic values rather than estimates, and the visit budget was
-    // deliberately left partly unspent.
+    // deliberately left partly unspent.  score is exact when hasScore is set;
+    // a proven result whose margin is not final yet publishes no score rather
+    // than a sampled network value.
     bool proven = false;
     Move best{};
     int depth = 0;

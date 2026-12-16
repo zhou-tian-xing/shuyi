@@ -171,7 +171,7 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `nn` | network name, empty without one |
 | `a_input` | `1` when the loaded network takes A as an input, `0` when it cannot see it: a front end that offers an A control must say which |
 | `visits`, `nodes` | search effort |
-| `proven` | the position is solved: win rate, score and best move are game-theoretic values |
+| `proven` | the position's result is solved: win rate and best move are game-theoretic values; `score` is exact when `has_score` is true, and a proven result without a final margin has no score rather than a sampled network value |
 | `winrate` | win probability for the side to move, `[0,1]` |
 | `has_score` | `score` is real (terminal result or a trained score head) |
 | `score` | expected final score, points, side-to-move perspective, includes the A value |
@@ -179,7 +179,7 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `pv` | principal variation, compact move tokens |
 | `moves` | candidate moves, best first |
 | `cells` | one entry per board cell with data; the UI draws these |
-| `cells[].proven` | this move's subtree is solved: `winrate` and `score` are exact |
+| `cells[].proven` | this move's subtree result is solved: `winrate` is exact; when `has_score` is true, `score` is the exact minimax margin. A proven win/loss without a final margin carries `has_score: false`, never a sampled network score |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
 | `hover` | the move `hover_ownership` answers for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
@@ -314,7 +314,9 @@ carrying `proven: true` and an exact `score`. A front end that reads "no visits"
 as "no data" throws the solved position away and leaves the board blank in exactly
 the phase where the numbers are certain; the window did that until it was fixed.
 Rank and draw a cell by `proven`/`has_score`, and treat a *missing* cell — not a
-zero visit count — as "not analysed".
+zero visit count — as "not analysed". A proven cell without `has_score` is a
+win/loss whose exact margin is not solved yet; a front end must not substitute a
+sampled network score for it.
 
 ## 5. Errors and the no-fallback rule
 

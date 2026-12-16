@@ -1055,6 +1055,60 @@ void testProgressiveStartsAtSearchChoice() {
     CHECK(cells > 0);
 }
 
+// A proven win/loss whose margin is not final has no solved value to show.  It
+// must not publish the network's sampled margin as if it were exact: until the
+// minimax margin is solved the score is absent, so the panel shows "--" instead
+// of the network's number under a "solved" mark.
+void testProvenCellsDoNotPublishNetworkScores() {
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [](const Position&, double) {
+        NnOutput out;
+        out.policy.fill(1.0f / static_cast<float>(kNnPolicy));
+        out.value = 0.5f;
+        out.expectedScore = 0.0f;
+        return out;
+    };
+    hook->hasScoreHead = [] { return true; };
+    int mismatches = 0;
+    int provenCells = 0;
+    int provenWithoutScore = 0;
+    for (std::uint64_t seed = 1000; seed < 1040; ++seed) {
+        Position late = randomLate(4, seed, Ruleset::NoPass);
+        if (late.gameOver() || kTotalMoves - late.stones() != 4) continue;
+        EngineOptions options = optionsFor(seed);
+        options.nnOverride = hook;
+        options.exactEndgamePlies = 0;
+        options.proofTopMoves = 0;
+        options.proofEveryVisits = 0;
+        auto engine = makeEngine(EngineKind::MctsNn, options);
+        SearchRequest request;
+        request.visits = 512;
+        const Analysis analysis = engine->search(late, request);
+        if (analysis.proven && analysis.hasScore) {
+            const EndgameSolution root = solveEndgame(late, options.aValue, 400000);
+            if (root.solved) {
+                CHECK(std::fabs(analysis.averageScore - root.score) < 1e-6);
+            }
+        }
+        for (const CellAnalysis& cell : analysis.cells) {
+            if (!cell.proven) continue;
+            ++provenCells;
+            if (!cell.hasScore) {
+                ++provenWithoutScore;
+                continue;
+            }
+            Position child = late;
+            if (!child.play(cell.move)) continue;
+            const EndgameSolution exact = solveEndgame(child, options.aValue, 400000);
+            if (!exact.solved) continue;
+            if (std::fabs(cell.averageScore - (-exact.score)) > 1e-6) ++mismatches;
+        }
+    }
+    CHECK(provenCells > 0);
+    CHECK(provenWithoutScore > 0);
+    CHECK(mismatches == 0);
+}
+
 // The exact answer is cached without the ownership map when the front end had
 // ownership off.  Turning it on later must still show the solver's map, not the
 // network's guess and not an empty map.
@@ -1738,6 +1792,7 @@ int runEngineTests() {    testEngineKinds();
     testEndgameSolverSplits();
     testProgressiveExactEndgame();
     testProgressiveStartsAtSearchChoice();
+    testProvenCellsDoNotPublishNetworkScores();
     testSolvedOwnershipFromCache();
     testExactEndgameNeedsBudget();
     testSolverRespectsTheClock();

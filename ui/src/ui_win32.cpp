@@ -965,7 +965,7 @@ std::wstring analysisEffortText(const EngineAnalysisView& view, double rate) {
     if (rate > 0.0) {
         text += L" · " + formatVisits(static_cast<long long>(std::llround(rate))) + L"/秒";
     }
-    if (view.proven) text += L" · 已解算";
+    if (view.proven && view.hasScore) text += L" · 已解算";
     if (view.backend == "cuda") text += L" · GPU";
     return text;
 }
@@ -4167,7 +4167,7 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
                 const std::wstring label = moveLabel(info.move);
                 drawTextAt(dc, label, x, rowY, scale(46), scale(20), g_fontUi,
                            i == 0 ? kText : kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                if (info.proven) {
+                if (info.proven && info.hasScore) {
                     drawTextAt(dc, L"解", x + scale(42), rowY, scale(16), scale(20), g_fontSmall, kGold,
                                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 }
@@ -4309,7 +4309,7 @@ void drawRecordTree(HDC dc, const Layout& layout) {
                    height, g_fontSmall,
                    selected ? kText : (trunk ? RGB(226, 231, 240) : kMuted),
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if (node.analysis.valid && node.analysis.proven) {
+        if (node.analysis.valid && node.analysis.proven && node.analysis.hasScore) {
             filledCircle(dc, cell.box.right - scale(8), cell.box.top + height / 2, scale(2), kGold);
         }
     }
