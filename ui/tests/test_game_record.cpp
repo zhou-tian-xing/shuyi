@@ -126,6 +126,8 @@ void testSaveLoad() {
     view.turn = "red";
     view.pv = "b2:5,c3:4";
     view.best = moveAt("b2-5");
+    view.hasValueUncertainty = true;
+    view.valueUncertainty = 0.12;
     CellAnalysisView cell;
     cell.move = moveAt("b2-5");
     cell.winrate = 0.62;
@@ -158,6 +160,8 @@ void testSaveLoad() {
     const std::string text = record.save(Ruleset::Blocking);
     check(text.find("#node a4:2 wr 0.6200") != std::string::npos,
           "the analysis is written with its move path");
+    check(text.find(" uncertainty 0.12000") != std::string::npos,
+          "the model's value uncertainty is written with the analysis");
     check(text.find("#cell a4:2 b2:5 0.6200 1200") != std::string::npos, "cells are written");
 
     GameRecord loaded;
@@ -192,6 +196,9 @@ void testSaveLoad() {
     check(std::fabs(back.winrate - 0.62) < 1e-9 && back.hasScore &&
               std::fabs(back.averageScore - 1.5) < 1e-9,
           "the verdict survives");
+    check(back.hasValueUncertainty &&
+              std::fabs(back.valueUncertainty - 0.12) < 1e-9,
+          "the model's value uncertainty survives");
     check(back.backend == "cuda" && back.best == moveAt("b2-5"), "backend and best move survive");
     check(back.hasCell[cell.move.cell] && back.cells[cell.move.cell].visits == 1200,
           "a cell survives");

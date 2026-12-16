@@ -1196,6 +1196,7 @@ private:
         // model pays nothing for a field nothing will read.
         if (canReportOwnership()) nodeOwnership_.resize(nodeOwnership_.size() + kCells, 0.0f);
         nodeOwnershipValid_.push_back(0);
+        nodeSearchError_.push_back(-1.0f);
         return index;
     }
 
@@ -1215,6 +1216,7 @@ private:
         symmetry_.clear();
         nodeOwnership_.clear();
         nodeOwnershipValid_.clear();
+        nodeSearchError_.clear();
         edges_.clear();
         root_ = newNode(-1, Move{}, false);
         rootKey_ = 0;
@@ -1575,10 +1577,13 @@ private:
         // group plus the move is a nice shortcut but it is one more invariant to
         // trust; the direct check is 8 x 81 comparisons and cannot be wrong.
         symmetry_[node] = position.symmetryMask();
+        float searchError = -1.0f;
         std::vector<Move> moves = selectExpansionMoves(node, position, symmetry_[node], priors,
                                                        searchable, representatives, transforms, &value,
                                                        &hasValue, scoreOut, hasScore, &complete,
-                                                       &ownership, &hasOwnership, searchErrorOut);
+                                                       &ownership, &hasOwnership, &searchError);
+        nodeSearchError_[node] = searchError;
+        if (searchErrorOut) *searchErrorOut = searchError;
         if (moves.empty()) {
             terminal_[node] = 1;
             return false;
@@ -1709,7 +1714,11 @@ private:
                 squared += edges_[e].utilitySquared;
             }
             if (options_.uncertaintyWeight) mass = weight;
-            if (options_.dynamicCpuct) puct *= varianceCpuctScale(weight, sum, squared);
+            if (options_.dynamicCpuct) {
+                puct *= varianceCpuctScale(weight, sum, squared, options_.cpuctPriorStd,
+                                            options_.cpuctPriorWeight, options_.cpuctMinScale,
+                                            options_.cpuctMaxScale);
+            }
         }
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
@@ -1793,7 +1802,9 @@ private:
         double score = result.score;
         bool hasScore = result.hasScore;
         const double weight = useNn_ && options_.uncertaintyWeight
-            ? searchErrorWeight(searchError) : 1.0;
+            ? searchErrorWeight(searchError, options_.uncertaintyReference,
+                                options_.uncertaintyFloor, options_.uncertaintyMinWeight,
+                                options_.uncertaintyMaxWeight) : 1.0;
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             value = 1.0 - value;
             score = -score;
@@ -2070,8 +2081,8 @@ private:
             const Edge& lhs = edges_[a];
             const Edge& rhs = edges_[b];
             if (lhs.visits != rhs.visits) return lhs.visits > rhs.visits;
-            if (std::fabs(lhs.valueSum - rhs.valueSum) > 1e-12) {
-                return lhs.valueSum > rhs.valueSum;
+            if (std::fabs(edgeValue(lhs) - edgeValue(rhs)) > 1e-12) {
+                return edgeValue(lhs) > edgeValue(rhs);
             }
             return lhs.prior > rhs.prior;
         });
@@ -2267,6 +2278,11 @@ private:
         Analysis analysis;
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
+        const float rootError = nodeSearchError_[root_];
+        if (rootError >= 0.0f && rootError <= 1.0f) {
+            analysis.hasValueUncertainty = true;
+            analysis.valueUncertainty = std::sqrt(rootError);
+        }
 
         const bool exactMap =
             rootMovesPrepared_ && exactRootValid_ && exactRootKey_ == position.key();
@@ -2608,6 +2624,7 @@ private:
     // leaves the flags at zero and pays only the empty vector.
     std::vector<float> nodeOwnership_;
     std::vector<std::uint8_t> nodeOwnershipValid_;
+    std::vector<float> nodeSearchError_;
     std::vector<Edge> edges_;
     int root_ = 0;
     // Root width for the current search: the opening width at the start, then

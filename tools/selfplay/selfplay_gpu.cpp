@@ -259,8 +259,16 @@ struct Options {
     std::string utility = "winloss";   // winloss | mixed | score
     bool uncertaintyWeight = false;
     bool uncertaintyWeightB = false;
-    bool dynamicCpuct = false;
-    bool dynamicCpuctB = false;
+    bool dynamicCpuct = true;
+    bool dynamicCpuctB = true;
+    double uncertaintyReference = 0.15;
+    double uncertaintyFloor = 0.05;
+    double uncertaintyMinWeight = 0.25;
+    double uncertaintyMaxWeight = 3.0;
+    double cpuctPriorStd = 0.15;
+    double cpuctPriorWeight = 8.0;
+    double cpuctMinScale = 0.5;
+    double cpuctMaxScale = 3.0;
     double utilityScore = 0.35;        // `mixed`: weight of the margin term
     double utilityScale = 3.0;         // points at which tanh(margin/scale) = 0.76
     // `--mode match` 可以让 B 侧单独用一套效用。引擎的 `search.utility` 是启动
@@ -378,7 +386,12 @@ void usage() {
         << "  --noise W / --dirichlet A   Dirichlet root noise\n"
         << "  --cpuct C            PUCT constant\n"
         << "  --uncertainty-weight[-b]   weight MCTS by predicted short-term Value error\n"
-        << "  --dynamic-cpuct[-b]        scale PUCT by observed utility variance\n"
+        << "  --dynamic-cpuct[-b]        scale PUCT by observed utility variance (default on)\n"
+        << "  --no-dynamic-cpuct[-b]     use fixed PUCT\n"
+        << "  --uncertainty-reference R --uncertainty-floor F\n"
+        << "  --uncertainty-min-weight W --uncertainty-max-weight W\n"
+        << "  --cpuct-prior-std S --cpuct-prior-weight N\n"
+        << "  --cpuct-min-scale S --cpuct-max-scale S\n"
         << "  --utility M / --utility-score F / --utility-scale S\n"
         << "                       what an edge is ranked by: winloss | mixed | score\n"
         << "  --utility-b M / --utility-score-b F / --utility-scale-b S / --cpuct-b C\n"
@@ -521,6 +534,26 @@ bool parse(int argc, char** argv, Options& o) {
             o.dynamicCpuct = true;
         } else if (arg == "--dynamic-cpuct-b") {
             o.dynamicCpuctB = true;
+        } else if (arg == "--no-dynamic-cpuct") {
+            o.dynamicCpuct = false;
+        } else if (arg == "--no-dynamic-cpuct-b") {
+            o.dynamicCpuctB = false;
+        } else if (arg == "--uncertainty-reference") {
+            o.uncertaintyReference = std::stod(next("--uncertainty-reference"));
+        } else if (arg == "--uncertainty-floor") {
+            o.uncertaintyFloor = std::stod(next("--uncertainty-floor"));
+        } else if (arg == "--uncertainty-min-weight") {
+            o.uncertaintyMinWeight = std::stod(next("--uncertainty-min-weight"));
+        } else if (arg == "--uncertainty-max-weight") {
+            o.uncertaintyMaxWeight = std::stod(next("--uncertainty-max-weight"));
+        } else if (arg == "--cpuct-prior-std") {
+            o.cpuctPriorStd = std::stod(next("--cpuct-prior-std"));
+        } else if (arg == "--cpuct-prior-weight") {
+            o.cpuctPriorWeight = std::stod(next("--cpuct-prior-weight"));
+        } else if (arg == "--cpuct-min-scale") {
+            o.cpuctMinScale = std::stod(next("--cpuct-min-scale"));
+        } else if (arg == "--cpuct-max-scale") {
+            o.cpuctMaxScale = std::stod(next("--cpuct-max-scale"));
         } else if (arg == "--utility") {
             o.utility = next("--utility");
             if (o.utility != "winloss" && o.utility != "mixed" && o.utility != "score") {
@@ -1206,7 +1239,11 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
                 squared += tree.edges[e].utilitySquared;
             }
             if (o.uncertaintyWeight) mass = weight;
-            if (o.dynamicCpuct) cpuct *= varianceCpuctScale(weight, sum, squared);
+            if (o.dynamicCpuct) {
+                cpuct *= varianceCpuctScale(weight, sum, squared, o.cpuctPriorStd,
+                                             o.cpuctPriorWeight, o.cpuctMinScale,
+                                             o.cpuctMaxScale);
+            }
         }
         const double sqrtN = std::sqrt(mass + 1.0);
         // 打开 noForcedFirst 时，未试过的走法用"这个局面自己的价值"当 Q，而不是一个
@@ -1464,7 +1501,9 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         double v = leafValue;
         double m = leafMargin;
         const double weight = o.uncertaintyWeight
-            ? searchErrorWeight(terminalState(state) ? 0.0 : s.searchErrors[i]) : 1.0;
+                ? searchErrorWeight(terminalState(state) ? 0.0 : s.searchErrors[i],
+                                    o.uncertaintyReference, o.uncertaintyFloor,
+                                    o.uncertaintyMinWeight, o.uncertaintyMaxWeight) : 1.0;
         for (auto it = s.paths[i].rbegin(); it != s.paths[i].rend(); ++it) {
             v = 1.0 - v; // a child's win probability is the parent's loss probability
             m = -m;      // and its margin is the parent's, negated
@@ -2582,6 +2621,15 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     const bool perSideShape = oB.rootK != o.rootK || oB.topK != o.topK ||
                               oB.noForcedFirst != o.noForcedFirst ||
                               oB.priorMass != o.priorMass;
+    const bool perSideSampling = oB.uncertaintyWeight != o.uncertaintyWeight ||
+                                 oB.dynamicCpuct != o.dynamicCpuct;
+    if (perSideSampling) {
+        std::printf("search weighting A: uncertainty=%d dynamic_cpuct=%d | "
+                    "B: uncertainty=%d dynamic_cpuct=%d\n",
+                    o.uncertaintyWeight, o.dynamicCpuct,
+                    oB.uncertaintyWeight, oB.dynamicCpuct);
+        std::fflush(stdout);
+    }
     if (perSideShape) {
         std::printf("search shape A: root-k=%d top-k=%d no-forced-first=%d | "
                     "B: root-k=%d top-k=%d no-forced-first=%d\n",
@@ -2723,6 +2771,10 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                          "\"no_forced_first\": %d, \"no_forced_first_b\": %d, "
                          "\"uncertainty_weight\": %s, \"uncertainty_weight_b\": %s, "
                          "\"dynamic_cpuct\": %s, \"dynamic_cpuct_b\": %s, "
+                         "\"cpuct_prior_std\": %.6f, \"cpuct_prior_weight\": %.6f, "
+                         "\"cpuct_min_scale\": %.6f, \"cpuct_max_scale\": %.6f, "
+                         "\"uncertainty_reference\": %.6f, \"uncertainty_floor\": %.6f, "
+                         "\"uncertainty_min_weight\": %.6f, \"uncertainty_max_weight\": %.6f, "
                          "\"tree_reuse\": %s, \"root_noise\": %.6f, \"opening\": %d}\n",
                          o.nameA.c_str(), o.nameB.c_str(), o.games, aWins, bWins, draws, score,
                          o.komi, o.visits, o.visitsB > 0 ? o.visitsB : o.visits, rulesetName(o.ruleset),
@@ -2733,6 +2785,9 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                          o.noForcedFirst ? 1 : 0, oB.noForcedFirst ? 1 : 0,
                          o.uncertaintyWeight ? "true" : "false", oB.uncertaintyWeight ? "true" : "false",
                          o.dynamicCpuct ? "true" : "false", oB.dynamicCpuct ? "true" : "false",
+                         o.cpuctPriorStd, o.cpuctPriorWeight, o.cpuctMinScale, o.cpuctMaxScale,
+                         o.uncertaintyReference, o.uncertaintyFloor,
+                         o.uncertaintyMinWeight, o.uncertaintyMaxWeight,
                          o.noReuse ? "false" : "true", o.noise, o.opening);
             std::fclose(f);
         }
@@ -3125,6 +3180,14 @@ int main(int argc, char** argv) try {
     std::printf("device=%s planes=%d channels=%d blocks=%d mode=%s ruleset=%s\n",
                 evaluator.device().c_str(), evaluator.planes(), evaluator.channels(),
                 evaluator.blocks(), options.mode.c_str(), rulesetName(options.ruleset));
+    if (options.mode == "selfplay" || options.mode == "match") {
+        std::printf("search A uncertainty=%d dynamic_cpuct=%d prior_std=%.3f prior_weight=%.1f scale=[%.2f,%.2f] "
+                    "B uncertainty=%d dynamic_cpuct=%d\n",
+                    options.uncertaintyWeight, options.dynamicCpuct, options.cpuctPriorStd,
+                    options.cpuctPriorWeight, options.cpuctMinScale, options.cpuctMaxScale,
+                    options.uncertaintyWeightB, options.dynamicCpuctB);
+        std::fflush(stdout);
+    }
 
     if (options.check) return runCheck(evaluator, options);
     if (options.mode == "serve") return runServe(evaluator, options);

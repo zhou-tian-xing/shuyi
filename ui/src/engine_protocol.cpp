@@ -212,6 +212,12 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
     view.hasScore = boolOf(root, "has_score");
     view.winrate = doubleOf(root, "winrate", 0.5);
     view.averageScore = doubleOf(root, "score");
+    const JsonValue* uncertainty = root.find("value_uncertainty");
+    if (uncertainty && uncertainty->isNumber() && std::isfinite(uncertainty->number) &&
+        uncertainty->number >= 0.0 && uncertainty->number <= 1.0) {
+        view.hasValueUncertainty = true;
+        view.valueUncertainty = uncertainty->number;
+    }
     view.score = static_cast<int>(view.averageScore < 0 ? view.averageScore - 0.5
                                                         : view.averageScore + 0.5);
     view.elapsedMs = static_cast<long long>(std::llround(doubleOf(root, "elapsed_ms")));

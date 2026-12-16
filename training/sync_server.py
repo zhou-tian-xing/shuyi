@@ -102,8 +102,11 @@ def sync(client, sftp, run):
     run = PurePosixPath(run)
     original = Path('runs/training') / run.name
     remote_history = run / 'generations.jsonl'
-    generations = sorted(name for name in sftp.listdir(str(run))
+    entries = sftp.listdir(str(run))
+    generations = sorted(name for name in entries
                          if re.fullmatch(r'gen_\d+', name))
+    trial_generations = sorted(name for name in entries
+                               if re.fullmatch(r'gen_\d+a', name))
     history_data = read_history()
     # The chain appends a record only after the arena and leaderboard finish.
     # An incomplete last line can be observed while the chain appends it.
@@ -197,6 +200,54 @@ def sync(client, sftp, run):
                 except FileNotFoundError:
                     continue
 
+    # Experimental side branches (for example gen_002a) have their own model
+    # and arena report, while their games and training data reuse the baseline
+    # generation. They belong in the training archive and published ladder but
+    # deliberately do not appear in generations.jsonl.
+    baseline_by_gen = {record['gen']: record for record in records}
+    published_trials = []
+    for trial_name in trial_generations:
+        match = re.fullmatch(r'(gen_\d+)a', trial_name)
+        if not match:
+            continue
+        baseline = baseline_by_gen.get(match.group(1))
+        if baseline is None:
+            continue
+        trial = run / trial_name
+        local_trial = original / trial_name
+        try:
+            model_files = sftp.listdir(str(trial / 'models'))
+        except FileNotFoundError:
+            continue
+        for filename in model_files:
+            if not filename.endswith('.bin') or not MODEL_NAME.fullmatch(filename[:-4]):
+                continue
+            model = filename[:-4]
+            parent = baseline['model'].removesuffix('.bin')
+            report = Path('runs/eval/v512') / f'{model}__{parent}.json'
+            source = sources.get('/root/shuyi/' + report.as_posix(), sources.get(report.as_posix()))
+            if source is None:
+                continue
+            report_data = read(shared(report))
+            result = json.loads(report_data)
+            row = [model, parent, result['a_wins'], result['draws'], result['b_wins']]
+            if ((result['a'], result['b']) != (model, parent) or source['pairs'] != [row]
+                    or cells.get((model, parent)) != tuple(row[2:])):
+                raise ValueError(f'leaderboard and report disagree for {trial_name}')
+            weight = local_trial / 'models' / filename
+            downloaded += pull_weight(client, sftp, trial / 'models' / filename,
+                                      REPO / weight)
+            updated[report] = report_data
+            for remote_name, local_name in (
+                    ('train.log', 'train.log'), ('train_metrics.csv', 'train_metrics.csv'),
+                    ('arena.log', 'arena.log')):
+                try:
+                    updated[local_trial / local_name] = read(trial / remote_name)
+                except FileNotFoundError:
+                    continue
+            updated[local_trial / f'arena_vs_{baseline["gen"]}.json'] = report_data
+            published_trials.append(trial_name)
+
     files = {TABLE: board_data, LEDGER: ledger_data, MARKDOWN: markdown}
     if read_history() != history_data or any(read(shared(path)) != data
                                                     for path, data in files.items()):
@@ -227,6 +278,8 @@ def sync(client, sftp, run):
     awaiting = ', '.join(record['gen'] for record in pending) or 'none'
     print(f'Evaluated through: {publication}. Awaiting evaluation: {awaiting}. '
           f'New models: {downloaded}. Players: {len(names)}.')
+    if published_trials:
+        print(f'Published trials: {", ".join(published_trials)}.')
 
 
 def main():

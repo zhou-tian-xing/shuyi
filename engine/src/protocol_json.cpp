@@ -99,6 +99,9 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
     out << ",\"winrate\":" << number(analysis.winrate, 4);
     out << ",\"has_score\":" << (analysis.hasScore ? "true" : "false");
     out << ",\"score\":" << number(analysis.averageScore, 3);
+    if (analysis.hasValueUncertainty) {
+        out << ",\"value_uncertainty\":" << number(analysis.valueUncertainty, 5);
+    }
     out << ",\"best\":" << quoted(moveText(analysis.best));
     out << ",\"elapsed_ms\":" << elapsedMs;
     out << ",\"nn\":" << quoted(nn);

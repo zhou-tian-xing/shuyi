@@ -4090,7 +4090,7 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
             // stored analysis may still carry a `best` from the days when a solved
             // loss outranked everything.
             const int bestCell = !rankedCells.empty() ? rankedCells.front() : analysis.best.cell;
-            if (analysis.hasCell[bestCell]) {
+            if (bestCell >= 0 && bestCell < kCells && analysis.hasCell[bestCell]) {
                 rate = analysis.cells[bestCell].winrate;
             } else {
                 rate = analysis.winrate;
@@ -4122,6 +4122,16 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         if (redPart.right > redPart.left) roundRect(dc, redPart, scale(7), kRed);
     }
     y += scale(14) + scale(10);
+    if (!over) {
+        const bool available = analysis.valid && analysis.hasValueUncertainty;
+        const std::wstring uncertainty = available
+            ? L"模型预测不确定度 ±" + std::to_wstring(static_cast<int>(
+                std::lround(analysis.valueUncertainty * 100.0))) + L" 个百分点"
+            : L"模型预测不确定度 --";
+        drawTextAt(dc, uncertainty, x, y, width, scale(18), g_fontSmall,
+                   kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += scale(22);
+    }
 
     // Nothing to analyse and no move to pick once the board is full: the rest of
     // the panel is the result and the chart.  A game that ended early (resignation,

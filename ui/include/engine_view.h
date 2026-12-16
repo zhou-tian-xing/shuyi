@@ -51,6 +51,8 @@ struct EngineAnalysisView {
     // The engine's own mode name (`v0`, `v4`, `v4e`, `v5` for the traditional engine).
     // Empty when the engine has no mode switch.
     std::string mode;
+    bool hasValueUncertainty = false;
+    double valueUncertainty = 0.0; // RMS win-probability error, [0,1]
     Move best{};
     int depth = 0;
     long long nodes = 0;

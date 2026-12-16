@@ -140,7 +140,15 @@ struct EngineOptions {
     // against prior; it does not buy depth, and no unit dictates its value.
     double mctsPuct = 0.25;
     bool uncertaintyWeight = false;
-    bool dynamicCpuct = false;
+    bool dynamicCpuct = true;
+    double uncertaintyReference = 0.15;
+    double uncertaintyFloor = 0.05;
+    double uncertaintyMinWeight = 0.25;
+    double uncertaintyMaxWeight = 3.0;
+    double cpuctPriorStd = 0.15;
+    double cpuctPriorWeight = 8.0;
+    double cpuctMinScale = 0.5;
+    double cpuctMaxScale = 3.0;
     // Exploration constant for `searchUtility = Score`.  A separate field so the
     // two routes stay independently tunable; it carries no claim about units.
     double scorePuct = 0.25;
@@ -200,6 +208,8 @@ struct Analysis {
     // trained score head.  There is no "score from win rate" fallback any more,
     // so when this is false the UI shows "--" and no score is transmitted.
     bool hasScore = false;
+    bool hasValueUncertainty = false;
+    double valueUncertainty = 0.0; // RMS win-probability error, [0,1]
     bool valid = false;
     // The search solved the position's result: win rate and best move are exact
     // game-theoretic values rather than estimates, and the visit budget was

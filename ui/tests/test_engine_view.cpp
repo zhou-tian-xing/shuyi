@@ -31,6 +31,7 @@ const char* kAnalysis =
     "{\"engine\":\"mcts_nn\",\"turn\":\"red\",\"backend\":\"cuda\","
     "\"visits\":512,\"nodes\":984,\"depth\":0,\"proven\":false,"
     "\"winrate\":0.5312,\"has_score\":true,\"score\":1.234,"
+    "\"value_uncertainty\":0.084,"
     "\"best\":\"e5:3\",\"elapsed_ms\":412,\"nn\":\"b4c32-s34760-d470705.bin\","
     "\"pv\":[\"e5:3\",\"d4:1\"],"
     "\"moves\":[{\"move\":\"e5:3\",\"winrate\":0.5312,\"visits\":210,\"score\":1.234}],"
@@ -55,6 +56,9 @@ void testAnalysis() {
     check(view.visits == 512 && view.nodes == 984, "visit counts");
     check(view.proven == false, "not proven");
     check(view.hasScore, "score head present");
+    check(view.hasValueUncertainty &&
+              std::fabs(view.valueUncertainty - 0.084) < 1e-9,
+          "the model's short-term value uncertainty parses");
     check(view.best.valid() && view.best.cell == sq("e5") && view.best.number == 3,
           "best move");
     check(view.pv == "e5:3,d4:1", "principal variation");

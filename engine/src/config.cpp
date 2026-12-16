@@ -138,6 +138,30 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
         } else if (key == "search.dynamic_cpuct") {
             if (!toBool(line.value, &options.dynamicCpuct))
                 return fail(lineNumber, "search.dynamic_cpuct needs a boolean");
+        } else if (key == "search.uncertainty_reference") {
+            if (!toDouble(line.value, &options.uncertaintyReference) || options.uncertaintyReference <= 0.0)
+                return fail(lineNumber, "search.uncertainty_reference needs a number > 0");
+        } else if (key == "search.uncertainty_floor") {
+            if (!toDouble(line.value, &options.uncertaintyFloor) || options.uncertaintyFloor <= 0.0)
+                return fail(lineNumber, "search.uncertainty_floor needs a number > 0");
+        } else if (key == "search.uncertainty_min_weight") {
+            if (!toDouble(line.value, &options.uncertaintyMinWeight) || options.uncertaintyMinWeight <= 0.0)
+                return fail(lineNumber, "search.uncertainty_min_weight needs a number > 0");
+        } else if (key == "search.uncertainty_max_weight") {
+            if (!toDouble(line.value, &options.uncertaintyMaxWeight) || options.uncertaintyMaxWeight <= 0.0)
+                return fail(lineNumber, "search.uncertainty_max_weight needs a number > 0");
+        } else if (key == "search.cpuct_prior_std") {
+            if (!toDouble(line.value, &options.cpuctPriorStd) || options.cpuctPriorStd <= 0.0)
+                return fail(lineNumber, "search.cpuct_prior_std needs a number > 0");
+        } else if (key == "search.cpuct_prior_weight") {
+            if (!toDouble(line.value, &options.cpuctPriorWeight) || options.cpuctPriorWeight < 0.0)
+                return fail(lineNumber, "search.cpuct_prior_weight needs a number >= 0");
+        } else if (key == "search.cpuct_min_scale") {
+            if (!toDouble(line.value, &options.cpuctMinScale) || options.cpuctMinScale <= 0.0)
+                return fail(lineNumber, "search.cpuct_min_scale needs a number > 0");
+        } else if (key == "search.cpuct_max_scale") {
+            if (!toDouble(line.value, &options.cpuctMaxScale) || options.cpuctMaxScale <= 0.0)
+                return fail(lineNumber, "search.cpuct_max_scale needs a number > 0");
         } else if (key == "search.cpuct") {
             if (!toDouble(line.value, &number) || number <= 0.0)
                 return fail(lineNumber, "search.cpuct needs a number > 0");
@@ -246,6 +270,10 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
             return fail(lineNumber, "unknown key `" + line.key + "`");
         }
     }
+    if (options.uncertaintyMaxWeight < options.uncertaintyMinWeight)
+        return fail(lineNumber, "search.uncertainty_max_weight needs to be >= min weight");
+    if (options.cpuctMaxScale < options.cpuctMinScale)
+        return fail(lineNumber, "search.cpuct_max_scale needs to be >= min scale");
     return true;
 }
 

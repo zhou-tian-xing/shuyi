@@ -37,6 +37,7 @@ export ARENA_GAMES="${ARENA_GAMES:-400}"
 export ARENA_VISITS="${ARENA_VISITS:-512}"
 export PREV_SHARDS="${PREV_SHARDS:-}"
 export TARGET_STEPS="${TARGET_STEPS:-}"
+export DYNAMIC_CPUCT="${DYNAMIC_CPUCT:-1}"
 
 mkdir -p "$RUN"
 LOG="$RUN/chain.log"

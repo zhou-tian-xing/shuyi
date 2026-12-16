@@ -36,6 +36,9 @@ ARENA_GAMES="${ARENA_GAMES:-400}"
 ARENA_VISITS="${ARENA_VISITS:-512}"
 ARENA_BATCH_GAMES="${ARENA_BATCH_GAMES:-64}"
 SEARCH_SHAPE="${SEARCH_SHAPE:---root-k 0 --top-k 0 --no-forced-first}"
+# Initial values are empirical starting points, exposed for later self-play tuning.
+# Dynamic scaling follows the observed utility spread while retaining a bounded
+# exploration range. The error-weight floor keeps one prediction from dominating.
 UTILITY="${UTILITY:-mixed}"
 UTILITY_SCORE="${UTILITY_SCORE:-0.35}"
 UTILITY_SCALE="${UTILITY_SCALE:-3.0}"
@@ -71,6 +74,22 @@ log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 selfplay_args=()
 arena_args=()
+search_tuning_args=()
+if [[ "${DYNAMIC_CPUCT:-1}" == "0" || "${DYNAMIC_CPUCT:-1}" == "false" ]]; then
+    search_tuning_args+=(--no-dynamic-cpuct --no-dynamic-cpuct-b)
+else
+    search_tuning_args+=(--dynamic-cpuct --dynamic-cpuct-b)
+fi
+search_tuning_args+=(
+    --cpuct-prior-std "${DYN_PUCT_PRIOR_STD:-0.15}"
+    --cpuct-prior-weight "${DYN_PUCT_PRIOR_WEIGHT:-8}"
+    --cpuct-min-scale "${DYN_PUCT_MIN_SCALE:-0.5}"
+    --cpuct-max-scale "${DYN_PUCT_MAX_SCALE:-3.0}"
+    --uncertainty-reference "${SEARCH_UNCERTAINTY_REFERENCE:-0.15}"
+    --uncertainty-floor "${SEARCH_UNCERTAINTY_FLOOR:-0.05}"
+    --uncertainty-min-weight "${SEARCH_UNCERTAINTY_MIN_WEIGHT:-0.25}"
+    --uncertainty-max-weight "${SEARCH_UNCERTAINTY_MAX_WEIGHT:-3.0}"
+)
 input_planes=37
 wide_args=()
 init_args=(--init-model "$MODEL" --freeze-bn)
@@ -169,6 +188,7 @@ if [[ "$(basename "$MODEL")" == *-uncertainty-s* ]]; then
     selfplay_args+=(--uncertainty-weight)
     arena_args+=(--uncertainty-weight --uncertainty-weight-b)
 fi
+arena_args+=("${search_tuning_args[@]}")
 
 source .venv/bin/activate 2>/dev/null || true
 
@@ -184,14 +204,14 @@ own_shards() {
 }
 
 if [ -z "$(own_shards)" ]; then
-    log "$GEN self-play begins, parent $(basename "$MODEL"), tier: ${TIER_ARGS:-none}, ${selfplay_args[*]:-legacy root search}"
+    log "$GEN self-play begins, parent $(basename "$MODEL"), cpuct=$CPUCT, tier: ${TIER_ARGS:-none}, ${selfplay_args[*]} ${search_tuning_args[*]}"
     if ! "$selfplay_binary" --mode selfplay --model "$MODEL" \
         --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
         --ruleset nopass --opening 1 --komi "$KOMI" --temp-moves "$TEMP_MOVES" --temperature 1.0 \
         --a-values 0.5,1.5,-0.5 --visits "$VISITS" $SEARCH_SHAPE $TIER_ARGS "${selfplay_args[@]}" \
         --noise "$NOISE" --dirichlet "$DIRICHLET" \
         --utility "$UTILITY" --utility-score "$UTILITY_SCORE" --utility-scale "$UTILITY_SCALE" \
-        --cpuct "$CPUCT" --surprise-weight 0.5 --chunk 1024 --seed "$(date +%s)" \
+        --cpuct "$CPUCT" "${search_tuning_args[@]}" --surprise-weight 0.5 --chunk 1024 --seed "$(date +%s)" \
         --out "$DIR/selfplay/shard_000.bin" > "$DIR/selfplay.log" 2>&1; then
         log "$GEN self-play failed"; exit 1
     fi

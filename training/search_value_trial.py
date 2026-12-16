@@ -58,7 +58,8 @@ def main():
         command = ["./build/shuyi_selfplay_search_value", "--mode", "match",
                    "--model", str(model), "--model-b", str(baseline_model),
                    "--name-a", name, "--name-b", record["model"], "--json", str(staged),
-                   "--batch-games", "64", "--chunk", "1024", "--uncertainty-weight"]
+                   "--batch-games", "64", "--chunk", "1024", "--uncertainty-weight",
+                   "--no-dynamic-cpuct", "--no-dynamic-cpuct-b"]
         flags = {"games": config["games"], "visits": visits, "ruleset": ruleset,
                  "komi": komi, "seed": config["seed"], "opening": config["opening"],
                  "utility": config["utility"], "utility-b": config["utility_b"],

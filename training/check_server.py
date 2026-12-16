@@ -18,6 +18,15 @@ printf '\nGPU 进程\n'
 nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv
 printf '\n最近完成的代\n'
 if [ -s "$RUN/generations.jsonl" ]; then tail -3 "$RUN/generations.jsonl"; fi
+printf '\n实验分支评测\n'
+for trial in "$RUN"/gen_*a; do
+    [ -d "$trial" ] || continue
+    for report in "$trial"/arena_vs_gen_*.json; do
+        [ -s "$report" ] || continue
+        printf '%s ' "${trial##*/}"
+        cat "$report"
+    done
+done
 printf '\n训练链进度\n'
 tail -5 "$RUN/oneway.log"
 latest=$(sed -nE 's/.* (gen_[0-9]+) (self-play begins|self-play PARTIAL|self-play done|training begins|trained:|done;|search Value trial (begins|done|failed)).*/\1 \2/p' "$RUN/oneway.log" | tail -1)
