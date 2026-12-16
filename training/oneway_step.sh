@@ -156,6 +156,20 @@ if [[ -s "$RUN/search_value_trial_after" ]]; then
     fi
 fi
 
+selected_model=$(.venv/bin/python training/select_trial_parent.py "$RUN" "$GEN" "$MODEL") || exit 1
+if [[ "$selected_model" != "$MODEL" ]]; then
+    MODEL="$selected_model"
+    log "$GEN selected trial parent $(basename "$MODEL")"
+fi
+selfplay_binary=./build/shuyi_selfplay_gpu
+if [[ "$(basename "$MODEL")" == *-uncertainty-s* ]]; then
+    init_args=(--init-model "$MODEL" --freeze-bn --search-value-weight 0.25 --search-error-weight 0.25)
+    wide_prefix=b8c768nbt3tf-uncertainty
+    selfplay_binary=./build/shuyi_selfplay_search_value
+    selfplay_args+=(--uncertainty-weight)
+    arena_args+=(--uncertainty-weight --uncertainty-weight-b)
+fi
+
 source .venv/bin/activate 2>/dev/null || true
 
 # 自对弈产物：正常是一次跑完写的 shard_000.bin。自对弈现在每下完一块（64 局）就落一份
@@ -171,7 +185,7 @@ own_shards() {
 
 if [ -z "$(own_shards)" ]; then
     log "$GEN self-play begins, parent $(basename "$MODEL"), tier: ${TIER_ARGS:-none}, ${selfplay_args[*]:-legacy root search}"
-    if ! ./build/shuyi_selfplay_gpu --mode selfplay --model "$MODEL" \
+    if ! "$selfplay_binary" --mode selfplay --model "$MODEL" \
         --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
         --ruleset nopass --opening 1 --komi "$KOMI" --temp-moves "$TEMP_MOVES" --temperature 1.0 \
         --a-values 0.5,1.5,-0.5 --visits "$VISITS" $SEARCH_SHAPE $TIER_ARGS "${selfplay_args[@]}" \
@@ -250,7 +264,7 @@ fi
 
 if ! grep -qs '^MATCH_RESULT ' "$DIR/arena_vs_parent.log" ||
    { ((${#arena_output[@]})) && [ ! -s "$raw_report" ]; }; then
-    if ! ./build/shuyi_selfplay_gpu --mode match --model "$new_model" --model-b "$MODEL" \
+    if ! "$selfplay_binary" --mode match --model "$new_model" --model-b "$MODEL" \
         --games "$ARENA_GAMES" --batch-games "$ARENA_BATCH_GAMES" --visits "$ARENA_VISITS" \
         --ruleset nopass --komi "$KOMI" --opening 2 --chunk 1024 --seed 7 $SEARCH_SHAPE \
         "${arena_args[@]}" "${arena_output[@]}" \
