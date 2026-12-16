@@ -86,6 +86,14 @@ inline double highNumberWeight(int number) {
     return static_cast<double>(number - 6) / 3.0;
 }
 
+inline double lockTaper(const EvalCorrections& corr, int remainingPieces) {
+    if (corr.lockTaperPower == 0.0) return 1.0;
+    const double ratio = static_cast<double>(remainingPieces) /
+                         static_cast<double>(nnue::kTotalMoves);
+    if (corr.lockTaperPower == 1.0) return ratio;
+    return std::pow(ratio, corr.lockTaperPower);
+}
+
 void buildEvalBits(const nnue::Board& board,
                    const std::uint8_t crossMax[2][nnue::kCells], EvalBits& bits) {
     bits = EvalBits{};
@@ -206,6 +214,69 @@ double numberNoHitFactor(int remaining, double legal, double local, double q,
     }
     const double base = std::min(1.0, std::max(0.0, 1.0 - q * local / legal));
     return powHand(base, remaining);
+}
+
+HighStoneTerms evaluateHighStoneTerms(const nnue::Board& board,
+                                      const EvalBits* bits,
+                                      const EvalParams& params) {
+    HighStoneTerms out;
+    const EvalCorrections& corr = params.corrections;
+    if (!corr.highStoneEnabled()) return out;
+
+    struct Item {
+        int cell;
+        double g;
+    };
+    Item items[2][9];
+    int counts[2] = {0, 0};
+    const auto addStone = [&](int side, int number, int cell) {
+        if (number < 7 || counts[side] >= 9) return;
+        items[side][counts[side]++] = {cell, highNumberWeight(number)};
+    };
+    if (bits) {
+        for (int side = 0; side < 2; ++side) {
+            for (int n = 7; n <= 9; ++n) {
+                Bits81 cells = bits->stones[side][n];
+                while (!cells.empty()) {
+                    const int cell = cells.first();
+                    cells.clear(cell);
+                    addStone(side, n, cell);
+                }
+            }
+        }
+    } else {
+        for (int cell = 0; cell < nnue::kCells; ++cell) {
+            const int stone = board.stoneAt(cell);
+            if (stone == 0) continue;
+            addStone(stone > 0 ? 0 : 1, stone > 0 ? stone : -stone, cell);
+        }
+    }
+
+    double edgeRaw[2] = {0.0, 0.0};
+    double overlap1Raw[2] = {0.0, 0.0};
+    double overlap2Raw[2] = {0.0, 0.0};
+    for (int side = 0; side < 2; ++side) {
+        for (int i = 0; i < counts[side]; ++i) {
+            const int cell = items[side][i].cell;
+            const double g = items[side][i].g;
+            edgeRaw[side] += g * static_cast<double>(
+                5 - kCross.count[static_cast<std::size_t>(cell)]);
+            for (int j = i + 1; j < counts[side]; ++j) {
+                const int other = items[side][j].cell;
+                const int overlap = popcount(
+                    kCrossMasks[static_cast<std::size_t>(cell)] &
+                    kCrossMasks[static_cast<std::size_t>(other)]);
+                if (overlap <= 0) continue;
+                const double pairWeight = g * items[side][j].g;
+                if (overlap == 1) overlap1Raw[side] += pairWeight;
+                else overlap2Raw[side] += pairWeight;
+            }
+        }
+    }
+    out.edgeTerm = -corr.edgePenalty * (edgeRaw[0] - edgeRaw[1]);
+    out.overlapTerm = -(corr.overlapPenalty1 * (overlap1Raw[0] - overlap1Raw[1]) +
+                        corr.overlapPenalty2 * (overlap2Raw[0] - overlap2Raw[1]));
+    return out;
 }
 
 void computeLegalCounts(const nnue::Board& board, int out[2][10]) {
@@ -353,7 +424,7 @@ CorrectedProbability probabilityScoreCorrectedView(const PositionView& view,
                                                    std::array<double, nnue::kCells>* cellValues) {
     CorrectedProbability out;
     const EvalCorrections& corr = params.corrections;
-    if (!corr.enabled()) {
+    if (!corr.probabilityEnabled()) {
         CellProbabilities cells;
         out.score = probabilityScoreView(view, params.q, cellValues ? &cells : nullptr);
         if (cellValues) {
@@ -407,10 +478,8 @@ CorrectedProbability probabilityScoreCorrectedView(const PositionView& view,
 
     std::uint8_t lockedCell[nnue::kCells] = {};
     Bits81 controlled[2];
-    const double lockW = corr.lockCells
-        ? corr.lockWeight * static_cast<double>(remainingPieces) /
-              static_cast<double>(nnue::kTotalMoves)
-        : 0.0;
+    const double lockW =
+        corr.lockCells ? corr.lockWeight * lockTaper(corr, remainingPieces) : 0.0;
     for (int cell = 0; cell < nnue::kCells; ++cell) {
         for (int s = 0; s < 2; ++s) {
             const int own = crossMax[s][cell];
@@ -671,7 +740,7 @@ CorrectedProbability probabilityScoreCorrected(
     std::array<double, nnue::kCells>* cellValues) {
     CorrectedProbability out;
     const EvalCorrections& corr = params.corrections;
-    if (!corr.enabled()) {
+    if (!corr.probabilityEnabled()) {
         CellProbabilities cells;
         out.score = probabilityScoreFromCross(board, crossMax, params.q,
                                               cellValues ? &cells : nullptr);
@@ -711,10 +780,8 @@ CorrectedProbability probabilityScoreCorrected(
     }
 
     const int remainingPieces = nnue::kTotalMoves - board.stones();
-    const double lockW = corr.lockCells
-        ? corr.lockWeight * static_cast<double>(remainingPieces) /
-              static_cast<double>(nnue::kTotalMoves)
-        : 0.0;
+    const double lockW =
+        corr.lockCells ? corr.lockWeight * lockTaper(corr, remainingPieces) : 0.0;
 
     std::uint8_t lockedCell[nnue::kCells] = {};
     Bits81 controlled[2];
@@ -982,6 +1049,13 @@ ProbEval evaluateRedCross(const nnue::Board& board,
     }
     out.staticScore = static_cast<double>(board.rawScore());
     out.hand = handBalance(board);
+    const bool probabilityMode =
+        params.mode == EvalMode::Probability || params.mode == EvalMode::PureProbability;
+    if (probabilityMode && params.corrections.highStoneEnabled()) {
+        const HighStoneTerms terms = evaluateHighStoneTerms(board, bits, params);
+        out.edgeTerm = terms.edgeTerm;
+        out.overlapTerm = terms.overlapTerm;
+    }
     switch (params.mode) {
     case EvalMode::Static:
         out.total = out.staticScore + params.aValue;
@@ -993,7 +1067,7 @@ ProbEval evaluateRedCross(const nnue::Board& board,
         out.total = out.staticScore + 0.55 * out.hand + params.aValue;
         break;
     case EvalMode::PureProbability:
-        if (params.corrections.enabled()) {
+        if (params.corrections.probabilityEnabled()) {
             const CorrectedProbability probability =
                 probabilityScoreCorrected(board, crossMax, bits, params);
             out.probability = probability.score + probability.lockBonus;
@@ -1001,11 +1075,11 @@ ProbEval evaluateRedCross(const nnue::Board& board,
         } else {
             out.probability = probabilityScoreFromCross(board, crossMax, params.q, nullptr);
         }
-        out.total = out.probability + params.aValue;
+        out.total = out.probability + out.edgeTerm + out.overlapTerm + params.aValue;
         break;
     case EvalMode::Probability:
     default:
-        if (params.corrections.enabled()) {
+        if (params.corrections.probabilityEnabled()) {
             const CorrectedProbability probability =
                 probabilityScoreCorrected(board, crossMax, bits, params);
             out.probability = probability.score + probability.lockBonus;
@@ -1019,7 +1093,7 @@ ProbEval evaluateRedCross(const nnue::Board& board,
             out.synergyTerm = synergyWeight(params, board.ply()) * out.synergy;
         }
         out.total = out.probability + params.lambda * out.hand + out.synergyTerm +
-                    params.aValue;
+                    out.edgeTerm + out.overlapTerm + params.aValue;
         break;
     }
     return out;

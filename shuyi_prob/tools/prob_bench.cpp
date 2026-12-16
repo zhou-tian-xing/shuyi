@@ -50,9 +50,13 @@ struct Options {
     bool withoutReplacement = false;
     bool locks = false;
     double lockWeight = 0.0;
+    double lockTaperPower = 1.0;
     double centerKappa = 0.0;
     double edgeBeta = 0.0;
     double crossEta = 0.0;
+    double edgePenalty = 0.0;
+    double overlapPenalty1 = 0.0;
+    double overlapPenalty2 = 0.0;
     int reps = 20;
     std::uint32_t seed = 12345;
     bool reference = true;
@@ -86,9 +90,13 @@ bool parseArgs(int argc, char** argv, Options& options) {
         else if (key == "--no-replacement") options.withoutReplacement = std::atoi(value("1").c_str()) != 0;
         else if (key == "--locks") options.locks = std::atoi(value("1").c_str()) != 0;
         else if (key == "--lock-weight") options.lockWeight = std::atof(value("0.0").c_str());
+        else if (key == "--lock-taper-power") options.lockTaperPower = std::atof(value("1.0").c_str());
         else if (key == "--center-kappa") options.centerKappa = std::atof(value("0.0").c_str());
         else if (key == "--edge-beta") options.edgeBeta = std::atof(value("0.0").c_str());
         else if (key == "--cross-eta") options.crossEta = std::atof(value("0.0").c_str());
+        else if (key == "--edge-penalty") options.edgePenalty = std::atof(value("0.0").c_str());
+        else if (key == "--overlap-penalty-1") options.overlapPenalty1 = std::atof(value("0.0").c_str());
+        else if (key == "--overlap-penalty-2") options.overlapPenalty2 = std::atof(value("0.0").c_str());
         else if (key == "--exact-pieces") options.exactPieces = std::atoi(value("8").c_str());
         else if (key == "--reps") options.reps = std::atoi(value("20").c_str());
         else if (key == "--seed") options.seed = static_cast<std::uint32_t>(std::strtoul(value("12345").c_str(), nullptr, 10));
@@ -99,7 +107,9 @@ bool parseArgs(int argc, char** argv, Options& options) {
                               "           [--eval static|hand|matched|pure|probability] [--q Q]\n"
                               "           [--lambda L] [--a A] [--gamma G] [--early-only 0|1]\n"
                               "           [--no-replacement 0|1] [--locks 0|1] [--lock-weight W]\n"
+                              "           [--lock-taper-power P]\n"
                               "           [--center-kappa K] [--edge-beta B] [--cross-eta E]\n"
+                              "           [--edge-penalty D] [--overlap-penalty-1 P1] [--overlap-penalty-2 P2]\n"
                               "           [--order-plies N] [--exact-pieces N] [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--reps N]\n"
                               "           [--seed S] [--no-reference]\n");
@@ -183,9 +193,13 @@ int main(int argc, char** argv) {
     params.corrections.withoutReplacement = options.withoutReplacement;
     params.corrections.lockCells = options.locks;
     params.corrections.lockWeight = options.lockWeight;
+    params.corrections.lockTaperPower = options.lockTaperPower;
     params.corrections.centerKappa = options.centerKappa;
     params.corrections.edgeBeta = options.edgeBeta;
     params.corrections.crossEta = options.crossEta;
+    params.corrections.edgePenalty = options.edgePenalty;
+    params.corrections.overlapPenalty1 = options.overlapPenalty1;
+    params.corrections.overlapPenalty2 = options.overlapPenalty2;
 
     SearchLimits limits;
     limits.maxDepth = options.depth;
@@ -227,7 +241,7 @@ int main(int argc, char** argv) {
                 if (rep == 0 && options.reference) {
                     double expected = 0.0;
                     double got = 0.0;
-                    if (params.corrections.enabled()) {
+                    if (params.corrections.probabilityEnabled()) {
                         const CorrectedProbability reference =
                             probabilityScoreCorrectedView(viewOfBoard(state.board()), params);
                         const CorrectedProbability hot = probabilityScoreCorrected(
@@ -242,7 +256,7 @@ int main(int argc, char** argv) {
                     worst = std::max(worst, std::fabs(expected - got));
                 }
                 const auto tick = std::chrono::steady_clock::now();
-                const double p = params.corrections.enabled()
+                const double p = params.corrections.probabilityEnabled()
                     ? [&]() {
                           const CorrectedProbability value = probabilityScoreCorrected(
                               state.board(), state.crossMaxPtr(), &state.evalBits(), params);

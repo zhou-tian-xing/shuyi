@@ -48,9 +48,13 @@ struct PlayerSpec {
     bool withoutReplacement = false;
     bool lockCells = false;
     double lockWeight = 0.0;
+    double lockTaperPower = 1.0;
     double centerKappa = 0.0;
     double edgeBeta = 0.0;
     double crossEta = 0.0;
+    double edgePenalty = 0.0;
+    double overlapPenalty1 = 0.0;
+    double overlapPenalty2 = 0.0;
     OrderMode order = OrderMode::Static;
     int topK = -1;  // -1 = use the match-wide value
 };
@@ -73,9 +77,13 @@ struct Options {
     bool withoutReplacement = false;
     bool lockCells = false;
     double lockWeight = 0.0;
+    double lockTaperPower = 1.0;
     double centerKappa = 0.0;
     double edgeBeta = 0.0;
     double crossEta = 0.0;
+    double edgePenalty = 0.0;
+    double overlapPenalty1 = 0.0;
+    double overlapPenalty2 = 0.0;
     int synergyOrderPlies = 1;
     long long maxNodes = 0;
     long long maxEvals = 0;
@@ -134,14 +142,19 @@ bool parseSpec(const std::string& text, PlayerSpec& spec) {
     if (text == "v5") {
         spec.kind = PlayerKind::Probability;
         spec.mode = EvalMode::Probability;
-        spec.gamma = 6.0;
+        spec.gamma = kV5Gamma;
+        spec.q = kV5Q;
         spec.synergyEarlyOnly = false;
         spec.withoutReplacement = kV5Corrections.withoutReplacement;
         spec.lockCells = kV5Corrections.lockCells;
         spec.lockWeight = kV5Corrections.lockWeight;
+        spec.lockTaperPower = kV5Corrections.lockTaperPower;
         spec.centerKappa = kV5Corrections.centerKappa;
         spec.edgeBeta = kV5Corrections.edgeBeta;
         spec.crossEta = kV5Corrections.crossEta;
+        spec.edgePenalty = kV5Corrections.edgePenalty;
+        spec.overlapPenalty1 = kV5Corrections.overlapPenalty1;
+        spec.overlapPenalty2 = kV5Corrections.overlapPenalty2;
         return true;
     }
     EvalMode mode;
@@ -435,9 +448,13 @@ int main(int argc, char** argv) {
         else if (key == "--no-replacement") options.withoutReplacement = std::atoi(value("0").c_str()) != 0;
         else if (key == "--locks") options.lockCells = std::atoi(value("0").c_str()) != 0;
         else if (key == "--lock-weight") options.lockWeight = std::atof(value("0.0").c_str());
+        else if (key == "--lock-taper-power") options.lockTaperPower = std::atof(value("1.0").c_str());
         else if (key == "--center-kappa") options.centerKappa = std::atof(value("0.0").c_str());
         else if (key == "--edge-beta") options.edgeBeta = std::atof(value("0.0").c_str());
         else if (key == "--cross-eta") options.crossEta = std::atof(value("0.0").c_str());
+        else if (key == "--edge-penalty") options.edgePenalty = std::atof(value("0.0").c_str());
+        else if (key == "--overlap-penalty-1") options.overlapPenalty1 = std::atof(value("0.0").c_str());
+        else if (key == "--overlap-penalty-2") options.overlapPenalty2 = std::atof(value("0.0").c_str());
         else if (key == "--order-plies") options.synergyOrderPlies = std::atoi(value("1").c_str());
         else if (key == "--max-nodes") options.maxNodes = std::atoll(value("0").c_str());
         else if (key == "--max-evals") options.maxEvals = std::atoll(value("0").c_str());
@@ -468,7 +485,9 @@ int main(int argc, char** argv) {
                               "           [--seed S] [--a A] [--order static|child-eval]\n"
                               "           [--gamma G] [--early-only 0|1] [--order-plies N]\n"
                               "           [--no-replacement 0|1] [--locks 0|1] [--lock-weight W]\n"
+                              "           [--lock-taper-power P]\n"
                               "           [--center-kappa K] [--edge-beta B] [--cross-eta E]\n"
+                              "           [--edge-penalty D] [--overlap-penalty-1 P1] [--overlap-penalty-2 P2]\n"
                               "           [--max-nodes N] [--max-evals N]\n"
                               "           [--symmetry 0|1] [--tt 0|1] [--exact-pieces N]\n"
                               "           [--red-q Q] [--red-lambda L] [--red-gamma G] [--red-early 0|1]\n"
@@ -525,9 +544,13 @@ int main(int argc, char** argv) {
         spec.withoutReplacement = options.withoutReplacement;
         spec.lockCells = options.lockCells;
         spec.lockWeight = options.lockWeight;
+        spec.lockTaperPower = options.lockTaperPower;
         spec.centerKappa = options.centerKappa;
         spec.edgeBeta = options.edgeBeta;
         spec.crossEta = options.crossEta;
+        spec.edgePenalty = options.edgePenalty;
+        spec.overlapPenalty1 = options.overlapPenalty1;
+        spec.overlapPenalty2 = options.overlapPenalty2;
     };
     applyCorrections(red, options.redSpec);
     applyCorrections(black, options.blackSpec);
@@ -655,9 +678,13 @@ int main(int argc, char** argv) {
             redLimits.eval.corrections.withoutReplacement = redSpec.withoutReplacement;
             redLimits.eval.corrections.lockCells = redSpec.lockCells;
             redLimits.eval.corrections.lockWeight = redSpec.lockWeight;
+            redLimits.eval.corrections.lockTaperPower = redSpec.lockTaperPower;
             redLimits.eval.corrections.centerKappa = redSpec.centerKappa;
             redLimits.eval.corrections.edgeBeta = redSpec.edgeBeta;
             redLimits.eval.corrections.crossEta = redSpec.crossEta;
+            redLimits.eval.corrections.edgePenalty = redSpec.edgePenalty;
+            redLimits.eval.corrections.overlapPenalty1 = redSpec.overlapPenalty1;
+            redLimits.eval.corrections.overlapPenalty2 = redSpec.overlapPenalty2;
             redLimits.order = redSpec.order;
             if (redSpec.topK >= 0) redLimits.topK = redSpec.topK;
             SearchLimits blackLimits = baseLimits;
@@ -669,9 +696,13 @@ int main(int argc, char** argv) {
             blackLimits.eval.corrections.withoutReplacement = blackSpec.withoutReplacement;
             blackLimits.eval.corrections.lockCells = blackSpec.lockCells;
             blackLimits.eval.corrections.lockWeight = blackSpec.lockWeight;
+            blackLimits.eval.corrections.lockTaperPower = blackSpec.lockTaperPower;
             blackLimits.eval.corrections.centerKappa = blackSpec.centerKappa;
             blackLimits.eval.corrections.edgeBeta = blackSpec.edgeBeta;
             blackLimits.eval.corrections.crossEta = blackSpec.crossEta;
+            blackLimits.eval.corrections.edgePenalty = blackSpec.edgePenalty;
+            blackLimits.eval.corrections.overlapPenalty1 = blackSpec.overlapPenalty1;
+            blackLimits.eval.corrections.overlapPenalty2 = blackSpec.overlapPenalty2;
             blackLimits.order = blackSpec.order;
             if (blackSpec.topK >= 0) blackLimits.topK = blackSpec.topK;
 

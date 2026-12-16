@@ -65,6 +65,9 @@ struct EvalCorrections {
     // w_lock = lockWeight * remainingPieces / 54.  Zero disables the bonus but
     // keeps the deterministic locked-cell value.
     double lockWeight = 0.0;
+    // Shape of the lock taper: w_lock = lockWeight * (R/54)^lockTaperPower.
+    // 0 = constant, 1 = linear (the original V5), 2+ = faster decay.
+    double lockTaperPower = 1.0;
     // Multiply an unlocked cell's expected value by 1 - centerKappa * c_i * rho,
     // where c_i is 0 at a corner, 0.5 at an edge and 1 inside.
     double centerKappa = 0.0;
@@ -74,23 +77,49 @@ struct EvalCorrections {
     // Correlation discount for non-locked cells controlled by a side when one
     // enemy high number can influence several of them at once.
     double crossEta = 0.0;
+    // Direct penalty for an own high stone on a literal edge/corner, weighted
+    // by the number of cross cells lost there (corner 2, edge 1, inside 0).
+    double edgePenalty = 0.0;
+    // Pairwise penalty for own high stones whose controlled crosses overlap in
+    // one or two cells.  Pair weights are g(n_a) * g(n_b).
+    double overlapPenalty1 = 0.0;
+    double overlapPenalty2 = 0.0;
 
-    bool enabled() const {
+    bool probabilityEnabled() const {
         return withoutReplacement || lockCells || centerKappa != 0.0 ||
                edgeBeta != 0.0 || crossEta != 0.0;
     }
+    bool highStoneEnabled() const {
+        return edgePenalty != 0.0 || overlapPenalty1 != 0.0 ||
+               overlapPenalty2 != 0.0;
+    }
+    bool enabled() const {
+        return probabilityEnabled() || highStoneEnabled();
+    }
 };
 
-// The tuned correction set of V5: V4's remaining-piece and formation terms
-// plus the five probability-territory corrections.
+// The tuned V5 correction set: the probability-territory corrections plus the
+// direct edge-waste and control-overlap penalties for high stones.
 inline constexpr EvalCorrections kV5Corrections{
     true,   // withoutReplacement
     true,   // lockCells
     3.0,    // lockWeight w0
+    1.5,    // lockTaperPower
     0.1,    // centerKappa
     0.5,    // edgeBeta
     0.1,    // crossEta
+    1.5,    // edgePenalty
+    0.1,    // overlapPenalty1
+    0.3,    // overlapPenalty2
 };
+
+// V5 keeps V4's formation term but at a lower weight: the probability
+// corrections already reward stable high/low structure, so gamma=6 double
+// counts it.  V4 remains gamma=6 when selected explicitly.
+inline constexpr double kV5Gamma = 2.0;
+// Re-tuned because the native hypergeometric draw and lock terms already
+// absorb part of the old q=0.8 discount.
+inline constexpr double kV5Q = 0.925;
 
 struct EvalParams {
     // Probability and the remaining-piece value are one term each; both are
@@ -127,7 +156,15 @@ struct ProbEval {
     double synergy = 0.0;      // J = J_red - J_black
     double synergyTerm = 0.0;  // gamma(t) * J, the amount actually added
     double lockBonus = 0.0;    // extra w_lock value from locked cells
-    double total = 0.0;        // E = P + lambda H + gamma(t) J + A
+    double edgeTerm = 0.0;     // direct boundary-high-stone penalty
+    double overlapTerm = 0.0;  // high-stone control-overlap penalty
+    double total = 0.0;        // E = P + lambda H + gamma(t) J + edge + overlap + A
+};
+
+struct HighStoneTerms {
+    double edgeTerm = 0.0;
+    double overlapTerm = 0.0;
+    double total() const { return edgeTerm + overlapTerm; }
 };
 
 // Result of the corrected probability model.  `score` contains the cell
@@ -164,6 +201,13 @@ struct EvalBits {
     Bits81 stones[2][10];
     Bits81 coverage[2][10];
 };
+
+// Direct V5 high-stone terms: the boundary-waste penalty and the pairwise
+// control-overlap penalty.  `bits` may be null; the function reads the stones
+// from the board in that case.
+HighStoneTerms evaluateHighStoneTerms(const nnue::Board& board,
+                                      const EvalBits* bits,
+                                      const EvalParams& params);
 
 // The strict high/low synergy of one position.  `crossMax` must be the same
 // incremental table the probability model uses; the overload without it

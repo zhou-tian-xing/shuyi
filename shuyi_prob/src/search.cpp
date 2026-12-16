@@ -43,9 +43,13 @@ std::uint64_t computeConfigKey(const SearchLimits& limits) {
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.eval.corrections.withoutReplacement));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.eval.corrections.lockCells));
     hash = mixDouble(hash, limits.eval.corrections.lockWeight);
+    hash = mixDouble(hash, limits.eval.corrections.lockTaperPower);
     hash = mixDouble(hash, limits.eval.corrections.centerKappa);
     hash = mixDouble(hash, limits.eval.corrections.edgeBeta);
     hash = mixDouble(hash, limits.eval.corrections.crossEta);
+    hash = mixDouble(hash, limits.eval.corrections.edgePenalty);
+    hash = mixDouble(hash, limits.eval.corrections.overlapPenalty1);
+    hash = mixDouble(hash, limits.eval.corrections.overlapPenalty2);
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.topK));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.order));
     hash = mixKey(hash, static_cast<std::uint64_t>(limits.fullWidthPieces));

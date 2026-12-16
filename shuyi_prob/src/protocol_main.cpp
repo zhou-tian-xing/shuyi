@@ -44,15 +44,16 @@ struct Mode {
     const char* name;
     EvalMode eval;
     double gamma;
+    double q;
     bool earlyOnly;
     EvalCorrections corrections;
 };
 
 constexpr Mode kModes[] = {
-    {"v0", EvalMode::Probability, 0.0, false, EvalCorrections{}},
-    {"v4", EvalMode::Probability, 6.0, false, EvalCorrections{}},
-    {"v4e", EvalMode::Probability, 6.0, true, EvalCorrections{}},
-    {"v5", EvalMode::Probability, 6.0, false, kV5Corrections},
+    {"v0", EvalMode::Probability, 0.0, 0.8, false, EvalCorrections{}},
+    {"v4", EvalMode::Probability, 6.0, 0.8, false, EvalCorrections{}},
+    {"v4e", EvalMode::Probability, 6.0, 0.8, true, EvalCorrections{}},
+    {"v5", EvalMode::Probability, kV5Gamma, kV5Q, false, kV5Corrections},
 };
 
 const Mode* findMode(const std::string& name) {
@@ -335,6 +336,7 @@ private:
         params_ = EvalParams{};
         params_.mode = mode_->eval;
         params_.gamma = mode_->gamma;
+        params_.q = mode_->q;
         params_.synergyEarlyOnly = mode_->earlyOnly;
         params_.corrections = mode_->corrections;
         params_.aValue = aValue_;

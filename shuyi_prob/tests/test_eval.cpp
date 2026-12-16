@@ -416,6 +416,16 @@ TEST_CASE(test_lock_bonus_uses_remaining_taper) {
                             (static_cast<double>(nnue::kTotalMoves - state.board().stones()) / 54.0);
     CHECK(std::fabs(weighted.lockBonus - expected) < 1e-12);
     CHECK(std::fabs(weighted.score - base.score) < 1e-12);
+    params.corrections.lockTaperPower = 2.0;
+    const CorrectedProbability quick =
+        probabilityScoreCorrected(state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+    const double ratio = static_cast<double>(nnue::kTotalMoves - state.board().stones()) / 54.0;
+    CHECK(std::fabs(quick.lockBonus - expected * ratio) < 1e-12);
+    params.corrections.lockTaperPower = 0.0;
+    const CorrectedProbability constant =
+        probabilityScoreCorrected(state.board(), state.crossMaxPtr(), &state.evalBits(), params);
+    CHECK(std::fabs(constant.lockBonus - static_cast<double>(redLocked - blackLocked)) < 1e-12);
+    params.corrections.lockTaperPower = 1.0;
     // The bonus must not be applied to terminal positions.
     const std::vector<std::uint16_t> finalMoves = randomMoves(54, 424242u, Ruleset::Classic);
     State terminal = buildState(finalMoves, Ruleset::Classic);
@@ -467,4 +477,70 @@ TEST_CASE(test_v5_is_v4_plus_probability_corrections) {
             sawDifference = true;
     }
     CHECK(sawDifference);
+}
+
+TEST_CASE(test_edge_penalty_counts_lost_cross_cells) {
+    EvalParams params;
+    params.gamma = 0.0;
+    params.corrections.edgePenalty = 1.0;
+    const auto evaluate = [&](const char* highMove) {
+        const State state = buildState({parseMove(highMove), parseMove("i9:1")});
+        return state.evaluateRed(params);
+    };
+    const ProbEval edge = evaluate("b1:9");    // one edge cell lost
+    const ProbEval corner = evaluate("a1:9");  // two cross cells lost
+    const ProbEval inside = evaluate("b2:9");  // inset corner, no cell lost
+    CHECK(std::fabs(edge.edgeTerm + 1.0) < 1e-12);
+    CHECK(std::fabs(corner.edgeTerm + 2.0) < 1e-12);
+    CHECK(std::fabs(inside.edgeTerm) < 1e-12);
+}
+
+TEST_CASE(test_overlap_penalty_is_graded_and_symmetric) {
+    EvalParams params;
+    params.gamma = 0.0;
+    params.corrections.overlapPenalty1 = 0.25;
+    params.corrections.overlapPenalty2 = 0.75;
+    const auto overlapTerm = [&](const std::vector<std::uint16_t>& moves) {
+        const State state = buildState(moves);
+        return state.evaluateRed(params).overlapTerm;
+    };
+    const std::vector<std::uint16_t> adjacent = {
+        parseMove("b2:9"), parseMove("i9:1"),
+        parseMove("b3:9"), parseMove("i8:1"),
+    };
+    const std::vector<std::uint16_t> distanceTwo = {
+        parseMove("b2:9"), parseMove("i9:1"),
+        parseMove("b4:9"), parseMove("i8:1"),
+    };
+    const std::vector<std::uint16_t> disjoint = {
+        parseMove("b2:9"), parseMove("i9:1"),
+        parseMove("e5:9"), parseMove("i8:1"),
+    };
+    CHECK(std::fabs(overlapTerm(adjacent) + 0.75) < 1e-12);
+    CHECK(std::fabs(overlapTerm(distanceTwo) + 0.25) < 1e-12);
+    CHECK(std::fabs(overlapTerm(disjoint)) < 1e-12);
+
+    // A 9+8 overlap is less severe than 9+9 because the pair weight is
+    // g(9)*g(8) = 2/3.
+    const std::vector<std::uint16_t> nineEight = {
+        parseMove("b2:9"), parseMove("i9:1"),
+        parseMove("b3:8"), parseMove("i8:1"),
+    };
+    CHECK(std::fabs(overlapTerm(nineEight) + 0.75 * (2.0 / 3.0)) < 1e-12);
+
+    // Swapping colours must negate both direct terms.
+    const State original = buildState({
+        parseMove("b2:9"), parseMove("i9:1"),
+        parseMove("b3:9"), parseMove("i8:1"),
+    });
+    const State swapped = buildState({
+        parseMove("i9:1"), parseMove("b2:9"),
+        parseMove("i8:1"), parseMove("b3:9"),
+    });
+    const HighStoneTerms a = evaluateHighStoneTerms(
+        original.board(), &original.evalBits(), params);
+    const HighStoneTerms b = evaluateHighStoneTerms(
+        swapped.board(), &swapped.evalBits(), params);
+    CHECK(std::fabs(a.edgeTerm + b.edgeTerm) < 1e-12);
+    CHECK(std::fabs(a.overlapTerm + b.overlapTerm) < 1e-12);
 }
