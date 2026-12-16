@@ -3,6 +3,7 @@
 #include "shuyi/format.h"
 #include "shuyi/nn.h"
 #include "shuyi/nn_v5.h"
+#include "shuyi/search_weights.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,7 +39,10 @@ struct Edge {
     // trained score head).  Without one there is no score to report at all --
     // guessing it from the win probability produced numbers like -15 points on
     // an empty board.
-    std::uint32_t scoreVisits = 0;
+    double scoreWeight = 0.0;
+    double valueWeight = 0.0;
+    double utilitySum = 0.0;
+    double utilitySquared = 0.0;
     float prior = 0.0f;
     bool searchable = true;
 };
@@ -1301,7 +1305,8 @@ private:
                                            bool* hasScore = nullptr,
                                            bool* complete = nullptr,
                                            std::array<float, kCells>* ownershipOut = nullptr,
-                                           bool* hasOwnershipOut = nullptr) const {
+                                           bool* hasOwnershipOut = nullptr,
+                                           float* searchErrorOut = nullptr) const {
         std::vector<Move> moves = position.searchMoves();
         priors.assign(moves.size(), 1.0f / static_cast<float>(std::max<std::size_t>(1, moves.size())));
         searchable.assign(moves.size(), 1);
@@ -1352,6 +1357,7 @@ private:
             // has to be added here.  Without it the 目差 row ignored the A setting
             // while the win rate -- which is A-conditioned -- moved with it, so the
             // two rows described different games.
+            if (searchErrorOut) *searchErrorOut = output.searchError;
             if (scoreOut) {
                 const double aSign = position.sideToMove() == Player::Red ? 1.0 : -1.0;
                 *scoreOut = output.expectedScore + aSign * options_.aValue;
@@ -1555,7 +1561,7 @@ private:
     }
 
     bool expand(int node, const Position& position, double* valueOut, double* scoreOut = nullptr,
-                bool* hasScore = nullptr) {
+                bool* hasScore = nullptr, float* searchErrorOut = nullptr) {
         // No tree-size cap: the tree grows until the budget is spent.  A cap used
         // to sit here and quietly change how leaves were scored once it was hit,
         // which is exactly how a stale build reported a hard 100% at ~35k visits.
@@ -1576,7 +1582,7 @@ private:
         std::vector<Move> moves = selectExpansionMoves(node, position, symmetry_[node], priors,
                                                        searchable, representatives, transforms, &value,
                                                        &hasValue, scoreOut, hasScore, &complete,
-                                                       &ownership, &hasOwnership);
+                                                       &ownership, &hasOwnership, searchErrorOut);
         if (moves.empty()) {
             terminal_[node] = 1;
             return false;
@@ -1669,11 +1675,13 @@ private:
     // what stops a small margin error from looking like a large win-rate error,
     // because tanh(margin/scale) is bounded and smooth where the win head is not.
     double edgeUtility(const Edge& edge) const {
-        const double win = edge.visits ? edge.valueSum / edge.visits : 0.5;
+        const double win = edge.valueWeight > 0.0 ? edge.valueSum / edge.valueWeight : 0.5;
+        const bool hasScore = edge.scoreWeight > 0.0;
+        return searchUtility(win, hasScore ? edge.scoreSum / edge.scoreWeight : 0.0, hasScore);
+    }
+
+    double searchUtility(double win, double margin, bool hasScore) const {
         if (options_.searchUtility == EngineOptions::SearchUtility::WinLoss) return win;
-        const bool hasScore = edge.scoreVisits > 0;
-        const double margin =
-            hasScore ? edge.scoreSum / static_cast<double>(edge.scoreVisits) : 0.0;
         if (options_.searchUtility == EngineOptions::SearchUtility::Score) {
             return hasScore ? margin / options_.scoreScale : win;
         }
@@ -1694,17 +1702,27 @@ private:
         const int begin = firstEdge_[node];
         const int end = begin + static_cast<int>(edgeCount_[node]);
         const double logVisits = std::log(static_cast<double>(visits_[node]) + 1.0);
+        const bool scoreMode = options_.searchUtility == EngineOptions::SearchUtility::Score;
+        double puct = scoreMode ? options_.scorePuct : options_.mctsPuct;
+        double mass = visits_[node];
+        if (useNn_ && (options_.uncertaintyWeight || options_.dynamicCpuct)) {
+            double weight = 0.0, sum = 0.0, squared = 0.0;
+            for (int e = begin; e < end; ++e) {
+                weight += edges_[e].valueWeight;
+                sum += edges_[e].utilitySum;
+                squared += edges_[e].utilitySquared;
+            }
+            if (options_.uncertaintyWeight) mass = weight;
+            if (options_.dynamicCpuct) puct *= varianceCpuctScale(weight, sum, squared);
+        }
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
             if (!edge.searchable || edge.child < 0 || edge.visits == 0) continue;
             const double mean = edgeUtility(edge);
             double exploration;
             if (useNn_) {
-                const bool scoreMode =
-                    options_.searchUtility == EngineOptions::SearchUtility::Score;
-                const double puct = scoreMode ? options_.scorePuct : options_.mctsPuct;
-                exploration = puct * edge.prior * std::sqrt(static_cast<double>(visits_[node]) + 1.0) /
-                              (1.0 + edge.visits);
+                exploration = puct * edge.prior * std::sqrt(mass + 1.0) /
+                              (1.0 + edge.valueWeight);
             } else {
                 exploration = options_.mctsC * std::sqrt(logVisits / edge.visits);
             }
@@ -1756,9 +1774,11 @@ private:
         double leafValue = 0.0;
         double leafScore = 0.0;
         bool leafHasScore = false;
+        float searchError = -1.0f;
         bool evaluated = false;
         if (terminal_[node]) {
             result = outcomeFor(position, position.sideToMove());
+            searchError = 0.0f;
             // A finished game is proven by the rules: no search can change it.
             provenValue_[node] = result.win;
             provenScore_[node] = result.score;
@@ -1768,7 +1788,7 @@ private:
             result.win = provenValue_[node];
             result.score = provenScore_[node];
             result.hasScore = scoreExact_[node] != 0;
-        } else if ((evaluated = expand(node, position, &leafValue, &leafScore, &leafHasScore))) {
+        } else if ((evaluated = expand(node, position, &leafValue, &leafScore, &leafHasScore, &searchError))) {
             result = blendNetValue(leafValue, leafScore, leafHasScore, position);
         } else {
             result = rollout(position);
@@ -1776,15 +1796,23 @@ private:
         double value = result.win;
         double score = result.score;
         bool hasScore = result.hasScore;
+        const double weight = useNn_ && options_.uncertaintyWeight
+            ? searchErrorWeight(searchError) : 1.0;
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             value = 1.0 - value;
             score = -score;
             Edge& edge = edges_[it->edge];
             edge.visits++;
-            edge.valueSum += value;
+            edge.valueWeight += weight;
+            edge.valueSum += weight * value;
             if (hasScore) {
-                edge.scoreSum += score;
-                ++edge.scoreVisits;
+                edge.scoreSum += weight * score;
+                edge.scoreWeight += weight;
+            }
+            if (useNn_ && options_.dynamicCpuct) {
+                const double utility = searchUtility(value, score, hasScore);
+                edge.utilitySum += weight * utility;
+                edge.utilitySquared += weight * utility * utility;
             }
         }
         for (int n : nodePath) ++visits_[n];
@@ -1993,24 +2021,24 @@ private:
     }
     double edgeValue(const Edge& edge) const {
         if (edgeProven(edge)) return 1.0 - provenValue_[edge.child];
-        return edge.visits ? edge.valueSum / edge.visits : 0.5;
+        return edge.valueWeight > 0.0 ? edge.valueSum / edge.valueWeight : 0.5;
     }
     bool edgeHasScore(const Edge& edge) const {
         if (edgeProven(edge)) return edgeScoreExact(edge);
-        return edge.scoreVisits > 0;
+        return edge.scoreWeight > 0.0;
     }
     // The average of the scores the visits measured, ignoring the proof.  A
     // proven line whose margin is not final deliberately has no edgeScore, but
     // the samples behind it are terminal results and are worth reporting.
     double edgeSampledScore(const Edge& edge) const {
-        if (edge.scoreVisits == 0) return std::numeric_limits<double>::quiet_NaN();
-        return edge.scoreSum / static_cast<double>(edge.scoreVisits);
+        if (edge.scoreWeight == 0.0) return std::numeric_limits<double>::quiet_NaN();
+        return edge.scoreSum / edge.scoreWeight;
     }
     double edgeScore(const Edge& edge) const {
         // A proven line with an unfinished margin reports nothing rather than a
         // lower bound that looks like a result.
         if (edgeProven(edge)) return edgeScoreExact(edge) ? -provenScore_[edge.child] : 0.0;
-        return edge.scoreVisits ? edge.scoreSum / static_cast<double>(edge.scoreVisits) : 0.0;
+        return edge.scoreWeight > 0.0 ? edge.scoreSum / edge.scoreWeight : 0.0;
     }
     // Where a move belongs in the list, and which move the position plays: one
     // question, two users.

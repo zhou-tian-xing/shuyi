@@ -100,6 +100,7 @@ struct NbtftWeights {
     int poolChannels() const { return wideHeads ? 256 : 128; }
     int hiddenWidth() const { return wideHeads ? 512 : 128; }
     std::vector<float> scoreFc1W, scoreFc1B;
+    std::vector<float> searchErrorW, searchErrorB;
     std::vector<float> valZnScale, valZnBias;   // empty unless valuePools == 5
     std::vector<float> valFc1W, valFc1B, valOutW, valOutB, valScoreW, valScoreB;
     // The per-cell ownership head.  Empty when the file has none; `hasOwnership`
@@ -127,6 +128,7 @@ struct NbtftOutput {
     // Expected terminal raw score from the side to move, in points.  Same
     // convention as NnOutput::expectedScore: the head predicts tanh(s/kScoreScale).
     float expectedScore = 0.0f;
+    float searchError = -1.0f;
     // Per-cell ownership when the file has the 3-class head; false otherwise.
     std::array<float, kCells> ownership{};
     bool hasOwnership = false;
@@ -248,6 +250,7 @@ private:
     std::vector<float> valueZnScale_, valueZnBias_;
     std::vector<float> valueFc1W_, valueFc1B_;
     std::vector<float> valueOutW_, valueOutB_;
+    std::vector<float> searchErrorW_, searchErrorB_;
     std::vector<float> valueScoreW_, valueScoreB_;
     bool hasOwnership_ = false;
     std::vector<float> ownScale_, ownBias_, ownW_, ownB_;

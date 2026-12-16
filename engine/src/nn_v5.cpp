@@ -28,6 +28,7 @@ constexpr char kMagicV5[8] = {'S', 'H', 'U', 'Y', 'I', 'N', 'N', '5'};
 constexpr std::uint32_t kVersionMeanPool = 6;
 constexpr std::uint32_t kVersionWideHeads = 7;
 constexpr std::uint32_t kVersionNestedTransformer = 8;
+constexpr std::uint32_t kVersionSearchError = 9;
 constexpr std::uint32_t kVersionFivePool = 5;
 // Pools in the five-pool head: mean, max, min, std, policy-weighted mean.
 constexpr int kValuePoolsFive = 5;
@@ -180,6 +181,8 @@ void NbtftNet::clear() {
     nbtIndex_.clear();
     attnIndex_.clear();
     hasOwnership_ = false;
+    searchErrorW_.clear();
+    searchErrorB_.clear();
     ownScale_.clear();
     ownBias_.clear();
     ownW_.clear();
@@ -220,7 +223,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "truncated header: " + path;
         return false;
     }
-    if (version != kVersionNestedTransformer && version != kVersionWideHeads && version != kVersionMeanPool &&
+    if (version != kVersionSearchError && version != kVersionNestedTransformer && version != kVersionWideHeads && version != kVersionMeanPool &&
         version != kVersionFivePool) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
@@ -234,7 +237,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "model ruleset out of range: " + path;
         return false;
     }
-    const bool nestedTf = version == kVersionNestedTransformer;
+    const bool nestedTf = version == kVersionNestedTransformer || version == kVersionSearchError;
     if (nestedTf && (channels != 768 || mid != 256 || heads != 8 ||
                      blocks != 8 || attention != 24 || kindBits != 0xffff ||
                      planes != 40 || globals != 24 ||
@@ -412,6 +415,12 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         readFloats(ownW_, static_cast<std::size_t>(kOwnFileRows) * C);
         readFloats(ownB_, kOwnFileRows);
     }
+    if (version == kVersionSearchError) {
+        std::vector<float> searchValue;
+        readFloats(searchValue, H + 1);
+        readFloats(searchErrorW_, H);
+        readFloats(searchErrorB_, 1);
+    }
     if (!ok) {
         clear();
         if (error) *error = "truncated weights: " + path;
@@ -471,6 +480,8 @@ NbtftWeights NbtftNet::weights() const {
     out.valConvW = valueConvW_; out.valConvB = valueConvB_;
     out.valuePools = valuePools_;
     out.wideHeads = wideHeads_;
+    out.searchErrorW = searchErrorW_;
+    out.searchErrorB = searchErrorB_;
     out.scoreFc1W = scoreFc1W_;
     out.scoreFc1B = scoreFc1B_;
     out.valZnScale = valueZnScale_; out.valZnBias = valueZnBias_;
@@ -840,6 +851,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     }
     float v = valueOutB_[0];
     float sc = valueScoreB_[0];
+    float errorLogit = searchErrorB_.empty() ? 0.0f : searchErrorB_[0];
     const int hiddenWidth = wideHeads_ ? 512 : kValueHiddenV5;
     for (int h = 0; h < hiddenWidth; ++h) {
         const auto offset = static_cast<std::size_t>(h) * zn;
@@ -847,6 +859,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
         for (int i = 0; i < zn; ++i) sum += valueFc1W_[offset + i] * z[i];
         const float hidden = mish(sum);
         v += valueOutW_[h] * hidden;
+        if (!searchErrorW_.empty()) errorLogit += searchErrorW_[h] * hidden;
         if (wideHeads_) {
             float scoreSum = scoreFc1B_[h];
             for (int i = 0; i < zn; ++i) scoreSum += scoreFc1W_[offset + i] * z[i];
@@ -857,6 +870,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     }
     out.value = 1.0f / (1.0f + std::exp(-v));
     out.expectedScore = std::tanh(sc) * kScoreScale;
+    if (!searchErrorW_.empty()) out.searchError = 1.0f / (1.0f + std::exp(-errorLogit));
 
     // ---- ownership head ----------------------------------------------------
     // The search keeps this map per node and averages it by visits, so it has to
@@ -886,6 +900,7 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     out.policy = result.policy;
     out.value = result.value;
     out.expectedScore = result.expectedScore;
+    out.searchError = result.searchError;
     out.ownership = result.ownership;
     out.hasOwnership = result.hasOwnership;
     return out;

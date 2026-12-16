@@ -22,7 +22,7 @@ def main():
     record, = (row for row in records if row["gen"] == baseline.name)
     baseline_model = baseline / "models" / (record["model"] + ".bin")
     prefix, counts = record["model"].rsplit("-s", 1)
-    name = f"{prefix}-searchvalue-s{counts}"
+    name = f"{prefix}-uncertainty-s{counts}"
     model = trial / "models" / (name + ".bin")
     model.parent.mkdir(parents=True, exist_ok=True)
 
@@ -38,7 +38,7 @@ def main():
         for flag, path in (("--out", staged_model), ("--checkpoint", checkpoint),
                            ("--log-csv", trial / "train_metrics.csv")):
             command[command.index(flag) + 1] = str(path)
-        command += ["--search-value-weight", "0.25"]
+        command += ["--search-value-weight", "0.25", "--search-error-weight", "0.25"]
         atomic_write(trial / "train_command.json", json.dumps(command) + "\n")
         if checkpoint.is_file():
             command += ["--resume", str(checkpoint)]
@@ -54,10 +54,11 @@ def main():
     report = trial / f"arena_vs_{baseline.name}.json"
     if not report.is_file():
         staged = report.with_suffix(".tmp")
-        command = ["./build/shuyi_selfplay_gpu", "--mode", "match",
+        staged.unlink(missing_ok=True)
+        command = ["./build/shuyi_selfplay_search_value", "--mode", "match",
                    "--model", str(model), "--model-b", str(baseline_model),
                    "--name-a", name, "--name-b", record["model"], "--json", str(staged),
-                   "--batch-games", "64", "--chunk", "1024"]
+                   "--batch-games", "64", "--chunk", "1024", "--uncertainty-weight"]
         flags = {"games": config["games"], "visits": visits, "ruleset": ruleset,
                  "komi": komi, "seed": config["seed"], "opening": config["opening"],
                  "utility": config["utility"], "utility-b": config["utility_b"],
@@ -78,6 +79,9 @@ def main():
         result = json.loads(staged.read_text())
         if (result["a"], result["b"], result["games"]) != (name, record["model"], config["games"]):
             raise ValueError("unexpected match report")
+        if (not result["uncertainty_weight"] or result["uncertainty_weight_b"]
+                or result["dynamic_cpuct"] or result["dynamic_cpuct_b"]):
+            raise ValueError("unexpected uncertainty weighting in match report")
         staged.replace(report)
 
     published = Path("runs/eval") / f"v{visits}" / f"{name}__{record['model']}.json"

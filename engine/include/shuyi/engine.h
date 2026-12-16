@@ -139,6 +139,8 @@ struct EngineOptions {
     // (3.03 to 3.07) anywhere from 0.75 to 10.  cpuct here weights value
     // against prior; it does not buy depth, and no unit dictates its value.
     double mctsPuct = 0.25;
+    bool uncertaintyWeight = false;
+    bool dynamicCpuct = false;
     // Exploration constant for `searchUtility = Score`.  A separate field so the
     // two routes stay independently tunable; it carries no claim about units.
     double scorePuct = 0.25;

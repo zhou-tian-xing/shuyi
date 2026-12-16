@@ -797,7 +797,7 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     top1 = 0
     top5 = 0
     mae = 0.0
-    score_loss = score_error = ownership_loss = ownership_correct = search_error = 0.0
+    score_loss = score_error = ownership_loss = ownership_correct = search_error = search_error_loss = 0.0
     for start in range(0, len(indices), batch):
         idx = indices[start : start + batch]
         bx = input_batch(x, idx, device)
@@ -820,7 +820,10 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
         top5 += int((top == target[:, None]).any(dim=1).sum())
         mae += float((pred_value - bv).abs().sum())
         if search_value is not None:
-            search_error += float(F.mse_loss(outputs[4], search_value[idx].to(device), reduction="sum"))
+            residual = (outputs[4] - search_value[idx].to(device)).square()
+            search_error += float(residual.sum())
+            if len(outputs) > 5:
+                search_error_loss += float(F.smooth_l1_loss(outputs[5], residual, reduction="sum", beta=0.05))
         if score is not None and len(outputs) >= 3:
             target_score = score[idx].to(device)
             score_loss += float(F.smooth_l1_loss(outputs[2], target_score, reduction="sum"))
@@ -834,6 +837,8 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     return {
         "loss": total / n,
         "search_value": search_error / n if search_value is not None else None,
+        "search_error": (search_error_loss / n if search_value is not None
+                         and model.value_head.search_error_head is not None else None),
         "score": score_loss / n if score is not None else None,
         "score_mae": score_error * 30.0 / n if score is not None else None,
         "ownership": ownership_loss / (n * CELLS) if ownership is not None else None,
@@ -895,6 +900,8 @@ def main(argv=None):
     parser.add_argument("--heads-nbt", type=int, default=8, help="nbtft attention heads")
     parser.add_argument("--ownership-weight", type=float, default=0.0,
                         help=">0 trains the per-cell terminal control head (SYSELF6 or SYSELF7)")
+    parser.add_argument("--search-error-weight", type=float, default=0.0,
+                        help="Weight of detached squared search Value residual supervision")
     parser.add_argument("--search-value-weight", type=float, default=0.0,
                         help="Weight of the training-only root search value head (SYSELF7, original A)")
     parser.add_argument("--score-weight", type=float, default=0.0,
@@ -959,8 +966,12 @@ def main(argv=None):
         parser.error("--batch must be positive and --micro-batch must be in [0, batch]")
     if not math.isfinite(args.search_value_weight) or args.search_value_weight < 0:
         parser.error("--search-value-weight must be finite and nonnegative")
-    if args.search_value_weight and (args.arch != "nbtft" or not args.a_cond):
-        parser.error("--search-value-weight requires --arch nbtft --a-cond")
+    if args.search_value_weight and (not args.nested_tf or args.arch != "nbtft" or not args.a_cond):
+        parser.error("--search-value-weight requires --nested-tf --arch nbtft --a-cond")
+    if not math.isfinite(args.search_error_weight) or args.search_error_weight < 0:
+        parser.error("--search-error-weight must be finite and nonnegative")
+    if args.search_error_weight and not args.search_value_weight:
+        parser.error("--search-error-weight requires --search-value-weight")
     if args.wide_heads or args.nested_tf:
         if args.arch != "nbtft" or args.input_planes != 40 or not args.a_cond:
             parser.error("expanded architectures require --arch nbtft --input-planes 40 --a-cond")
@@ -1088,12 +1099,15 @@ def main(argv=None):
             load_bin(model, args.init_model)
         print(f"warm start: {args.init_model}", flush=True)
     if search_value is not None:
-        # Keep the export format identical. Only the shared trunk changes at inference.
-        rng_state = torch.random.get_rng_state()
-        model.search_value_head = nn.Sequential(
-            nn.Linear(args.channels + globals_width, 128), nn.Mish(), nn.Linear(128, 1)
-        ).to(device)
-        torch.random.set_rng_state(rng_state)
+        if model.value_head.search_value_head is None:
+            rng_state = torch.random.get_rng_state()
+            model.value_head.enable_search_value(with_error=bool(args.search_error_weight))
+            model.value_head.to(device)
+            model.value_head.search_value_head.load_state_dict(model.value_head.out.state_dict())
+            if args.search_error_weight:
+                nn.init.zeros_(model.value_head.search_error_head.weight)
+                nn.init.constant_(model.value_head.search_error_head.bias, math.log(0.02 / 0.98))
+            torch.random.set_rng_state(rng_state)
     if args.freeze_bn and not args.init_model:
         raise SystemExit("--freeze-bn only makes sense with --init-model: there is "
                          "no folded BatchNorm to keep before a warm start")
@@ -1191,6 +1205,7 @@ def main(argv=None):
         "train_score", "train_ownership", "val_total", "val_score", "score_mae",
         "val_ownership", "ownership_accuracy",
         "train_search_value", "val_search_value", "train_search_fraction",
+        "train_search_error", "val_search_error",
     )
     if args.log_csv:
         csv_path = Path(args.log_csv)
@@ -1222,7 +1237,7 @@ def main(argv=None):
         order = train_idx[torch.randperm(len(train_idx), generator=torch.Generator().manual_seed(args.seed + epoch))]
         total_loss = torch.zeros((), device=device, dtype=torch.float64)
         head_losses = torch.zeros(4, device=device)
-        search_stats = torch.zeros(2, device=device) if search_value is not None else None
+        search_stats = torch.zeros(3, device=device) if search_value is not None else None
         seen = 0
         started = time.time()
         for start in range(0, len(order), args.batch):
@@ -1279,10 +1294,16 @@ def main(argv=None):
                 if search_stats is not None:
                     target = search_value[idx].to(device, non_blocking=True)
                     keep = search_keep[idx].to(device, non_blocking=True)
-                    error = ((outputs[4].float() - target).square() * keep).sum()
+                    residual = (outputs[4].float() - target).square()
+                    error = (residual * keep).sum()
                     loss = loss + args.search_value_weight * error / len(idx)
                     search_stats[0].add_(error.detach())
                     search_stats[1].add_(keep.sum())
+                    if args.search_error_weight:
+                        error_loss = (F.smooth_l1_loss(outputs[5], residual.detach(),
+                                                        reduction="none", beta=0.05) * keep).sum()
+                        loss = loss + args.search_error_weight * error_loss / len(idx)
+                        search_stats[2].add_(error_loss.detach())
                 scaler.scale(loss * (len(idx) / len(batch_indices))).backward()
                 # Keep metrics on-device until they are logged. Reading each
                 # micro-batch here would block the host on CUDA backward.
@@ -1354,10 +1375,13 @@ def main(argv=None):
             "ownership_accuracy": metrics["ownership_accuracy"],
         }
         if search_stats is not None:
-            search_error, retained = search_stats.tolist()
-            row.update(train_search_value=search_error / max(1, retained),
+            search_value_loss, retained, error_loss = search_stats.tolist()
+            row.update(train_search_value=search_value_loss / max(1, retained),
                        val_search_value=metrics["search_value"],
                        train_search_fraction=retained / max(1, seen))
+            if args.search_error_weight:
+                row.update(train_search_error=error_loss / max(1, retained),
+                           val_search_error=metrics["search_error"])
         history.append(row)
         aux = f"train_policy={train_policy:.4f} train_value={train_value:.4f} val_total={val_total:.4f}"
         if score is not None:
@@ -1370,6 +1394,9 @@ def main(argv=None):
             aux += (f" train_search_value={row['train_search_value']:.4f}"
                     f" val_search_value={row['val_search_value']:.4f}"
                     f" train_search_fraction={row['train_search_fraction']:.3f}")
+        if search_stats is not None and args.search_error_weight:
+            aux += (f" train_search_error={row['train_search_error']:.4f}"
+                    f" val_search_error={row['val_search_error']:.4f}")
         print(
             f"epoch {epoch + 1}/{args.epochs} train={row['train_loss']:.4f} "
             f"val={row['val_loss']:.4f} policy={row['val_policy']:.4f} "

@@ -31,6 +31,7 @@
 #include "shuyi/nn_cuda_v5.h"
 #include "shuyi/nn_v5.h"
 #include "shuyi/io.h"
+#include "shuyi/search_weights.h"
 
 #include <algorithm>
 #include <array>
@@ -101,6 +102,9 @@ struct Edge {
     float value = 0.0f;   // sum of win probabilities, side-to-move perspective
     float score = 0.0f;   // sum of expected margins, same perspective
     int child = -1;
+    float weight = 0.0f;
+    float utilitySum = 0.0f;
+    float utilitySquared = 0.0f;
 };
 
 struct Tree {
@@ -253,6 +257,10 @@ struct Options {
     // if the engine ships a different definition, the data it generates has to
     // come from the same one, or the value head is taught the wrong ranking.
     std::string utility = "winloss";   // winloss | mixed | score
+    bool uncertaintyWeight = false;
+    bool uncertaintyWeightB = false;
+    bool dynamicCpuct = false;
+    bool dynamicCpuctB = false;
     double utilityScore = 0.35;        // `mixed`: weight of the margin term
     double utilityScale = 3.0;         // points at which tanh(margin/scale) = 0.76
     // `--mode match` 可以让 B 侧单独用一套效用。引擎的 `search.utility` 是启动
@@ -328,10 +336,8 @@ struct Options {
 // edgeUtility, so a self-play move and an engine move at the same position mean
 // the same thing -- which is the point: the search that generates the data has
 // to rank moves the way the search that uses the data does.
-double edgeUtility(const Edge& edge, const Options& o) {
-    const double win = edge.visits > 0.0f ? edge.value / edge.visits : 0.5;
+double searchUtility(double win, double margin, const Options& o) {
     if (o.utility == "winloss") return win;
-    const double margin = edge.visits > 0.0f ? edge.score / edge.visits : 0.0;
     if (o.utility == "score") return margin / (o.utilityScale > 0.0 ? o.utilityScale : 1.0);
     const double scale = o.utilityScale > 0.0 ? o.utilityScale : 1.0;
     const double s = 0.5 + 0.5 * std::tanh(margin / scale);
@@ -339,6 +345,12 @@ double edgeUtility(const Edge& edge, const Options& o) {
     const double sw = o.utilityScore >= 0.0 ? o.utilityScore : 0.0;
     if (w + sw <= 0.0) return win;
     return (w * win + sw * s) / (w + sw);
+}
+
+double edgeUtility(const Edge& edge, const Options& o) {
+    return edge.weight > 0.0f
+        ? searchUtility(edge.value / edge.weight, edge.score / edge.weight, o)
+        : searchUtility(0.5, 0.0, o);
 }
 
 void usage() {
@@ -365,6 +377,8 @@ void usage() {
         << "  --temp T / --temp-moves N   self-play temperature schedule\n"
         << "  --noise W / --dirichlet A   Dirichlet root noise\n"
         << "  --cpuct C            PUCT constant\n"
+        << "  --uncertainty-weight[-b]   weight MCTS by predicted short-term Value error\n"
+        << "  --dynamic-cpuct[-b]        scale PUCT by observed utility variance\n"
         << "  --utility M / --utility-score F / --utility-scale S\n"
         << "                       what an edge is ranked by: winloss | mixed | score\n"
         << "  --utility-b M / --utility-score-b F / --utility-scale-b S / --cpuct-b C\n"
@@ -499,6 +513,14 @@ bool parse(int argc, char** argv, Options& o) {
             o.exactEndgameNodes = std::max(1, std::stoi(next("--exact-endgame-nodes")));
         } else if (arg == "--dirichlet") {
             o.dirichlet = std::stod(next("--dirichlet"));
+        } else if (arg == "--uncertainty-weight") {
+            o.uncertaintyWeight = true;
+        } else if (arg == "--uncertainty-weight-b") {
+            o.uncertaintyWeightB = true;
+        } else if (arg == "--dynamic-cpuct") {
+            o.dynamicCpuct = true;
+        } else if (arg == "--dynamic-cpuct-b") {
+            o.dynamicCpuctB = true;
         } else if (arg == "--utility") {
             o.utility = next("--utility");
             if (o.utility != "winloss" && o.utility != "mixed" && o.utility != "score") {
@@ -861,7 +883,7 @@ public:
     // Evaluates nodes[0..count) with net `index`.  logits: [count][kNnPolicy].
     // scores is optional and only filled for models with a score head.
     void eval(int index, const Node* nodes, int count, float* logits, float* values,
-              float* scores = nullptr) {
+              float* scores = nullptr, float* searchErrors = nullptr) {
         if (count <= 0) return;
         ModelSlot& slot = slots_[index];
         const int planes = slot.planes;
@@ -890,7 +912,8 @@ public:
             if (slot.v5) {
                 std::string error;
                 if (!slot.gpuV5->evaluate(features_.data(), globals_.data(), m, logitsOut,
-                                          values + base, scoreOut, nullptr, &error)) {
+                                          values + base, scoreOut, nullptr, &error,
+                                          searchErrors ? searchErrors + base : nullptr)) {
                     throw std::runtime_error(slot.name + ": CUDA evaluation failed: " + error);
                 }
             } else {
@@ -1153,6 +1176,8 @@ struct Scratch {
     std::vector<int> slot;
     std::vector<float> groupLogits;
     std::vector<float> groupValues;
+    std::vector<float> searchErrors;
+    std::vector<float> groupSearchErrors;
     std::vector<float> scores;
     std::vector<float> groupScores;
 };
@@ -1171,7 +1196,19 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
         }
         const int begin = tree.firstEdge[node];
         const int end = begin + tree.edgeCount[node];
-        const double sqrtN = std::sqrt(static_cast<double>(tree.nodeVisits[node]) + 1.0);
+        double mass = tree.nodeVisits[node];
+        double cpuct = o.cpuct;
+        if (o.uncertaintyWeight || o.dynamicCpuct) {
+            double weight = 0.0, sum = 0.0, squared = 0.0;
+            for (int e = begin; e < end; ++e) {
+                weight += tree.edges[e].weight;
+                sum += tree.edges[e].utilitySum;
+                squared += tree.edges[e].utilitySquared;
+            }
+            if (o.uncertaintyWeight) mass = weight;
+            if (o.dynamicCpuct) cpuct *= varianceCpuctScale(weight, sum, squared);
+        }
+        const double sqrtN = std::sqrt(mass + 1.0);
         // 打开 noForcedFirst 时，未试过的走法用"这个局面自己的价值"当 Q，而不是一个
         // 压过一切的常数。nodeQ 就是该节点所有已访问边的访问加权均值（边里存的是
         // 父节点视角的价值），取不到时退回 0.5。
@@ -1189,7 +1226,7 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
                         score = 1e9 + edge.prior;
                     } else {
                         score = edgeUtility(edge, o) +
-                                o.cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
+                                cpuct * edge.prior * sqrtN / (1.0 + edge.weight);
                     }
                 } else {
                     if (!haveNodeQ) {
@@ -1197,16 +1234,16 @@ void descend(Tree& tree, const Options& o, std::vector<std::pair<int, int>>& pat
                         double sumVisits = 0.0;
                         for (int k = begin; k < end; ++k) {
                             sumValue += tree.edges[k].value;
-                            sumVisits += tree.edges[k].visits;
+                            sumVisits += tree.edges[k].weight;
                         }
                         nodeQ = sumVisits > 0.0 ? sumValue / sumVisits : 0.5;
                         haveNodeQ = true;
                     }
-                    score = nodeQ + o.cpuct * edge.prior * sqrtN;
+                    score = nodeQ + cpuct * edge.prior * sqrtN;
                 }
             } else {
                 const double q = edgeUtility(edge, o);
-                score = q + o.cpuct * edge.prior * sqrtN / (1.0 + edge.visits);
+                score = q + cpuct * edge.prior * sqrtN / (1.0 + edge.weight);
             }
             if (score > bestScore) {
                 bestScore = score;
@@ -1371,6 +1408,7 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
     s.logits.assign(static_cast<std::size_t>(n) * kNnPolicy, 0.0f);
     s.values.assign(n, 0.5f);
     s.scores.assign(n, 0.0f);
+    if (o.uncertaintyWeight) s.searchErrors.assign(n, -1.0f);
 
     for (int net = 0; net < evaluator.count(); ++net) {
         s.group.clear();
@@ -1387,13 +1425,16 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         s.groupLogits.resize(s.group.size() * kNnPolicy);
         s.groupValues.resize(s.group.size());
         s.groupScores.resize(s.group.size());
+        if (o.uncertaintyWeight) s.groupSearchErrors.assign(s.group.size(), -1.0f);
         evaluator.eval(net, s.group.data(), static_cast<int>(s.group.size()),
-                       s.groupLogits.data(), s.groupValues.data(), s.groupScores.data());
+                       s.groupLogits.data(), s.groupValues.data(), s.groupScores.data(),
+                       o.uncertaintyWeight ? s.groupSearchErrors.data() : nullptr);
         for (std::size_t k = 0; k < s.slot.size(); ++k) {
             std::memcpy(s.logits.data() + static_cast<std::size_t>(s.slot[k]) * kNnPolicy,
                         s.groupLogits.data() + k * kNnPolicy, kNnPolicy * sizeof(float));
             s.values[s.slot[k]] = s.groupValues[k];
             s.scores[s.slot[k]] = s.groupScores[k];
+            if (o.uncertaintyWeight) s.searchErrors[s.slot[k]] = s.groupSearchErrors[k];
         }
     }
 
@@ -1422,13 +1463,21 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
         if (refreshRoots) continue; // Widening evaluates priors without adding a visit.
         double v = leafValue;
         double m = leafMargin;
+        const double weight = o.uncertaintyWeight
+            ? searchErrorWeight(terminalState(state) ? 0.0 : s.searchErrors[i]) : 1.0;
         for (auto it = s.paths[i].rbegin(); it != s.paths[i].rend(); ++it) {
             v = 1.0 - v; // a child's win probability is the parent's loss probability
             m = -m;      // and its margin is the parent's, negated
             Edge& edge = tree.edges[it->second];
             edge.visits += 1.0f;
-            edge.value += static_cast<float>(v);
-            edge.score += static_cast<float>(m);
+            edge.weight += static_cast<float>(weight);
+            edge.value += static_cast<float>(weight * v);
+            edge.score += static_cast<float>(weight * m);
+            if (o.dynamicCpuct) {
+                const double utility = searchUtility(v, m, o);
+                edge.utilitySum += static_cast<float>(weight * utility);
+                edge.utilitySquared += static_cast<float>(weight * utility * utility);
+            }
             tree.nodeVisits[it->first] += 1;
         }
         tree.nodeVisits[leaf] += 1;
@@ -1465,8 +1514,12 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
     // 根的胜率（走子方视角）。满算时写进目标；任何预算下都用来判"胜负已分"。
     // 这里用累计访问加权（继承来的评估也是同一个根的子节点评估，仍然是有效的证据）。
     double valueSum = 0.0;
-    for (int e = begin; e < end; ++e) valueSum += tree.edges[e].value;
-    const double rootValue = std::clamp(valueSum / total, 0.0, 1.0);
+    double valueWeight = 0.0;
+    for (int e = begin; e < end; ++e) {
+        valueSum += tree.edges[e].value;
+        valueWeight += tree.edges[e].weight;
+    }
+    const double rootValue = valueWeight > 0 ? std::clamp(valueSum / valueWeight, 0.0, 1.0) : 0.5;
 
     // 胜负已分：连续 decided-window 手的胜率都偏在一端就算完了。用"离五五开有多远"
     // 而不是"谁在赢"，是因为走子方每手交替，同一个已定的局面在两边看都是偏离 0.5。
@@ -2513,6 +2566,8 @@ int runMatch(Evaluator& evaluator, const Options& o) {
     // 一份只改这三项的副本，tick 按边取。其余（visits、noise、温度、komi）两边
     // 必须一样，否则比的就不是效用了。
     Options oB = o;
+    oB.uncertaintyWeight = o.uncertaintyWeightB;
+    oB.dynamicCpuct = o.dynamicCpuctB;
     if (!o.utilityB.empty()) oB.utility = o.utilityB;
     if (o.utilityScoreB >= 0.0) oB.utilityScore = o.utilityScoreB;
     if (o.utilityScaleB > 0.0) oB.utilityScale = o.utilityScaleB;
@@ -2666,6 +2721,8 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                          "\"cpuct\": %.6f, \"cpuct_b\": %.6f, "
                          "\"root_k\": %d, \"root_k_b\": %d, \"top_k\": %d, \"top_k_b\": %d, "
                          "\"no_forced_first\": %d, \"no_forced_first_b\": %d, "
+                         "\"uncertainty_weight\": %s, \"uncertainty_weight_b\": %s, "
+                         "\"dynamic_cpuct\": %s, \"dynamic_cpuct_b\": %s, "
                          "\"tree_reuse\": %s, \"root_noise\": %.6f, \"opening\": %d}\n",
                          o.nameA.c_str(), o.nameB.c_str(), o.games, aWins, bWins, draws, score,
                          o.komi, o.visits, o.visitsB > 0 ? o.visitsB : o.visits, rulesetName(o.ruleset),
@@ -2674,6 +2731,8 @@ int runMatch(Evaluator& evaluator, const Options& o) {
                          o.cpuct, oB.cpuct,
                          o.rootK, oB.rootK, o.topK, oB.topK,
                          o.noForcedFirst ? 1 : 0, oB.noForcedFirst ? 1 : 0,
+                         o.uncertaintyWeight ? "true" : "false", oB.uncertaintyWeight ? "true" : "false",
+                         o.dynamicCpuct ? "true" : "false", oB.dynamicCpuct ? "true" : "false",
                          o.noReuse ? "false" : "true", o.noise, o.opening);
             std::fclose(f);
         }
@@ -2918,16 +2977,21 @@ int runCheck(Evaluator& evaluator, const Options& o) {
     std::vector<float> logits(nodes.size() * kNnPolicy);
     std::vector<float> values(nodes.size());
     std::vector<float> scores(nodes.size(), 0.0f);
+    std::vector<float> searchErrors(nodes.size(), -1.0f);
     const bool scoreHead = evaluator.hasScoreHead(0);
     evaluator.eval(0, nodes.data(), static_cast<int>(nodes.size()), logits.data(), values.data(),
-                   scoreHead ? scores.data() : nullptr);
+                   scoreHead ? scores.data() : nullptr, searchErrors.data());
     double maxLogit = 0.0;
     double maxValue = 0.0;
     double maxScore = 0.0;
+    double maxSearchError = 0.0;
     // Sample both ends of the batch for the CPU reference.
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         if (i >= 32 && i < nodes.size() - 32) continue;
         const NnOutput reference = evaluator.reference(0, positions[i]);
+        if (!std::isfinite(searchErrors[i])) return 1;
+        maxSearchError = std::max(maxSearchError,
+            std::fabs(static_cast<double>(searchErrors[i]) - reference.searchError));
         for (int k = 0; k < kNnPolicy; ++k) {
             maxLogit = std::max(maxLogit, std::fabs(static_cast<double>(
                                               logits[i * kNnPolicy + k] - reference.policy[k])));
@@ -2941,8 +3005,10 @@ int runCheck(Evaluator& evaluator, const Options& o) {
     std::printf("rules parity OK (%zu positions); cuda vs cpu: logits |max|=%.6f value |max|=%.6f",
                 nodes.size(), maxLogit, maxValue);
     if (scoreHead) std::printf(" score |max|=%.6f", maxScore);
+    std::printf(" search error |max|=%.6f", maxSearchError);
     std::printf("%s\n", scoreHead ? "" : " (no score head)");
-    if (maxLogit >= 5e-3 || maxValue >= 5e-3 || (scoreHead && maxScore >= 1e-2)) {
+    if (maxLogit >= 5e-3 || maxValue >= 5e-3 || maxSearchError >= 5e-3 ||
+        (scoreHead && maxScore >= 1e-2)) {
         // Where do the logits differ?  A cluster at the board edge means the
         // zero padding of the convolution is wrong; a uniform spread means the
         // GEMM indexes are.

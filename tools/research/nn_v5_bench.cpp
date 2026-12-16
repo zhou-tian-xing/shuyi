@@ -65,6 +65,7 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
 
     std::vector<float> cpuLogits(static_cast<std::size_t>(count) * 729);
     std::vector<float> cpuValue(count), cpuScore(count);
+    std::vector<float> cpuError(count), gpuError(count);
     std::vector<float> cpuOwnership(static_cast<std::size_t>(count) * shuyi::kCells);
     std::array<float, shuyi::kCells> ownershipMap{};
     for (int b = 0; b < count; ++b) {
@@ -76,6 +77,7 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
         }
         cpuValue[b] = out.value;
         cpuScore[b] = out.expectedScore;
+        cpuError[b] = out.searchError;
         // The ownership head is a second call, by design: the search does not rank
         // moves by it, so it never rides on `evaluate`.
         ownershipMap.fill(0.0f);
@@ -87,7 +89,7 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
     std::vector<float> gpuValue(count), gpuScore(count);
     std::string error;
     if (!gpu.evaluate(x.data(), g.data(), count, gpuLogits.data(), gpuValue.data(),
-                      gpuScore.data(), nullptr, &error)) {
+                      gpuScore.data(), nullptr, &error, gpuError.data())) {
         std::fprintf(stderr, "CUDA evaluation failed: %s\n", error.c_str());
         return 1;
     }
@@ -108,14 +110,18 @@ static int compareFeatures(shuyi::NbtftNet& cpu, shuyi::CudaNbtftNet& gpu,
     for (std::size_t i = 0; i < cpuOwnership.size(); ++i) {
         ownershipDiff = std::max(ownershipDiff, std::fabs(cpuOwnership[i] - gpuOwnership[i]));
     }
+    float searchErrorDiff = 0.0f;
     for (int i = 0; i < count; ++i) {
+        if (!std::isfinite(cpuError[i]) || !std::isfinite(gpuError[i])) return 1;
+        searchErrorDiff = std::max(searchErrorDiff, std::fabs(cpuError[i] - gpuError[i]));
         valueDiff = std::max(valueDiff, std::fabs(cpuValue[i] - gpuValue[i]));
         scoreDiff = std::max(scoreDiff, std::fabs(cpuScore[i] - gpuScore[i]));
     }
     std::printf("  real features: %d positions, policy %.3e value %.3e score %.3e ownership %.3e\n",
                 count, policyDiff, valueDiff, scoreDiff, ownershipDiff);
     const bool ok = policyDiff < 5e-2f && valueDiff < 2e-3f && scoreDiff < 2e-1f &&
-                    ownershipDiff < 2e-2f;
+                    ownershipDiff < 2e-2f && searchErrorDiff < 2e-3f;
+    std::printf("  search error maxdiff %.3e\n", searchErrorDiff);
     std::printf("  %s\n", ok ? "ok" : "FAIL, the two disagree");
     return ok ? 0 : 1;
 }

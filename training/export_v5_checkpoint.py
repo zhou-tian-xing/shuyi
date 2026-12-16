@@ -54,6 +54,8 @@ def main(argv=None):
                                 globals_=weights["stem_global.weight"].shape[1],
                                 ownership_classes=weights["ownership_head.conv.bias"].numel(),
                                 wide_heads=wide_heads)
+    if "value_head.search_value_head.weight" in weights:
+        model.value_head.enable_search_value("value_head.search_error_head.weight" in weights)
     model.load_state_dict(weights)
     model.eval()
     params = sum(p.numel() for p in model.parameters())

@@ -40,7 +40,7 @@ public:
     // On failure, returns false and leaves the output buffers untouched.
     [[nodiscard]] bool evaluate(const float* x, const float* globals, int batch, float* logitsOut,
                                 float* valueOut, float* scoreOut, float* ownershipOut = nullptr,
-                                std::string* error = nullptr);
+                                std::string* error = nullptr, float* searchErrorOut = nullptr);
 
     // Per-cell ownership: ownershipOut holds batch * 81 floats, +1 where the side
     // to move is expected to control the cell at the end and -1 where the

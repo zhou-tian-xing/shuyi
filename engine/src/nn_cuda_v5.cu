@@ -628,6 +628,7 @@ struct CudaNbtftNet::Impl {
     float *dValZnScale = nullptr, *dValZnBias = nullptr;
     float *dValFc1W = nullptr, *dValFc1B = nullptr;
     float *dScoreFc1W = nullptr, *dScoreFc1B = nullptr;
+    float* dSearchErrorW = nullptr;
     float *dValOutW = nullptr, *dValOutB = nullptr, *dValScoreW = nullptr, *dValScoreB = nullptr;
     // Ownership head (3 classes stored in kOwnFileRows rows).
     float *dOwnScale = nullptr, *dOwnBias = nullptr, *dOwnW = nullptr, *dOwnB = nullptr;
@@ -650,6 +651,7 @@ struct CudaNbtftNet::Impl {
     void runValueMlp();
     float *dLogits = nullptr, *dValue = nullptr, *dScore = nullptr;
     float *hLogits = nullptr, *hValue = nullptr, *hScore = nullptr;
+    std::vector<float> hSearchError;
     std::vector<float> hGlobalsT, hDigit;
 
     void release();
@@ -748,6 +750,7 @@ void CudaNbtftNet::Impl::release() {
     pushUnique(seen, dValZnBias);
     pushUnique(seen, dValFc1W);
     pushUnique(seen, dValFc1B);
+    pushUnique(seen, dSearchErrorW);
     pushUnique(seen, dValOutW);
     pushUnique(seen, dValOutB);
     pushUnique(seen, dValScoreW);
@@ -1223,6 +1226,7 @@ bool CudaNbtftNet::load(const std::string& path, std::string* error) try {
     upload(d.dValFc1B, d.w.valFc1B, "upload dValFc1B");
     upload(d.dScoreFc1W, d.w.scoreFc1W, "upload dScoreFc1W");
     upload(d.dScoreFc1B, d.w.scoreFc1B, "upload dScoreFc1B");
+    upload(d.dSearchErrorW, d.w.searchErrorW, "upload search error weights");
     upload(d.dValOutW, d.w.valOutW, "upload dValOutW");
     upload(d.dValOutB, d.w.valOutB, "upload dValOutB");
     upload(d.dValScoreW, d.w.valScoreW, "upload dValScoreW");
@@ -1259,7 +1263,7 @@ bool CudaNbtftNet::ownership(const float* x, const float* globals, int batch, fl
 
 bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, float* logitsOut,
                             float* valueOut, float* scoreOut, float* ownershipOut,
-                            std::string* error) try {
+                            std::string* error, float* searchErrorOut) try {
     Impl& d = *impl_;
     if (!d.ready || batch <= 0 || !x || !globals || !logitsOut || !valueOut) {
         if (error) *error = "CUDA v5 evaluation requires a loaded model and valid batch buffers";
@@ -1389,10 +1393,24 @@ bool CudaNbtftNet::evaluate(const float* x, const float* globals, int batch, flo
                     cudaMemcpyDeviceToHost, d.stream);
     copyAsync(d.hScore, d.dScore, static_cast<std::size_t>(batch) * sizeof(float),
                     cudaMemcpyDeviceToHost, d.stream);
+    // Reuse the policy scratch after its device-to-host copy has been queued.
+    if (searchErrorOut && d.dSearchErrorW) {
+        d.hSearchError.resize(batch);
+        const int width = d.w.hiddenWidth();
+        d.gemmNoTranspose(batch, 1, width, d.dHidden, batch, d.dSearchErrorW, width,
+                          d.dLogits, batch);
+        copyAsync(d.hSearchError.data(), d.dLogits,
+                  static_cast<std::size_t>(batch) * sizeof(float), cudaMemcpyDeviceToHost, d.stream);
+    }
     finishForward(d.stream);
     std::memcpy(logitsOut, d.hLogits, static_cast<std::size_t>(batch) * 729 * sizeof(float));
     std::memcpy(valueOut, d.hValue, static_cast<std::size_t>(batch) * sizeof(float));
     if (scoreOut) std::memcpy(scoreOut, d.hScore, static_cast<std::size_t>(batch) * sizeof(float));
+    if (searchErrorOut) {
+        for (int i = 0; i < batch; ++i)
+            searchErrorOut[i] = d.dSearchErrorW ?
+                1.0f / (1.0f + std::exp(-(d.hSearchError[i] + d.w.searchErrorB[0]))) : -1.0f;
+    }
     if (ownershipOut && d.w.hasOwnership) {
         std::memcpy(ownershipOut, d.hOwnValue,
                     static_cast<std::size_t>(batch) * kCells * sizeof(float));

@@ -83,15 +83,17 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
                      net->globalFeatures(), globals->data());
         float value = 0.5f;
         float score = 0.0f;
+        float searchError = -1.0f;
         std::string error;
         if (!net->evaluate(planes->data(), globals->data(), 1, logits->data(), &value, &score,
-                           ownValues->data(), &error)) {
+                           ownValues->data(), &error, &searchError)) {
             throw std::runtime_error("CUDA evaluation failed: " + error);
         }
         NnOutput out;
         for (int i = 0; i < kNbtftPolicy; ++i) out.policy[i] = (*logits)[static_cast<std::size_t>(i)];
         out.value = value;
         out.expectedScore = score;
+        out.searchError = searchError;
         // The head ran on the trunk the forward already had, so the search gets the
         // map for the node it just expanded rather than for a second forward.
         if (net->hasOwnership()) {

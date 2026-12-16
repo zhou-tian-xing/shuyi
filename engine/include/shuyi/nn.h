@@ -74,6 +74,7 @@ struct NnOutput {
     // Expected terminal raw score from the side to move, in points.  Only filled
     // when the model carries a score head (SHUYINN3 flags bit 0).
     float expectedScore = 0.0f;
+    float searchError = -1.0f;  // Squared win-probability error, unavailable if negative.
     float value = 0.5f;
     // Per-cell ownership, +1 where the side to move is expected to control the
     // cell at the end and -1 where the opponent is.  `hasOwnership` is false for

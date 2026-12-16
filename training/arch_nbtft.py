@@ -342,13 +342,28 @@ class WideValueHead(nn.Module):
         self.out = nn.Linear(WIDE_HIDDEN, 1)
         self.score_fc1 = nn.Linear(width, WIDE_HIDDEN)
         self.score = nn.Linear(WIDE_HIDDEN, 1)
+        self.search_value_head = None
+        self.search_error_head = None
+
+    def enable_search_value(self, with_error):
+        self.search_value_head = nn.Linear(WIDE_HIDDEN, 1)
+        if with_error:
+            self.search_error_head = nn.Linear(WIDE_HIDDEN, 1)
 
     def forward(self, h, global_features):
         h = F.mish(self.bn(h))
         projected = F.mish(self.conv(h))
         z = torch.cat((h.mean(dim=(2, 3)), projected.mean(dim=(2, 3)), global_features), dim=1)
-        return (torch.sigmoid(self.out(F.mish(self.fc1(z)))).squeeze(1),
-                torch.tanh(self.score(F.mish(self.score_fc1(z)))).squeeze(1))
+        hidden = F.mish(self.fc1(z))
+        outputs = (self.out(hidden).sigmoid().squeeze(1),
+                   self.score(F.mish(self.score_fc1(z))).tanh().squeeze(1))
+        if self.search_value_head is not None:
+            search_value = self.search_value_head(hidden).sigmoid().squeeze(1)
+            outputs += (search_value,)
+        if self.search_error_head is not None:
+            error = self.search_error_head(hidden).float().sigmoid().squeeze(1)
+            outputs += (error,)
+        return outputs
 
 
 class OwnershipHead(nn.Module):
@@ -406,7 +421,7 @@ class NbtftNet(nn.Module):
         self.policy_head = PolicyHead(channels, globals_, WIDE_POLICY if wide_heads else POLICY_CHANNELS)
         self.value_head = WideValueHead(channels, globals_) if wide_heads else ValueHead(channels, globals_)
         self.ownership_head = OwnershipHead(channels, ownership_classes)
-        self.search_value_head = None
+
 
     def trunk_features(self, x, global_features):
         h = F.mish(self.stem_bn(self.stem_conv(x)))
@@ -424,12 +439,8 @@ class NbtftNet(nn.Module):
     def forward(self, x, global_features):
         h = self.trunk_features(x, global_features)
         logits = self.policy_head(h, global_features)
-        value, score = self.value_head(h, global_features)
-        outputs = (logits, value, score, self.ownership_head(h))
-        if self.search_value_head is None:
-            return outputs
-        pooled = torch.cat((h.mean(dim=(2, 3)), global_features), dim=1)
-        return (*outputs, self.search_value_head(pooled).squeeze(1).sigmoid())
+        value, score, *auxiliary = self.value_head(h, global_features)
+        return (logits, value, score, self.ownership_head(h), *auxiliary)
 
 
 def fixed_scale_init(model):
@@ -541,6 +552,7 @@ HEADER_SIZE = 48
 VERSION = 6
 WIDE_VERSION = 7
 NESTED_TF_VERSION = 8
+SEARCH_ERROR_VERSION = 9
 NESTED_TF_TRUNK = ("nbt3tf",) * 8
 KIND_NBT = 0
 # Nested bottleneck: same four convolution tensors as KIND_NBT (so the file
@@ -687,6 +699,10 @@ def save_v5(model, path, ruleset=2):
     planes = model.stem_conv.in_channels
     features = CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION
     version = NESTED_TF_VERSION if model.nested_transformer else WIDE_VERSION if model.wide_heads else VERSION
+    if getattr(model.value_head, "search_error_head", None) is not None:
+        if not model.nested_transformer:
+            raise ValueError("search error export requires a nested Transformer")
+        version = SEARCH_ERROR_VERSION
     header = b"SHUYINN5" + struct.pack(
         "<IIIIIIII", version, planes, model.stem_global.in_features, model.channels, model.mid,
         blocks, attention, kinds)
@@ -701,6 +717,10 @@ def save_v5(model, path, ruleset=2):
         handle.write(header)
         for _, tensor in v5_tensors(model):
             handle.write(tensor.numpy().astype("<f4").tobytes())
+        if version == SEARCH_ERROR_VERSION:
+            for head in (model.value_head.search_value_head, model.value_head.search_error_head):
+                for parameter in (head.weight, head.bias):
+                    handle.write(_flat(parameter).numpy().astype("<f4").tobytes())
     return path
 
 
@@ -719,7 +739,7 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if version not in (NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
+    if version not in (SEARCH_ERROR_VERSION, NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != (CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
@@ -729,11 +749,11 @@ def load_v5(path, model=None):
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
                         input_planes=planes, globals_=globals_, ownership_classes=classes,
-                        wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION))
+                        wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION))
     if (model.channels, model.mid, model.heads, model.trunk, model.stem_global.in_features) != (
             channels, mid, heads, tuple(kinds_list), globals_):
         raise ValueError("model and warm-start trunk or global features differ")
-    if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION)):
+    if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION)):
         raise ValueError("model and warm-start head layouts differ")
     offset = [HEADER_SIZE]
 
@@ -846,6 +866,17 @@ def load_v5(path, model=None):
                 offset[0] += (LEGACY_OWN_CLASSES - classes) * 4
             else:
                 offset[0] += (2 * channels + LEGACY_OWN_CLASSES * (channels + 1)) * 4
+        if version == SEARCH_ERROR_VERSION:
+            if not model.nested_transformer:
+                raise ValueError("invalid search error model architecture")
+            if model.value_head.search_error_head is None:
+                rng_state = torch.random.get_rng_state()
+                model.value_head.enable_search_value(with_error=True)
+                model.value_head.to(model.stem_conv.weight.device)
+                torch.random.set_rng_state(rng_state)
+            for head in (model.value_head.search_value_head, model.value_head.search_error_head):
+                put(head.weight)
+                put(head.bias)
     if offset[0] != len(raw):
         raise ValueError(f"unexpected file size in {path}: got {len(raw)}, expected {offset[0]}")
     # Eval mode is part of what the file means: the BatchNorms were written as

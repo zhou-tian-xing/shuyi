@@ -132,6 +132,12 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
             if (!toDouble(line.value, &number) || number <= 0.0)
                 return fail(lineNumber, "utility.score_scale needs a number > 0 (points)");
             options.scoreUtilityScale = number;
+        } else if (key == "search.uncertainty_weight") {
+            if (!toBool(line.value, &options.uncertaintyWeight))
+                return fail(lineNumber, "search.uncertainty_weight needs a boolean");
+        } else if (key == "search.dynamic_cpuct") {
+            if (!toBool(line.value, &options.dynamicCpuct))
+                return fail(lineNumber, "search.dynamic_cpuct needs a boolean");
         } else if (key == "search.cpuct") {
             if (!toDouble(line.value, &number) || number <= 0.0)
                 return fail(lineNumber, "search.cpuct needs a number > 0");
