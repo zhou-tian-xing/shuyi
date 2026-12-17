@@ -147,7 +147,7 @@ if [[ -s "$RUN/absolute_ownership_from" ]]; then
     read -r first_gen < "$RUN/absolute_ownership_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
        (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
-        input_planes=42
+        input_planes=41
     fi
 fi
 if [[ -s "$RUN/selfplay_extras_from" ]]; then
@@ -200,7 +200,7 @@ if [[ "$(basename "$MODEL")" == *-uncertainty-* ]]; then
     selfplay_args+=(--uncertainty-weight)
     arena_args+=(--uncertainty-weight --uncertainty-weight-b)
 fi
-if [[ "$input_planes" == 42 ]]; then
+if [[ "$input_planes" == 41 ]]; then
     selfplay_binary=./build/shuyi_selfplay_gpu
     if [[ -x ./build/shuyi_selfplay_absolute_ownership ]]; then
         selfplay_binary=./build/shuyi_selfplay_absolute_ownership
@@ -251,7 +251,11 @@ total_rows=0
 for f in $SHARDS; do
     total_rows=$(( total_rows + ($(stat -c %s "$f") - 20) / 3112 ))
 done
-if [ -n "$TARGET_STEPS" ] && [ -z "$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)" ]; then
+published_model() {
+    find "$DIR/models" -maxdepth 1 -type f -name '*-s*-d*.bin' -print | sort | head -1
+}
+
+if [ -n "$TARGET_STEPS" ] && [ -z "$(published_model)" ]; then
     per_epoch=$(( (total_rows * 95 / 100 + 511) / 512 ))
     EPOCHS=$(( (TARGET_STEPS + per_epoch - 1) / per_epoch ))
     [ "$EPOCHS" -lt 1 ] && EPOCHS=1
@@ -262,11 +266,11 @@ parse_s() { basename "$1" | sed -n 's/.*-s\([0-9]*\)-d[0-9]*\.bin/\1/p'; }
 parse_d() { basename "$1" | sed -n 's/.*-d\([0-9]*\)\.bin/\1/p'; }
 parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 
-new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
+new_model=$(published_model)
 if [ -z "$new_model" ]; then
     summary_args=()
     resume_args=()
-    if [[ "$input_planes" == 42 ]]; then
+    if [[ "$input_planes" == 41 ]]; then
         summary_args=(--summary "$DIR/train_summary.json")
         if [[ -s "$DIR/candidate_last.pt" ]]; then
             resume_args=(--resume "$DIR/candidate_last.pt")
@@ -286,7 +290,7 @@ if [ -z "$new_model" ]; then
         --log-csv "$DIR/train_metrics.csv" "${summary_args[@]}" > "$DIR/train.log" 2>&1; then
         log "$GEN training failed"; exit 1
     fi
-    if [[ "$input_planes" == 42 ]]; then
+    if [[ "$input_planes" == 41 ]]; then
         counts=$(python -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["steps"], s["samples"])' \
             "$DIR/train_summary.json") || exit 1
         read -r steps samples <<< "$counts"
@@ -297,7 +301,7 @@ if [ -z "$new_model" ]; then
     fi
     prev_s=$(parse_s "$MODEL"); prev_d=$(parse_d "$MODEL"); prefix=$(parse_prefix "$MODEL")
     if [[ -n "$wide_prefix" ]]; then prefix="$wide_prefix"; fi
-    if [[ "$input_planes" == 42 && "$prefix" != *-absolute-ownership ]]; then
+    if [[ "$input_planes" == 41 && "$prefix" != *-absolute-ownership ]]; then
         prefix+="-absolute-ownership"
     fi
     [[ "$steps" =~ ^[1-9][0-9]*$ && "$samples" =~ ^[1-9][0-9]*$ && -n "$prev_s" ]] || { log "$GEN cannot derive s/d"; exit 1; }

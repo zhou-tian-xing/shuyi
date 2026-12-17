@@ -933,8 +933,8 @@ public:
                 if (slot.v5) {
                     // Same encoding, free function: a v5 file has no
                     // PolicyValueNet to ask.
-                    buildFeaturePlanes(node.board, node.ply, planes, featureRow, g_ruleset);
-                    buildGlobals(node.board, node.ply, node.raw, a_, width, globalRow);
+                    buildNbtftInputs(node.board, node.ply, node.raw, a_, planes, width,
+                                     featureRow, globalRow, g_ruleset);
                 } else {
                     slot.cpu->buildFeaturePlanes(node.board, node.ply, featureRow);
                     slot.cpu->buildGlobals(node.board, node.ply, node.raw, a_, globalRow);
@@ -3104,10 +3104,9 @@ int runCheck(Evaluator& evaluator, const Options& o) {
             std::fwrite(&ply, sizeof(ply), 1, f);
             std::fwrite(node.board.data(), node.board.size(), 1, f);
             std::fwrite(node.rem.data(), node.rem.size(), 1, f);
-            buildFeaturePlanes(node.board, node.ply, evaluator.planes(0), features.data(), g_ruleset);
+            buildNbtftInputs(node.board, node.ply, node.raw, evaluator.a(), planes,
+                             static_cast<int>(globalCount), features.data(), globals.data(), g_ruleset);
             std::fwrite(features.data(), sizeof(float), features.size(), f);
-            buildGlobals(node.board, node.ply, node.raw, evaluator.a(),
-                         static_cast<int>(globalCount), globals.data());
             std::fwrite(globals.data(), sizeof(float), globals.size(), f);
         }
         std::fclose(f);

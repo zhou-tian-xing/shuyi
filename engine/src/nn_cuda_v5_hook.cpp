@@ -78,9 +78,8 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         for (int cell = 0; cell < kCells; ++cell) {
             (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
         }
-        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data(), position.ruleset());
-        buildGlobals(*board, position.ply(), position.rawScore(), aValue,
-                     net->globalFeatures(), globals->data());
+        buildNbtftInputs(*board, position.ply(), position.rawScore(), aValue, net->inputPlanes(),
+                         net->globalFeatures(), planes->data(), globals->data(), position.ruleset());
         float value = 0.5f;
         float score = 0.0f;
         float searchError = -1.0f;
@@ -114,9 +113,8 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         for (int cell = 0; cell < kCells; ++cell) {
             (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
         }
-        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data(), position.ruleset());
-        buildGlobals(*board, position.ply(), position.rawScore(), aValue,
-                     net->globalFeatures(), globals->data());
+        buildNbtftInputs(*board, position.ply(), position.rawScore(), aValue, net->inputPlanes(),
+                         net->globalFeatures(), planes->data(), globals->data(), position.ruleset());
         std::string error;
         if (!net->ownership(planes->data(), globals->data(), 1, ownValues->data(), &error)) {
             throw std::runtime_error("CUDA ownership evaluation failed: " + error);

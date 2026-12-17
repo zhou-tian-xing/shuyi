@@ -298,7 +298,7 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 
 ## 6. 改进记录
 
-2026-12-17 起，嵌套 Transformer 从 gen004 增加[绝对拥有分布和差值](../docs/ABSOLUTE_OWNERSHIP.zh-CN.md)。gen004 从首个完整的 40 平面 checkpoint 扩展后继续训练，复用其自对弈语料，将输入权重与逐平面验证结果保存到 `train_summary.json`。
+2026-12-17 起，嵌套 Transformer 从 gen004 增加[绝对拥有分布和全局差值](../docs/ABSOLUTE_OWNERSHIP.zh-CN.md)。gen004 沿用最近完整 checkpoint 和同一份自对弈语料，将输入权重与逐项验证结果保存到 `train_summary.json`。
 
 > 本条起按日期倒序记录当时的测量与决策。条目里的“现在/当前/最新”均指该条日期；
 > 模型名、吞吐、局数和排名是会随训练前进的快照，实时榜单看

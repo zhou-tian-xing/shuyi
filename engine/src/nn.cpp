@@ -362,8 +362,8 @@ bool PolicyValueNet::load(const std::string& path, std::string* error) {
     return true;
 }
 
-void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                        float* out, Ruleset ruleset) {
+float buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
+                         float* out, Ruleset ruleset) {
     std::fill(out, out + static_cast<std::size_t>(planes) * kCells, 0.0f);
     std::array<std::array<int, 10>, 2> counts{};
     for (int cell = 0; cell < kCells; ++cell) {
@@ -410,7 +410,7 @@ void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, i
             out[39 * kCells + cell] = static_cast<float>(Position::sign(red - black));
         }
     }
-    if (planes == kAbsoluteOwnershipInputPlanes) {
+    if (planes >= kAbsoluteOwnershipInputPlanes) {
         NumberMasks numbers{};
         Bitboard empty;
         for (int cell = 0; cell < kCells; ++cell) {
@@ -432,8 +432,13 @@ void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, i
             out[40 * kCells + cell] = static_cast<float>(control);
             difference += control;
         }
-        std::fill_n(out + 41 * kCells, kCells, static_cast<float>(difference) / kCells);
+        const float normalized = static_cast<float>(difference) / kCells;
+        if (planes == kLegacyAbsoluteOwnershipInputPlanes) {
+            std::fill_n(out + 41 * kCells, kCells, normalized);
+        }
+        return normalized;
     }
+    return 0.0f;
 }
 
 void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw,
@@ -476,6 +481,13 @@ void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw
 // The member versions forward: the encoder is the same for every architecture
 // and for both backends, and having two copies of it is how the CPU and the
 // shard writer drifted apart before.
+void buildNbtftInputs(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
+                      int planes, int globals, float* spatial, float* global, Ruleset ruleset) {
+    const float difference = buildFeaturePlanes(board, ply, planes, spatial, ruleset);
+    buildGlobals(board, ply, raw, aValue, globals, global);
+    if (globals == kAbsoluteOwnershipGlobalFeatures) global[kResGlobalFeatures] = difference;
+}
+
 void PolicyValueNet::buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply,
                                        float* out) const {
     shuyi::buildFeaturePlanes(board, ply, inputPlanes_, out);

@@ -204,6 +204,10 @@ def test_control_inputs_and_packed_cache():
     assert x[0, 38, 4, 4] == 8 / 9
     assert np.array_equal(x[:, 39].sum((1, 2)).numpy(), raw)
     assert torch.equal(x[:, 41, 0, 0], x[:, 40].sum((1, 2)) / 81)
+    spatial, global_features, _ = trainer.make_inputs(data, 41, [0.5, 0.5], 25, packed=True)
+    torch.testing.assert_close(trainer.input_batch(spatial, torch.arange(2), "cpu"), x[:, :41])
+    torch.testing.assert_close(global_features[:, :24], g)
+    torch.testing.assert_close(global_features[:, 24], x[:, 41, 0, 0])
     assert torch.all((x[:, 40] == 0) | (x[:, 40] == x[:, 39]))
     targets = trainer.ownership_targets(data).long() - 1
     assert torch.equal(x[0, 39].flatten(), targets[0])

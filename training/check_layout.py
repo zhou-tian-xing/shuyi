@@ -55,10 +55,10 @@ def main():
     if args.planes and args.planes != planes:
         raise SystemExit(f"dump has {planes} planes, expected {args.planes}")
     if planes not in (_tr.INPUT_PLANES, _tr.INPUT_PLANES_V3, _tr.arch_nbtft.CONTROL_PLANES,
-                      _tr.arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES):
+                      _tr.arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES, _tr.arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES):
         raise SystemExit(f"unexpected plane count {planes}")
 
-    if globals_width not in (_tr.GLOBAL, _tr.GLOBAL_V3):
+    if not _tr.arch_nbtft.valid_global_width(planes, globals_width):
         raise SystemExit(f"unexpected global width {globals_width}")
 
     failures = 0

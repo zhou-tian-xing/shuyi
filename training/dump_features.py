@@ -17,14 +17,14 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from train_model import load_shards, make_inputs  # noqa: E402
+from train_model import arch_nbtft, load_shards, make_inputs  # noqa: E402
 
 
 def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard", required=True, help="self-play shard to sample positions from")
     parser.add_argument("--count", type=int, default=16)
-    parser.add_argument("--input-planes", type=int, choices=(37, 40, 42), default=37)
+    parser.add_argument("--input-planes", type=int, choices=(37, 40, 41, 42), default=37)
     parser.add_argument("--out", required=True)
     parser.add_argument("--ruleset", default="nopass")
     parser.add_argument("--a", type=float, default=0.5, help="A fed to the global features")
@@ -32,7 +32,9 @@ def main(argv):
 
     ruleset = {"classic": 0, "blocking": 1, "nopass": 2}[args.ruleset]
     data = load_shards([args.shard], max_samples=args.count, ruleset=ruleset)
-    x, g, _ = make_inputs(data, args.input_planes, np.full(len(data), args.a, dtype=np.float32), 24,
+    globals_width = (arch_nbtft.ABSOLUTE_OWNERSHIP_GLOBALS
+                     if args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES else arch_nbtft.GLOBALS)
+    x, g, _ = make_inputs(data, args.input_planes, np.full(len(data), args.a, dtype=np.float32), globals_width,
                           ruleset=ruleset)
     x = x.numpy() if hasattr(x, "numpy") else np.asarray(x)
     g = g.numpy() if hasattr(g, "numpy") else np.asarray(g)

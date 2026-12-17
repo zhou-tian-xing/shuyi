@@ -159,9 +159,11 @@ void testAbsoluteOwnership() {
                 }
                 std::array<std::int8_t, kCells> stones{};
                 std::array<float, kAbsoluteOwnershipInputPlanes * kCells> encoded{};
+                std::array<float, kAbsoluteOwnershipGlobalFeatures> globals{};
                 for (int cell = 0; cell < kCells; ++cell) stones[cell] = position.stoneAt(cell);
-                buildFeaturePlanes(stones, position.ply(), kAbsoluteOwnershipInputPlanes,
-                                   encoded.data(), rules);
+                buildNbtftInputs(stones, position.ply(), position.rawScore(), 0.5,
+                                 kAbsoluteOwnershipInputPlanes, kAbsoluteOwnershipGlobalFeatures,
+                                 encoded.data(), globals.data(), rules);
                 const auto nearby = [](int a, int b) {
                     return std::abs(xOf(a) - xOf(b)) + std::abs(yOf(a) - yOf(b)) <= 1;
                 };
@@ -189,7 +191,7 @@ void testAbsoluteOwnership() {
                     CHECK(encoded[40 * kCells + cell] == expected);
                     difference += expected;
                 }
-                CHECK(encoded[41 * kCells] == static_cast<float>(difference) / kCells);
+                CHECK(globals[24] == static_cast<float>(difference) / kCells);
                 if (over) break;
                 const auto moves = position.searchMoves();
                 CHECK(!moves.empty());

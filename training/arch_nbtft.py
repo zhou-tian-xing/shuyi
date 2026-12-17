@@ -29,8 +29,10 @@ import torch.nn.functional as F
 
 PLANES = 37
 CONTROL_PLANES = 40
-ABSOLUTE_OWNERSHIP_PLANES = 42
+ABSOLUTE_OWNERSHIP_PLANES = 41
+LEGACY_ABSOLUTE_OWNERSHIP_PLANES = 42
 GLOBALS = 24
+ABSOLUTE_OWNERSHIP_GLOBALS = 25
 CELLS = 81
 POLICY = 729
 DIGITS = 9
@@ -156,7 +158,7 @@ class AttentionBlock(nn.Module):
     out to be the limitation, smolgen replaces `self.bias` and nothing else.
     """
 
-    def __init__(self, channels, heads=HEADS, ffn=2):
+    def __init__(self, channels, heads=HEADS, ffn=2, globals_=GLOBALS):
         super().__init__()
         assert channels % heads == 0
         self.heads = int(heads)
@@ -173,7 +175,7 @@ class AttentionBlock(nn.Module):
         # Go's models re-inject the global vector at every pooling block, not only
         # at the stem: the hand constraint is not a one-time context, it is what
         # every later layer is conditioned on.
-        self.glob_proj = nn.Linear(GLOBALS, channels)
+        self.glob_proj = nn.Linear(globals_, channels)
         index_r, index_c = relative_bias_index(9, 9)
         self.register_buffer("index_r", index_r)
         self.register_buffer("index_c", index_c)
@@ -211,8 +213,8 @@ class AttentionBlock(nn.Module):
 
 
 class BottleneckAttention(AttentionBlock):
-    def __init__(self, channels, heads):
-        super().__init__(channels, heads, ffn=3)
+    def __init__(self, channels, heads, globals_=GLOBALS):
+        super().__init__(channels, heads, ffn=3, globals_=globals_)
         self.ln1 = nn.RMSNorm(channels, eps=1e-5)
         self.ln2 = nn.RMSNorm(channels, eps=1e-5)
         self.gate = nn.Linear(channels, 3 * channels)
@@ -229,11 +231,11 @@ class BottleneckAttention(AttentionBlock):
 
 
 class NestedTransformer(nn.Module):
-    def __init__(self, channels, mid, heads):
+    def __init__(self, channels, mid, heads, globals_=GLOBALS):
         super().__init__()
         self.down_norm = nn.RMSNorm(channels, eps=1e-5)
         self.down = nn.Conv2d(channels, mid, 1)
-        self.layers = nn.ModuleList(BottleneckAttention(mid, heads) for _ in range(3))
+        self.layers = nn.ModuleList(BottleneckAttention(mid, heads, globals_) for _ in range(3))
         self.up_norm = nn.RMSNorm(mid, eps=1e-5)
         self.up = nn.Conv2d(mid, channels, 1)
 
@@ -407,16 +409,18 @@ class NbtftNet(nn.Module):
             elif kind == "nbt2":
                 blocks.append(NestedNbtBlock(channels, mid))
             elif kind == "nbt3tf":
-                blocks.append(NestedTransformer(channels, mid, heads))
+                blocks.append(NestedTransformer(channels, mid, heads, globals_))
             elif kind == "tf":
-                blocks.append(AttentionBlock(channels, heads))
+                blocks.append(AttentionBlock(channels, heads, globals_=globals_))
             else:
                 raise ValueError(f"unknown block kind {kind!r}")
         self.blocks = nn.ModuleList(blocks)
         self.nested_transformer = "nbt3tf" in self.trunk
         if self.nested_transformer and (self.trunk != ("nbt3tf",) * 8 or
-                input_planes not in (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES) or
-                (channels, mid, heads, globals_, ownership_classes) != (768, 256, 8, 24, 3)
+                (input_planes, globals_) not in ((CONTROL_PLANES, GLOBALS),
+                                                 (LEGACY_ABSOLUTE_OWNERSHIP_PLANES, GLOBALS),
+                                                 (ABSOLUTE_OWNERSHIP_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS)) or
+                (channels, mid, heads, ownership_classes) != (768, 256, 8, 3)
                 or not wide_heads):
             raise ValueError("invalid nested Transformer architecture")
         self.wide_heads = wide_heads
@@ -518,7 +522,8 @@ def macs_per_eval(model):
         # Batch 2, not 1: BatchNorm in train mode refuses a single row per
         # channel, and this helper is called on a freshly built (train-mode) net.
         with torch.no_grad():
-            model(torch.zeros(2, model.stem_conv.in_channels, 9, 9), torch.zeros(2, GLOBALS))
+            model(torch.zeros(2, model.stem_conv.in_channels, 9, 9),
+                  torch.zeros(2, model.stem_global.in_features))
     finally:
         for handle in handles:
             handle.remove()
@@ -568,9 +573,20 @@ FLAG_OWNERSHIP = 1 << 1
 FLAG_TERRITORY = 1 << 2
 FEATURE_VERSION = 1
 CONTROL_FEATURE_VERSION = 2
-ABSOLUTE_OWNERSHIP_FEATURE_VERSION = 3
 FEATURE_VERSIONS = {CONTROL_PLANES: CONTROL_FEATURE_VERSION,
-                    ABSOLUTE_OWNERSHIP_PLANES: ABSOLUTE_OWNERSHIP_FEATURE_VERSION}
+                    LEGACY_ABSOLUTE_OWNERSHIP_PLANES: 3,
+                    ABSOLUTE_OWNERSHIP_PLANES: 4}
+
+
+def valid_global_width(planes, globals_):
+    if planes == ABSOLUTE_OWNERSHIP_PLANES:
+        return globals_ == ABSOLUTE_OWNERSHIP_GLOBALS
+    return globals_ in (22, GLOBALS)
+
+
+def can_expand_globals(planes, globals_, new_planes, new_globals):
+    return (globals_ == GLOBALS and planes in (CONTROL_PLANES, LEGACY_ABSOLUTE_OWNERSHIP_PLANES)
+            and (new_planes, new_globals) == (ABSOLUTE_OWNERSHIP_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS))
 STEM_KERNEL = 5
 
 
@@ -745,8 +761,9 @@ def load_v5(path, model=None):
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
     if (version not in (SEARCH_ERROR_VERSION, NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5)
-            or planes not in (19, PLANES, CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)
-            or globals_ not in (22, GLOBALS)):
+            or planes not in (19, PLANES, CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES,
+                              LEGACY_ABSOLUTE_OWNERSHIP_PLANES)
+            or not valid_global_width(planes, globals_)):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
     if features != FEATURE_VERSIONS.get(planes, FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
@@ -757,8 +774,10 @@ def load_v5(path, model=None):
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
                         input_planes=planes, globals_=globals_, ownership_classes=classes,
                         wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION))
-    if (model.channels, model.mid, model.heads, model.trunk, model.stem_global.in_features) != (
-            channels, mid, heads, tuple(kinds_list), globals_):
+    expand_globals = can_expand_globals(planes, globals_, model.stem_conv.in_channels,
+                                       model.stem_global.in_features)
+    if ((model.channels, model.mid, model.heads, model.trunk) != (channels, mid, heads, tuple(kinds_list))
+            or (model.stem_global.in_features != globals_ and not expand_globals)):
         raise ValueError("model and warm-start trunk or global features differ")
     if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION)):
         raise ValueError("model and warm-start head layouts differ")
@@ -775,6 +794,13 @@ def load_v5(path, model=None):
         value = take(parameter.numel() if count is None else count)
         parameter.data.copy_(value.view_as(parameter))
 
+    def put_global_weight(parameter):
+        if expand_globals:
+            parameter.zero_()
+            put(parameter[:, :-1])
+        else:
+            put(parameter)
+
     def unfold_bn(module):
         module.running_mean.zero_()
         module.running_var.fill_(1.0 - module.eps)
@@ -786,18 +812,26 @@ def load_v5(path, model=None):
         if stem.in_channels == planes:
             put(stem.weight)
         elif (planes, stem.in_channels) in ((PLANES, CONTROL_PLANES),
+                                             (CONTROL_PLANES, LEGACY_ABSOLUTE_OWNERSHIP_PLANES),
                                              (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)):
             stem.weight.zero_()
             put(stem.weight[:, :planes])
+        elif expand_globals and planes == LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+            weight = take(stem.weight.shape[0] * planes * STEM_KERNEL ** 2)
+            stem.weight.copy_(weight.reshape(stem.weight.shape[0], planes, STEM_KERNEL, STEM_KERNEL)[:, :-1])
         else:
             raise ValueError(f"cannot warm start {stem.in_channels} planes from {planes}")
         unfold_bn(model.stem_bn)
-        put(model.stem_global.weight)
+        put_global_weight(model.stem_global.weight)
         put(model.stem_global.bias)
         for block in model.blocks:
             if isinstance(block, NestedTransformer):
+                projections = {id(layer.glob_proj.weight) for layer in block.layers}
                 for parameter in block.file_parameters():
-                    put(parameter)
+                    if id(parameter) in projections:
+                        put_global_weight(parameter)
+                    else:
+                        put(parameter)
             elif isinstance(block, NestedNbtBlock):
                 for name in ("down", "conv1", "conv2", "up"):
                     layer = getattr(block, name)
@@ -819,7 +853,7 @@ def load_v5(path, model=None):
                     put(layer.weight)
                     put(layer.bias)
             else:
-                put(block.glob_proj.weight)
+                put_global_weight(block.glob_proj.weight)
                 put(block.glob_proj.bias)
                 for name in ("ln1", "ln2"):
                     norm = getattr(block, name)
@@ -834,12 +868,12 @@ def load_v5(path, model=None):
         unfold_bn(head.bn)
         put(head.cell.weight)
         put(head.cell.bias)
-        put(head.glob_in.weight)
+        put_global_weight(head.glob_in.weight)
         put(head.glob_in.bias)
         unfold_bn(head.mix)
         put(head.cell_out.weight)
         put(head.cell_out.bias)
-        put(head.digit_bias.weight)
+        put_global_weight(head.digit_bias.weight)
         put(head.digit_bias.bias)
         value = model.value_head
         unfold_bn(value.bn)
@@ -855,12 +889,12 @@ def load_v5(path, model=None):
             take(2 * old_width)
             take(VALUE_HIDDEN * old_width + VALUE_HIDDEN)
         else:
-            put(value.fc1.weight)
+            put_global_weight(value.fc1.weight)
             put(value.fc1.bias)
         put(value.out.weight)
         put(value.out.bias)
         if model.wide_heads:
-            put(value.score_fc1.weight)
+            put_global_weight(value.score_fc1.weight)
             put(value.score_fc1.bias)
         put(value.score.weight)
         put(value.score.bias)

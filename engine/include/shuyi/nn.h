@@ -56,11 +56,13 @@ struct ResWorkspace {
 constexpr int kResInputPlanes = 19;          // legacy
 constexpr int kResInputPlanesV3 = 37;       // explicit hand-count planes
 constexpr int kControlInputPlanes = 40;     // cross maxima and current scoring control
-constexpr int kAbsoluteOwnershipInputPlanes = 42; // certified control and its signed count
+constexpr int kAbsoluteOwnershipInputPlanes = 41; // certified control
+constexpr int kLegacyAbsoluteOwnershipInputPlanes = 42; // plus broadcast count
 constexpr int kResChannels = 16;
 constexpr int kResBlocks = 2;
 constexpr int kResGlobalFeaturesV3 = 22;    // v3: hands, side, raw, ply, empty
 constexpr int kResGlobalFeatures = 24;      // v4: + A, |A|
+constexpr int kAbsoluteOwnershipGlobalFeatures = 25; // plus certified control difference
 // A is fed as aValue / kAFeatureScale.  The engine accepts +-20; clamping keeps
 // the feature inside the range the weights were trained on.
 constexpr float kAFeatureScale = 10.0f;
@@ -93,10 +95,12 @@ struct NnOutput {
 // index 36 on top of Black's count-of-9 plane).
 //   `out` holds planes * kCells floats  (fixed layout, see buildFeaturePlanes)
 //   `out` holds globals floats          (22-wide ignores A; 24-wide reads it)
-void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                        float* out, Ruleset ruleset = kDefaultRuleset);
+float buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
+                         float* out, Ruleset ruleset = kDefaultRuleset);
 void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
                   int globals, float* out);
+void buildNbtftInputs(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
+                      int planes, int globals, float* spatial, float* global, Ruleset ruleset);
 
 class PolicyValueNet {
 public:

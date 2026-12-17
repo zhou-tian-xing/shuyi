@@ -23,6 +23,29 @@ def small():
     return arch.NbtftNet(channels=32, mid=16, trunk=("nbt", "tf", "nbt"), heads=4)
 
 
+def test_move_ownership_difference_to_global_input(tmp_path):
+    shape = dict(channels=32, mid=16, trunk=("nbt", "tf"), heads=4, wide_heads=True)
+    legacy = arch.NbtftNet(**shape, input_planes=42).eval()
+    old_path = tmp_path / "broadcast.bin"
+    arch.save_v5(legacy, old_path)
+    model = arch.NbtftNet(**shape, input_planes=41, globals_=25)
+    arch.load_v5(old_path, model)
+    spatial = torch.randn(2, 41, 9, 9)
+    globals_ = torch.randn(2, 25)
+    old_spatial = torch.cat((spatial, torch.zeros_like(spatial[:, :1])), dim=1)
+    with torch.no_grad():
+        expected = legacy(old_spatial, globals_[:, :24])
+        for actual, target in zip(model(spatial, globals_), expected):
+            torch.testing.assert_close(actual, target, atol=1e-5, rtol=1e-5)
+        model.value_head.fc1.weight[:, -1].fill_(0.1)
+    path = tmp_path / "global.bin"
+    arch.save_v5(model, path)
+    loaded = arch.load_v5(path)
+    with torch.no_grad():
+        for actual, target in zip(loaded(spatial, globals_), model(spatial, globals_)):
+            torch.testing.assert_close(actual, target)
+
+
 def test_nested_transformer_format_and_gradients(tmp_path):
     net = arch.fixed_scale_init(arch.NbtftNet(channels=768, mid=256,
                                 trunk=arch.NESTED_TF_TRUNK, heads=8,

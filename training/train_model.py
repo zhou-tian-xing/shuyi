@@ -377,12 +377,12 @@ def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GL
                 packed=False, ruleset=RULESET_CODES["nopass"]):
     """Build engine features. Packed training caches store integer counts until batching."""
     if input_planes not in (INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES,
-                            arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES):
+                            arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES, arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES):
         raise ValueError(f"unsupported input planes: {input_planes}")
-    if globals_width not in (GLOBAL, GLOBAL_V3):
-        raise ValueError(f"unsupported global features: {globals_width}")
-    if globals_width == GLOBAL and a_values is None:
-        raise ValueError("a 24-wide global vector needs a-values")
+    if not arch_nbtft.valid_global_width(input_planes, globals_width):
+        raise ValueError(f"unsupported global features: {globals_width} for {input_planes} planes")
+    if globals_width >= GLOBAL and a_values is None:
+        raise ValueError("A-conditioned global features need a-values")
     n = len(data)
     boards = data["board"]
     hands = data["hand"].astype(np.float32)
@@ -409,20 +409,23 @@ def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GL
         x[:, 39] = control
         if not packed:
             x[:, 37:39] /= 9.0
-    if input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
+    if input_planes >= arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
         # Keep the transient masks small even for multi-generation replay.
         for start in range(0, n, 16384):
             rows = slice(start, start + 16384)
             owned = absolute_ownership(board3[rows], hands[rows], sides[rows],
                                        rmax[rows], bmax[rows], ruleset)
             x[rows, 40] = owned
-            difference = owned.sum(axis=(1, 2), dtype=np.int16)[:, None, None]
-            x[rows, 41] = difference if packed else difference / 81.0
+            difference = owned.sum(axis=(1, 2), dtype=np.int16)
+            if input_planes == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+                x[rows, 41] = (difference if packed else difference / 81.0)[:, None, None]
+            else:
+                g[rows, 24] = difference / 81.0
     raw = control.sum(axis=(1, 2), dtype=np.float32)
     g[:, 19] = raw / 81.0
     g[:, 20] = data["ply"].astype(np.float32) / 54.0 if "ply" in data.dtype.names else 0.0
     g[:, 21] = (boards.reshape(n, CELLS) == 0).sum(axis=1) / 81.0
-    if globals_width == GLOBAL:
+    if globals_width >= GLOBAL:
         apply_a_features(g, a_values)
     return torch.from_numpy(x), torch.from_numpy(g), raw
 
@@ -463,7 +466,7 @@ def input_batch(x, indices, device):
             batch[:, 19:37].div_(3)
         if batch.shape[1] >= arch_nbtft.CONTROL_PLANES:
             batch[:, 37:39].div_(9)
-        if batch.shape[1] == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
+        if batch.shape[1] == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
             batch[:, 41].div_(81)
     return batch
 
@@ -722,10 +725,10 @@ def load_best_weights(model, checkpoint_path, device="cpu"):
         return False, float("nan")
     best = torch.load(best_file, map_location=device, weights_only=False)
     state = best["model"]
-    if (isinstance(model, arch_nbtft.NbtftNet) and
-            can_expand_ownership_inputs(state["stem_conv.weight"].shape[1],
-                                        model.stem_conv.in_channels)):
-        state["stem_conv.weight"] = pad_ownership_inputs(state["stem_conv.weight"])
+    if isinstance(model, arch_nbtft.NbtftNet) and ownership_layout_changes(
+            best.get("input_planes", INPUT_PLANES), best.get("globals", GLOBAL),
+            model.stem_conv.in_channels, model.stem_global.in_features):
+        resize_ownership_state(model, state)
     model.load_state_dict(state)
     history = best.get("history") or []
     val = float(history[-1].get("val_loss", float("nan"))) if history else float("nan")
@@ -828,7 +831,7 @@ def keep_bn_folded(model):
 
 @torch.no_grad()
 def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight,
-             *, score=None, ownership=None, search_value=None, omit_plane=None):
+             *, score=None, ownership=None, search_value=None, omit_plane=None, omit_global=None):
     model.eval()
     total = 0.0
     val_policy = 0.0
@@ -843,6 +846,8 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
         if omit_plane is not None:
             bx[:, omit_plane].zero_()
         bg = g[idx].to(device)
+        if omit_global is not None:
+            bg[:, omit_global].zero_()
         bp = policy[idx].to(device)
         bv = value[idx].to(device)
         bm = mask[idx].to(device)
@@ -894,17 +899,39 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
 
 def ownership_plane_weights(model):
     weights = model.stem_conv.weight.detach().float().square().mean(dim=(0, 2, 3)).sqrt()
-    return dict(zip(("current_control", "absolute_ownership", "absolute_difference"),
-                    weights[39:42].tolist()))
+    report = dict(zip(("current_control", "absolute_ownership"), weights[39:41].tolist()))
+    if model.stem_conv.in_channels == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+        report["absolute_difference"] = weights[41].item()
+    else:
+        report["absolute_difference"] = model.stem_global.weight[:, 24].detach().float().square().mean().sqrt().item()
+    return report
 
 
-def can_expand_ownership_inputs(old_planes, new_planes):
-    return (old_planes, new_planes) == (arch_nbtft.CONTROL_PLANES,
-                                        arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES)
+def resize_ownership_parameter(name, tensor, target):
+    if name == "stem_conv.weight":
+        difference = target[1] - tensor.shape[1]
+        if difference < 0:
+            return tensor[:, :target[1]].contiguous()
+        return F.pad(tensor, (0, 0, 0, 0, 0, difference))
+    if tensor.ndim == 2 and target == (tensor.shape[0], tensor.shape[1] + 1):
+        return F.pad(tensor, (0, 1))
+    raise ValueError(f"cannot migrate {name} from {tuple(tensor.shape)} to {tuple(target)}")
 
 
-def pad_ownership_inputs(weight):
-    return F.pad(weight, (0, 0, 0, 0, 0, 2))
+def ownership_layout_changes(old_planes, old_globals, planes, globals_width):
+    return (arch_nbtft.can_expand_globals(old_planes, old_globals, planes, globals_width)
+            or (old_planes, old_globals, planes, globals_width) ==
+            (arch_nbtft.CONTROL_PLANES, GLOBAL, arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES, GLOBAL))
+
+
+def resize_ownership_state(model, state):
+    changed = {}
+    for name, parameter in model.named_parameters():
+        weight = state[name]
+        if weight.shape != parameter.shape:
+            changed[name] = weight.shape
+            state[name] = resize_ownership_parameter(name, weight, parameter.shape)
+    return changed
 
 
 def main(argv=None):
@@ -934,7 +961,7 @@ def main(argv=None):
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--input-planes", type=int, default=INPUT_PLANES,
                         choices=[INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES,
-                                 arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES])
+                                 arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES, arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES])
     parser.add_argument("--ruleset", choices=["classic", "blocking", "nopass"], default="nopass",
                         help="rule set the data and the model belong to")
     parser.add_argument("--epochs", type=int, default=60)
@@ -1031,8 +1058,9 @@ def main(argv=None):
         parser.error("--search-error-weight requires --search-value-weight")
     if args.wide_heads or args.nested_tf:
         if (args.arch != "nbtft" or not args.a_cond or args.input_planes not in
-                (arch_nbtft.CONTROL_PLANES, arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES)):
-            parser.error("expanded architectures require --arch nbtft --input-planes 40 or 42 --a-cond")
+                (arch_nbtft.CONTROL_PLANES, arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES,
+                 arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES)):
+            parser.error("expanded architectures require --arch nbtft --input-planes 40, 41 or 42 --a-cond")
         args.wide_heads = True
         args.channels = 768 if args.nested_tf else arch_nbtft.WIDE_CHANNELS
         args.mid, args.heads_nbt = 256, 8
@@ -1066,7 +1094,12 @@ def main(argv=None):
                     f"(A only matters between two integers)")
             seen[key] = value
 
-    absolute_inputs = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    global_ownership = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    absolute_inputs = args.input_planes >= arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    if global_ownership and not args.a_cond:
+        parser.error("41 input planes require --a-cond")
+    globals_width = (arch_nbtft.ABSOLUTE_OWNERSHIP_GLOBALS if global_ownership else
+                     GLOBAL if args.a_cond else GLOBAL_V3)
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint is not None and absolute_inputs:
         args.seed = checkpoint.get("args", {}).get("seed", args.seed)
@@ -1077,7 +1110,7 @@ def main(argv=None):
         torch.set_float32_matmul_precision("high")
 
     if args.init_only:
-        model = build_model(args, GLOBAL if args.a_cond else GLOBAL_V3)
+        model = build_model(args, globals_width)
         save_model(model, args)
         print(f"wrote initial model {args.out}", flush=True)
         return 0
@@ -1094,7 +1127,6 @@ def main(argv=None):
         )
     # Without --a-cond the model keeps the old 22-wide global vector: an A-blind
     # model stays a deliberate choice rather than an accident.
-    globals_width = GLOBAL if args.a_cond else GLOBAL_V3
     if "aHalf" in data.dtype.names:
         # The game was played at this A, so the recorded value is already the
         # outcome under it: no relabelling, and the A input is not a guess.
@@ -1179,12 +1211,14 @@ def main(argv=None):
     )
     start_epoch = 0
     history = []
+    migrate_inputs = False
     if checkpoint is not None:
         old_planes = checkpoint.get("input_planes", INPUT_PLANES)
-        expand_inputs = args.arch == "nbtft" and can_expand_ownership_inputs(old_planes, args.input_planes)
+        old_globals = checkpoint.get("globals", globals_width)
+        migrate_inputs = args.arch == "nbtft" and ownership_layout_changes(
+            old_planes, old_globals, args.input_planes, globals_width)
         if (checkpoint["channels"] != args.channels or checkpoint["blocks"] != args.blocks
-                or (old_planes != args.input_planes and not expand_inputs)
-                or checkpoint.get("globals", globals_width) != globals_width):
+                or ((old_planes, old_globals) != (args.input_planes, globals_width) and not migrate_inputs)):
             raise ValueError(
                 "checkpoint shape does not match --channels/--blocks/--input-planes/globals"
             )
@@ -1192,24 +1226,26 @@ def main(argv=None):
         if args.arch == "nbtft" and state["ownership_head.conv.bias"].numel() == arch_nbtft.LEGACY_OWN_CLASSES:
             raise ValueError("legacy stone-prediction checkpoint: export it with "
                              "export_v5_checkpoint.py and use --init-model to start control training")
-        if expand_inputs:
-            stem_shape = state["stem_conv.weight"].shape
-            state["stem_conv.weight"] = pad_ownership_inputs(state["stem_conv.weight"])
+        if migrate_inputs:
+            changed = resize_ownership_state(model, state)
         model.load_state_dict(state)
         optimizer.load_state_dict(checkpoint["optimizer"])
-        if expand_inputs:
-            stem_state = optimizer.state.get(model.stem_conv.weight, {})
-            for name, tensor in stem_state.items():
-                if isinstance(tensor, torch.Tensor) and tensor.shape == stem_shape:
-                    stem_state[name] = pad_ownership_inputs(tensor)
-            print(f"expanded checkpoint input planes {old_planes} -> {args.input_planes}", flush=True)
+        if migrate_inputs:
+            for name, parameter in model.named_parameters():
+                parameter_state = optimizer.state.get(parameter, {})
+                for key, tensor in parameter_state.items():
+                    if isinstance(tensor, torch.Tensor) and tensor.shape == changed.get(name):
+                        parameter_state[key] = resize_ownership_parameter(name, tensor, parameter.shape)
+            print(f"migrated checkpoint from {old_planes} planes/{old_globals} globals "
+                  f"to {args.input_planes} planes/{globals_width} globals", flush=True)
         start_epoch = int(checkpoint["epoch"]) + 1
         history = checkpoint.get("history", [])
         print(f"resumed {args.resume}; next epoch {start_epoch + 1}/{args.epochs}", flush=True)
 
     initial_ownership_weights = None
     if absolute_inputs:
-        initial_ownership_weights = (checkpoint or {}).get("initial_ownership_weights")
+        if not migrate_inputs:
+            initial_ownership_weights = (checkpoint or {}).get("initial_ownership_weights")
         if initial_ownership_weights is None:
             initial_ownership_weights = ownership_plane_weights(model)
     use_amp = bool(args.amp and device.type == "cuda")
@@ -1550,12 +1586,15 @@ def main(argv=None):
         metrics_by_input = {}
         sample = val_idx[::max(1, math.ceil(len(val_idx) / 2048))]
         if len(sample):
-            for name, plane in (("all", None), ("without_absolute_ownership", 40),
-                                ("without_absolute_difference", 41)):
+            ablations = (("all", None, None), ("without_absolute_ownership", 40, None),
+                         ("without_absolute_difference", None if global_ownership else 41,
+                          24 if global_ownership else None))
+            for name, plane, global_index in ablations:
                 metrics_by_input[name] = evaluate(
                     model, x, g, policy, value, legal, sample, device,
                     args.micro_batch or args.batch, args.value_weight, score=score,
-                    ownership=ownership, search_value=search_value, omit_plane=plane)
+                    ownership=ownership, search_value=search_value, omit_plane=plane,
+                    omit_global=global_index)
         summary["absolute_ownership_inputs"] = {
             "initial_weight_rms": initial_ownership_weights,
             "final_weight_rms": ownership_plane_weights(model),

@@ -228,7 +228,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
-    const int expectedFeatures = planes == kAbsoluteOwnershipInputPlanes ? 3 :
+    const int expectedFeatures = planes == kAbsoluteOwnershipInputPlanes ? 4 :
+                                 planes == kLegacyAbsoluteOwnershipInputPlanes ? 3 :
                                  planes == kControlInputPlanes ? 2 : kFeatureVersion;
     if (features != expectedFeatures) {
         if (error) *error = "unsupported feature layout " + std::to_string(features);
@@ -239,10 +240,11 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         return false;
     }
     const bool nestedTf = version == kVersionNestedTransformer || version == kVersionSearchError;
+    const bool globalOwnership = planes == kAbsoluteOwnershipInputPlanes;
     if (nestedTf && (channels != 768 || mid != 256 || heads != 8 ||
                      blocks != 8 || attention != 24 || kindBits != 0xffff ||
-                     (planes != kControlInputPlanes && planes != kAbsoluteOwnershipInputPlanes) ||
-                     globals != 24 ||
+                     (planes < kControlInputPlanes || planes > kLegacyAbsoluteOwnershipInputPlanes) ||
+                     (!globalOwnership && globals != kResGlobalFeatures) ||
                      (flags & (kFlagOwnership | kFlagTerritory)) != (kFlagOwnership | kFlagTerritory))) {
         if (error) *error = "unsupported nested Transformer shape: " + path;
         return false;
@@ -253,8 +255,9 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         return false;
     }
     if ((planes != kResInputPlanes && planes != kResInputPlanesV3 &&
-         planes != kControlInputPlanes && planes != kAbsoluteOwnershipInputPlanes) ||
-        globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures) {
+         (planes < kControlInputPlanes || planes > kLegacyAbsoluteOwnershipInputPlanes)) ||
+        (globalOwnership ? globals != kAbsoluteOwnershipGlobalFeatures :
+         globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures)) {
         if (error) *error = "unsupported v5 input shape: " + path;
         return false;
     }
@@ -793,7 +796,7 @@ NbtftOutput NbtftNet::evaluateLocked(const float* planes, const float* globals) 
     const int direct = wideHeads_ ? C : 0;
     const int globalOffset = direct + valuePools_ * kValueChannels;
     const int zn = globalOffset + globals_;
-    std::array<float, kMaxTrunkChannels + 256 + kResGlobalFeatures> z{};
+    std::array<float, kMaxTrunkChannels + 256 + kAbsoluteOwnershipGlobalFeatures> z{};
     for (int c = 0; c < direct; ++c) {
         const float* row = s.b.data() + static_cast<std::size_t>(c) * kPlane;
         float sum = 0.0f;
@@ -896,9 +899,9 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     std::lock_guard<std::mutex> lock(evalMutex_);
     NbtftScratch& s = scratch_;
     s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
-    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data(), position.ruleset());
     s.globals.resize(static_cast<std::size_t>(globals_));
-    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
+    buildNbtftInputs(board, position.ply(), position.rawScore(), aValue, inputPlanes_, globals_,
+                     s.planes.data(), s.globals.data(), position.ruleset());
     const NbtftOutput result = evaluateLocked(s.planes.data(), s.globals.data());
     out.policy = result.policy;
     out.value = result.value;
@@ -964,9 +967,9 @@ bool NbtftNet::ownership(const Position& position, double aValue,
     std::lock_guard<std::mutex> lock(evalMutex_);
     NbtftScratch& s = scratch_;
     s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
-    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data(), position.ruleset());
     s.globals.resize(static_cast<std::size_t>(globals_));
-    buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
+    buildNbtftInputs(board, position.ply(), position.rawScore(), aValue, inputPlanes_, globals_,
+                     s.planes.data(), s.globals.data(), position.ruleset());
     return ownershipLocked(s.planes.data(), s.globals.data(), out);
 }
 
