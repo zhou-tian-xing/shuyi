@@ -46,6 +46,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dump", nargs="?", default=str(REPO / "build" / "layout_check.bin"))
     ap.add_argument("--planes", type=int, default=0, help="expected plane count (0 = from dump)")
+    ap.add_argument("--ruleset", choices=_tr.RULESET_CODES, default="nopass")
     ap.add_argument("--a", type=float, default=1.0,
                     help="A value the dump was written with (the engine prints it)")
     args = ap.parse_args()
@@ -53,7 +54,8 @@ def main():
     planes, globals_width, samples = load_dump(args.dump)
     if args.planes and args.planes != planes:
         raise SystemExit(f"dump has {planes} planes, expected {args.planes}")
-    if planes not in (_tr.INPUT_PLANES, _tr.INPUT_PLANES_V3, _tr.arch_nbtft.CONTROL_PLANES):
+    if planes not in (_tr.INPUT_PLANES, _tr.INPUT_PLANES_V3, _tr.arch_nbtft.CONTROL_PLANES,
+                      _tr.arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES):
         raise SystemExit(f"unexpected plane count {planes}")
 
     if globals_width not in (_tr.GLOBAL, _tr.GLOBAL_V3):
@@ -82,7 +84,8 @@ def main():
         data["hand"] = hand
         data["ply"] = ply
         a_values = np.full(len(data), args.a, dtype=np.float32)
-        x, g, _raw = _tr.make_inputs(data, planes, a_values, globals_width)
+        x, g, _raw = _tr.make_inputs(data, planes, a_values, globals_width,
+                                     ruleset=_tr.RULESET_CODES[args.ruleset])
         delta = np.abs(x[0].numpy() - features).max()
         g_delta = np.abs(g[0].numpy() - engine_g).max()
         if delta > 1e-6 or g_delta > 1e-6:

@@ -363,7 +363,7 @@ bool PolicyValueNet::load(const std::string& path, std::string* error) {
 }
 
 void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                        float* out) {
+                        float* out, Ruleset ruleset) {
     std::fill(out, out + static_cast<std::size_t>(planes) * kCells, 0.0f);
     std::array<std::array<int, 10>, 2> counts{};
     for (int cell = 0; cell < kCells; ++cell) {
@@ -393,7 +393,7 @@ void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, i
     for (int cell = 0; cell < kCells; ++cell) {
         out[static_cast<std::size_t>(18) * kCells + cell] = sideValue;
     }
-    if (planes == kControlInputPlanes) {
+    if (planes >= kControlInputPlanes) {
         for (int cell = 0; cell < kCells; ++cell) {
             int red = 0, black = 0;
             const auto include = [&](int at) {
@@ -409,6 +409,30 @@ void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, i
             out[38 * kCells + cell] = black / 9.0f;
             out[39 * kCells + cell] = static_cast<float>(Position::sign(red - black));
         }
+    }
+    if (planes == kAbsoluteOwnershipInputPlanes) {
+        NumberMasks numbers{};
+        Bitboard empty;
+        for (int cell = 0; cell < kCells; ++cell) {
+            const int stone = board[cell];
+            if (stone == 0) empty.set(cell);
+            else numbers[stone < 0][std::abs(stone)].set(cell);
+        }
+        std::array<int, 2> largest{};
+        for (int side = 0; side < 2; ++side) {
+            int n = 9;
+            while (n > 0 && counts[side][n] >= kPiecesPerNumber) --n;
+            largest[side] = n;
+        }
+        const auto owned = absoluteOwnership(numbers, empty, largest,
+                                             (ply & 1) ? Player::Black : Player::Red, ruleset);
+        int difference = 0;
+        for (int cell = 0; cell < kCells; ++cell) {
+            const int control = static_cast<int>(owned[0].test(cell)) - owned[1].test(cell);
+            out[40 * kCells + cell] = static_cast<float>(control);
+            difference += control;
+        }
+        std::fill_n(out + 41 * kCells, kCells, static_cast<float>(difference) / kCells);
     }
 }
 

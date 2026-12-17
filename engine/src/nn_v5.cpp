@@ -228,8 +228,9 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
-    // A distinct feature version keeps older engines from silently zeroing planes 37–39.
-    if (features != (planes == kControlInputPlanes ? 2 : kFeatureVersion)) {
+    const int expectedFeatures = planes == kAbsoluteOwnershipInputPlanes ? 3 :
+                                 planes == kControlInputPlanes ? 2 : kFeatureVersion;
+    if (features != expectedFeatures) {
         if (error) *error = "unsupported feature layout " + std::to_string(features);
         return false;
     }
@@ -240,7 +241,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
     const bool nestedTf = version == kVersionNestedTransformer || version == kVersionSearchError;
     if (nestedTf && (channels != 768 || mid != 256 || heads != 8 ||
                      blocks != 8 || attention != 24 || kindBits != 0xffff ||
-                     planes != 40 || globals != 24 ||
+                     (planes != kControlInputPlanes && planes != kAbsoluteOwnershipInputPlanes) ||
+                     globals != 24 ||
                      (flags & (kFlagOwnership | kFlagTerritory)) != (kFlagOwnership | kFlagTerritory))) {
         if (error) *error = "unsupported nested Transformer shape: " + path;
         return false;
@@ -250,7 +252,8 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "unsupported v5 shape: " + path;
         return false;
     }
-    if ((planes != kResInputPlanes && planes != kResInputPlanesV3 && planes != kControlInputPlanes) ||
+    if ((planes != kResInputPlanes && planes != kResInputPlanesV3 &&
+         planes != kControlInputPlanes && planes != kAbsoluteOwnershipInputPlanes) ||
         globals < kResGlobalFeaturesV3 || globals > kResGlobalFeatures) {
         if (error) *error = "unsupported v5 input shape: " + path;
         return false;
@@ -893,7 +896,7 @@ NnOutput NbtftNet::evaluate(const Position& position, double aValue) const {
     std::lock_guard<std::mutex> lock(evalMutex_);
     NbtftScratch& s = scratch_;
     s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
-    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data());
+    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data(), position.ruleset());
     s.globals.resize(static_cast<std::size_t>(globals_));
     buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
     const NbtftOutput result = evaluateLocked(s.planes.data(), s.globals.data());
@@ -961,7 +964,7 @@ bool NbtftNet::ownership(const Position& position, double aValue,
     std::lock_guard<std::mutex> lock(evalMutex_);
     NbtftScratch& s = scratch_;
     s.planes.resize(static_cast<std::size_t>(inputPlanes_) * kCells);
-    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data());
+    buildFeaturePlanes(board, position.ply(), inputPlanes_, s.planes.data(), position.ruleset());
     s.globals.resize(static_cast<std::size_t>(globals_));
     buildGlobals(board, position.ply(), position.rawScore(), aValue, globals_, s.globals.data());
     return ownershipLocked(s.planes.data(), s.globals.data(), out);

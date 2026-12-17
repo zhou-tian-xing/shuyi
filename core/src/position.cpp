@@ -39,7 +39,67 @@ const ZobristTable& zobristTable() {
 std::uint64_t pieceKey(Player side, int number, int cell) {
     return zobristTable().piece[static_cast<int>(side)][number][cell];
 }
+
+constexpr Bitboard fileMask(int x) {
+    Bitboard mask;
+    for (int y = 0; y < kSize; ++y) mask.set(y * kSize + x);
+    return mask;
+}
+
+constexpr Bitboard shiftUp(Bitboard bits, int n) {
+    return {bits.lo << n, ((bits.hi << n) | (bits.lo >> (64 - n))) & ((1ULL << 17) - 1)};
+}
+
+constexpr Bitboard shiftDown(Bitboard bits, int n) {
+    return {(bits.lo >> n) | (bits.hi << (64 - n)), bits.hi >> n};
+}
+
+constexpr Bitboard cross(Bitboard bits) {
+    return bits | shiftUp(bits & ~fileMask(8), 1) | shiftDown(bits & ~fileMask(0), 1) |
+           shiftUp(bits, kSize) | shiftDown(bits, kSize);
+}
 } // namespace
+
+std::array<Bitboard, 2> absoluteOwnership(const NumberMasks& numbers, Bitboard empty,
+                                        const std::array<int, 2>& largest, Player mover,
+                                        Ruleset ruleset) {
+    std::array<Bitboard, 2> placement{};
+    for (int side = 0; side < 2; ++side) {
+        if (largest[side] == 0) continue;
+        Bitboard blockers;
+        if (rulesetBlocks(ruleset)) {
+            for (int n = largest[side]; n <= 9; ++n) blockers |= numbers[1 - side][n];
+        }
+        placement[side] = empty & ~cross(blockers);
+    }
+    // A currently illegal square can never become legal: stones stay put and
+    // hand maxima only decrease. A NoPass side with no placement ends the game.
+    if (ruleset == Ruleset::NoPass && placement[static_cast<int>(mover)].none())
+        placement = {};
+    const std::array<Bitboard, 2> reach{cross(placement[0]), cross(placement[1])};
+
+    std::array<Bitboard, 2> owned{};
+    Bitboard unscored = ~Bitboard{};
+    for (int n = 9; n >= 1 && unscored.any(); --n) {
+        const Bitboard red = cross(numbers[0][n]) & unscored;
+        const Bitboard black = cross(numbers[1][n]) & unscored;
+        // Equal top numbers are neutral; remove them from lower-number claims too.
+        owned[0] |= red & ~black & (n > largest[1] ? ~Bitboard{} : ~reach[1]);
+        owned[1] |= black & ~red & (n > largest[0] ? ~Bitboard{} : ~reach[0]);
+        unscored &= ~(red | black);
+    }
+    return owned;
+}
+
+std::array<Bitboard, 2> Position::absoluteOwnership() const {
+    std::array<int, 2> largest{};
+    for (int side = 0; side < 2; ++side) {
+        int n = 9;
+        while (n > 0 && remaining_[side][n] == 0) --n;
+        largest[side] = n;
+    }
+    return shuyi::absoluteOwnership(number_, empty_, largest, sideToMove(), ruleset_);
+}
 
 const char* playerName(Player p) { return p == Player::Red ? "红" : "黑"; }
 

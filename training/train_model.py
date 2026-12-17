@@ -373,9 +373,11 @@ def _max_neighbor5(planes):
     return out
 
 
-def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GLOBAL, *, packed=False):
+def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GLOBAL, *,
+                packed=False, ruleset=RULESET_CODES["nopass"]):
     """Build engine features. Packed training caches store integer counts until batching."""
-    if input_planes not in (INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES):
+    if input_planes not in (INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES,
+                            arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES):
         raise ValueError(f"unsupported input planes: {input_planes}")
     if globals_width not in (GLOBAL, GLOBAL_V3):
         raise ValueError(f"unsupported global features: {globals_width}")
@@ -401,12 +403,21 @@ def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GL
     g[:, 18] = sides
     board3 = boards.reshape(n, 9, 9)
     rmax, bmax, control = cross_control(board3)
-    if input_planes == arch_nbtft.CONTROL_PLANES:
+    if input_planes >= arch_nbtft.CONTROL_PLANES:
         x[:, 37] = rmax
         x[:, 38] = bmax
         x[:, 39] = control
         if not packed:
             x[:, 37:39] /= 9.0
+    if input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
+        # Keep the transient masks small even for multi-generation replay.
+        for start in range(0, n, 16384):
+            rows = slice(start, start + 16384)
+            owned = absolute_ownership(board3[rows], hands[rows], sides[rows],
+                                       rmax[rows], bmax[rows], ruleset)
+            x[rows, 40] = owned
+            difference = owned.sum(axis=(1, 2), dtype=np.int16)[:, None, None]
+            x[rows, 41] = difference if packed else difference / 81.0
     raw = control.sum(axis=(1, 2), dtype=np.float32)
     g[:, 19] = raw / 81.0
     g[:, 20] = data["ply"].astype(np.float32) / 54.0 if "ply" in data.dtype.names else 0.0
@@ -423,14 +434,37 @@ def cross_control(board):
     return red, black, np.sign(red - black)
 
 
+def absolute_ownership(board, hands, sides, red, black, ruleset):
+    """Certify strict current control against the strongest feasible reply at each empty cell."""
+    digits = np.arange(1, 10, dtype=np.int8)
+    largest = np.where(hands.reshape(-1, 2, 9) > 0, digits, 0).max(axis=2)
+    red_hand, black_hand = largest.T[:, :, None, None]
+    empty = board == 0
+    red_placement = empty & (red_hand > 0)
+    black_placement = empty & (black_hand > 0)
+    if ruleset != RULESET_CODES["classic"]:
+        red_placement &= red_hand > black
+        black_placement &= black_hand > red
+    if ruleset == RULESET_CODES["nopass"]:
+        ongoing = np.where(sides == 0, red_placement.any(axis=(1, 2)),
+                           black_placement.any(axis=(1, 2)))[:, None, None]
+        red_placement &= ongoing
+        black_placement &= ongoing
+    red_upper = np.maximum(red, _max_neighbor5(red_placement) * red_hand)
+    black_upper = np.maximum(black, _max_neighbor5(black_placement) * black_hand)
+    return (red > black_upper).astype(np.int8) - (black > red_upper)
+
+
 def input_batch(x, indices, device):
     batch = x[indices].to(device, non_blocking=True)
     if batch.dtype == torch.int8:
         batch = batch.float()
         if batch.shape[1] >= INPUT_PLANES_V3:
             batch[:, 19:37].div_(3)
-        if batch.shape[1] == arch_nbtft.CONTROL_PLANES:
+        if batch.shape[1] >= arch_nbtft.CONTROL_PLANES:
             batch[:, 37:39].div_(9)
+        if batch.shape[1] == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
+            batch[:, 41].div_(81)
     return batch
 
 
@@ -789,7 +823,7 @@ def keep_bn_folded(model):
 
 @torch.no_grad()
 def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight,
-             *, score=None, ownership=None, search_value=None):
+             *, score=None, ownership=None, search_value=None, omit_plane=None):
     model.eval()
     total = 0.0
     val_policy = 0.0
@@ -801,6 +835,8 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     for start in range(0, len(indices), batch):
         idx = indices[start : start + batch]
         bx = input_batch(x, idx, device)
+        if omit_plane is not None:
+            bx[:, omit_plane].zero_()
         bg = g[idx].to(device)
         bp = policy[idx].to(device)
         bv = value[idx].to(device)
@@ -851,6 +887,12 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     }
 
 
+def ownership_plane_weights(model):
+    weights = model.stem_conv.weight.detach().float().square().mean(dim=(0, 2, 3)).sqrt()
+    return dict(zip(("current_control", "absolute_ownership", "absolute_difference"),
+                    weights[39:42].tolist()))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--data", nargs="+", default=[], help="dataset shards")
@@ -877,7 +919,8 @@ def main(argv=None):
     parser.add_argument("--channels", type=int, default=32)
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--input-planes", type=int, default=INPUT_PLANES,
-                        choices=[INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES])
+                        choices=[INPUT_PLANES, INPUT_PLANES_V3, arch_nbtft.CONTROL_PLANES,
+                                 arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES])
     parser.add_argument("--ruleset", choices=["classic", "blocking", "nopass"], default="nopass",
                         help="rule set the data and the model belong to")
     parser.add_argument("--epochs", type=int, default=60)
@@ -973,16 +1016,17 @@ def main(argv=None):
     if args.search_error_weight and not args.search_value_weight:
         parser.error("--search-error-weight requires --search-value-weight")
     if args.wide_heads or args.nested_tf:
-        if args.arch != "nbtft" or args.input_planes != 40 or not args.a_cond:
-            parser.error("expanded architectures require --arch nbtft --input-planes 40 --a-cond")
+        if (args.arch != "nbtft" or not args.a_cond or args.input_planes not in
+                (arch_nbtft.CONTROL_PLANES, arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES)):
+            parser.error("expanded architectures require --arch nbtft --input-planes 40 or 42 --a-cond")
         args.wide_heads = True
         args.channels = 768 if args.nested_tf else arch_nbtft.WIDE_CHANNELS
         args.mid, args.heads_nbt = 256, 8
         trunk = arch_nbtft.NESTED_TF_TRUNK if args.nested_tf else arch_nbtft.WIDE_TRUNK
         args.trunk = ",".join(trunk)
         args.blocks = len(trunk)
-    if args.input_planes == arch_nbtft.CONTROL_PLANES and args.arch != "nbtft":
-        parser.error("40 input planes require --arch nbtft")
+    if args.input_planes >= arch_nbtft.CONTROL_PLANES and args.arch != "nbtft":
+        parser.error("control input planes require --arch nbtft")
 
     if not 0.0 <= args.a_anchor_fraction <= 1.0:
         raise SystemExit("--a-anchor-fraction must be in [0, 1]")
@@ -1039,7 +1083,8 @@ def main(argv=None):
         a_values = data["aHalf"].astype(np.float32) * 0.5
     else:
         a_values = np.full(len(data), args.a_anchor, dtype=np.float32)
-    x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width, packed=True)
+    x, g, _raw = make_inputs(data, args.input_planes, a_values, globals_width, packed=True,
+                             ruleset=RULESET_CODES[args.ruleset])
     policy = torch.from_numpy(data["policy"].astype(np.float32))
     if args.policy_prune > 0.0:
         policy = torch.from_numpy(
@@ -1135,6 +1180,8 @@ def main(argv=None):
         history = checkpoint.get("history", [])
         print(f"resumed {args.resume} at epoch {start_epoch}", flush=True)
 
+    absolute_inputs = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    initial_ownership_weights = ownership_plane_weights(model) if absolute_inputs else None
     use_amp = bool(args.amp and device.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     if checkpoint is not None and "scaler" in checkpoint:
@@ -1445,7 +1492,6 @@ def main(argv=None):
         else:
             print("--export-best: no .best checkpoint, exporting the last epoch", flush=True)
 
-    save_model(model, args)
     if not math.isfinite(best_score) and history:
         best_score = min(float(row.get("val_loss", 1e9)) for row in history)
     summary = {
@@ -1466,9 +1512,26 @@ def main(argv=None):
         "best_val_loss": float(best_score),
         "last": history[-1] if history else {},
     }
+    if absolute_inputs:
+        metrics_by_input = {}
+        sample = val_idx[::max(1, math.ceil(len(val_idx) / 2048))]
+        if len(sample):
+            for name, plane in (("all", None), ("without_absolute_ownership", 40),
+                                ("without_absolute_difference", 41)):
+                metrics_by_input[name] = evaluate(
+                    model, x, g, policy, value, legal, sample, device,
+                    args.micro_batch or args.batch, args.value_weight, score=score,
+                    ownership=ownership, search_value=search_value, omit_plane=plane)
+        summary["absolute_ownership_inputs"] = {
+            "initial_weight_rms": initial_ownership_weights,
+            "final_weight_rms": ownership_plane_weights(model),
+            "validation_rows": len(sample),
+            "validation_ablation": metrics_by_input,
+        }
     if args.summary:
         Path(args.summary).parent.mkdir(parents=True, exist_ok=True)
         Path(args.summary).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    save_model(model, args)
     print(f"wrote {args.out}", flush=True)
     print(json.dumps(summary), flush=True)
     return 0

@@ -72,6 +72,11 @@ DIR="$RUN/$GEN"
 LOG="$RUN/oneway.log"
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
+if [[ -f "$RUN/$GEN.hold" ]]; then
+    log "$GEN waiting for $GEN.hold to be cleared"
+    while [[ -f "$RUN/$GEN.hold" ]]; do sleep 10; done
+fi
+
 selfplay_args=()
 arena_args=()
 search_tuning_args=()
@@ -138,6 +143,13 @@ if [[ -s "$RUN/search_refresh_from" ]]; then
     fi
 fi
 if [[ -n "$wide_prefix" ]]; then input_planes=40; fi
+if [[ -s "$RUN/absolute_ownership_from" ]]; then
+    read -r first_gen < "$RUN/absolute_ownership_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
+        input_planes=42
+    fi
+fi
 if [[ -s "$RUN/selfplay_extras_from" ]]; then
     read -r first_gen < "$RUN/selfplay_extras_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
@@ -150,7 +162,7 @@ fi
 mkdir -p "$DIR/selfplay" "$DIR/models"
 
 # 等 GPU 空出来（上一场对局可能还在跑）
-while pgrep -f shuyi_selfplay_gpu >/dev/null 2>&1; do
+while pgrep -f '(^|/)shuyi_selfplay_(gpu|search_value|absolute_ownership)( |$)' >/dev/null 2>&1; do
     log "gpu busy, waiting"
     sleep 60
 done
@@ -181,12 +193,18 @@ if [[ "$selected_model" != "$MODEL" ]]; then
     log "$GEN selected trial parent $(basename "$MODEL")"
 fi
 selfplay_binary=./build/shuyi_selfplay_gpu
-if [[ "$(basename "$MODEL")" == *-uncertainty-s* ]]; then
+if [[ "$(basename "$MODEL")" == *-uncertainty-* ]]; then
     init_args=(--init-model "$MODEL" --freeze-bn --search-value-weight 0.25 --search-error-weight 0.25)
     wide_prefix=b8c768nbt3tf-uncertainty
     selfplay_binary=./build/shuyi_selfplay_search_value
     selfplay_args+=(--uncertainty-weight)
     arena_args+=(--uncertainty-weight --uncertainty-weight-b)
+fi
+if [[ "$input_planes" == 42 ]]; then
+    selfplay_binary=./build/shuyi_selfplay_gpu
+    if [[ -x ./build/shuyi_selfplay_absolute_ownership ]]; then
+        selfplay_binary=./build/shuyi_selfplay_absolute_ownership
+    fi
 fi
 arena_args+=("${search_tuning_args[@]}")
 
@@ -246,6 +264,10 @@ parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 
 new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
 if [ -z "$new_model" ]; then
+    summary_args=()
+    if [[ "$input_planes" == 42 ]]; then
+        summary_args=(--summary "$DIR/train_summary.json")
+    fi
     log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR, planes=$input_planes, model=${wide_prefix:-nbtft}, batch=$train_batch, micro_batch=$micro_batch"
     if ! python training/train_model.py \
         --data $SHARDS "${init_args[@]}" "${wide_args[@]}" \
@@ -257,13 +279,16 @@ if [ -z "$new_model" ]; then
         --a-cond --a-anchor "$KOMI" --a-range 4.0 --a-anchor-fraction 0.7 \
         --a-augment --policy-prune 0.1 --amp \
         --out "$DIR/models/candidate.bin" --checkpoint "$DIR/candidate_last.pt" \
-        --log-csv "$DIR/train_metrics.csv" > "$DIR/train.log" 2>&1; then
+        --log-csv "$DIR/train_metrics.csv" "${summary_args[@]}" > "$DIR/train.log" 2>&1; then
         log "$GEN training failed"; exit 1
     fi
     per=$(grep -o 'step [0-9]*/[0-9]*' "$DIR/train.log" | head -1 | sed 's|.*/||')
     samples=$(head -1 "$DIR/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
     prev_s=$(parse_s "$MODEL"); prev_d=$(parse_d "$MODEL"); prefix=$(parse_prefix "$MODEL")
     if [[ -n "$wide_prefix" ]]; then prefix="$wide_prefix"; fi
+    if [[ "$input_planes" == 42 && "$prefix" != *-absolute-ownership ]]; then
+        prefix+="-absolute-ownership"
+    fi
     [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$GEN cannot derive s/d"; exit 1; }
     new_s=$((10#$prev_s + EPOCHS * per))
     new_d=$((10#$prev_d + samples))

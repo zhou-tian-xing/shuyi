@@ -189,7 +189,7 @@ def test_control_inputs_and_packed_cache():
     data["hand"] = np.arange(18) % 4
     data["board"][:, [0, 2, 8, 40, 41]] = [6, -6, -9, 4, -8]
     data["finalBoard"] = data["board"]
-    for planes in (19, 37, 40):
+    for planes in (19, 37, 40, 42):
         x, g, raw = trainer.make_inputs(data, planes, [0.5, 0.5])
         packed, packed_g, packed_raw = trainer.make_inputs(data, planes, [0.5, 0.5], packed=True)
         assert packed.dtype == torch.int8
@@ -203,6 +203,8 @@ def test_control_inputs_and_packed_cache():
     assert x[0, 37, 4, 4] == 4 / 9
     assert x[0, 38, 4, 4] == 8 / 9
     assert np.array_equal(x[:, 39].sum((1, 2)).numpy(), raw)
+    assert torch.equal(x[:, 41, 0, 0], x[:, 40].sum((1, 2)) / 81)
+    assert torch.all((x[:, 40] == 0) | (x[:, 40] == x[:, 39]))
     targets = trainer.ownership_targets(data).long() - 1
     assert torch.equal(x[0, 39].flatten(), targets[0])
     assert torch.equal(x[1, 39].flatten(), -targets[1])

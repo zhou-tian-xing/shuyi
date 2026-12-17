@@ -19,7 +19,7 @@ REMOTE_ROOT = '/root/shuyi_v6'
 TABLE = Path('runs/leaderboard/matches_512.csv')
 LEDGER = TABLE.with_suffix('.csv.sources.json')
 MARKDOWN = TABLE.with_name('leaderboard.md')
-TRAIN_FILES = ('selfplay.log', 'train.log', 'train_metrics.csv')
+TRAIN_FILES = ('selfplay.log', 'train.log', 'train_metrics.csv', 'train_summary.json')
 GEN_FILES = (*TRAIN_FILES, 'arena_vs_parent.log', 'arena_vs_parent.json')
 MODEL_NAME = re.compile(r'([\w.-]+)-s\d+-d\d+')
 

@@ -78,7 +78,7 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         for (int cell = 0; cell < kCells; ++cell) {
             (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
         }
-        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data());
+        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data(), position.ruleset());
         buildGlobals(*board, position.ply(), position.rawScore(), aValue,
                      net->globalFeatures(), globals->data());
         float value = 0.5f;
@@ -114,7 +114,7 @@ std::shared_ptr<NnOverride> cudaNbtftOverride(const std::string& path, std::stri
         for (int cell = 0; cell < kCells; ++cell) {
             (*board)[cell] = static_cast<std::int8_t>(position.stoneAt(cell));
         }
-        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data());
+        buildFeaturePlanes(*board, position.ply(), net->inputPlanes(), planes->data(), position.ruleset());
         buildGlobals(*board, position.ply(), position.rawScore(), aValue,
                      net->globalFeatures(), globals->data());
         std::string error;

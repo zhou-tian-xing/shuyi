@@ -56,8 +56,7 @@ def main(argv=None):
                        ruleset=RULESET_CODES[args.ruleset])
     if len(data) == 0:
         raise SystemExit("no positions loaded")
-    x, g, _ = make_inputs(data, arch_nbtft.CONTROL_PLANES,
-                          np.full(len(data), args.a, dtype=np.float32), arch_nbtft.GLOBALS)
+    a_values = np.full(len(data), args.a, dtype=np.float32)
     legal = make_legal_mask(data, RULESET_CODES[args.ruleset])
     target = torch.from_numpy(data["policy"]).float()
     target = target * legal
@@ -70,11 +69,13 @@ def main(argv=None):
     print(f"{'search targets':>46s} {t_ent:8.3f} {t_top1:7.3f} {t_sharp:9.3f}")
     for path in args.model:
         net = arch_nbtft.load_v5(path).to(device).eval()
+        x, g, _ = make_inputs(data, net.stem_conv.in_channels, a_values,
+                              net.stem_global.in_features, ruleset=RULESET_CODES[args.ruleset])
         ent_sum = top_sum = sharp_sum = 0.0
         count = 0
         with torch.no_grad():
             for start in range(0, len(x), 512):
-                bx = x[start : start + 512, :net.stem_conv.in_channels].to(device)
+                bx = x[start : start + 512].to(device)
                 bg = g[start : start + 512].to(device)
                 bm = legal[start : start + 512].to(device)
                 logits = net(bx, bg)[0]

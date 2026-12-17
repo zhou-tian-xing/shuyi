@@ -84,10 +84,7 @@ def main(argv=None):
                        ruleset=RULESET_CODES[args.ruleset])
     if len(data) == 0:
         raise SystemExit("no positions loaded")
-    planes = arch_nbtft.CONTROL_PLANES
-    globals_width = arch_nbtft.GLOBALS
-    x, g, _ = make_inputs(data, planes, np.full(len(data), args.a, dtype=np.float32),
-                          globals_width, packed=True)
+    a_values = np.full(len(data), args.a, dtype=np.float32)
     policy = torch.from_numpy(data["policy"]).float()
     value = torch.from_numpy(data["value"]).float()
     legal = make_legal_mask(data, RULESET_CODES[args.ruleset])
@@ -99,6 +96,9 @@ def main(argv=None):
     print(f"{'model':>44s} {'policy_ce':>10s} {'value_mse':>10s} {'top1':>7s} {'top5':>7s}")
     for path in [args.model] + ([args.model_b] if args.model_b else []):
         net = load_model(path, device)
+        x, g, _ = make_inputs(data, net.stem_conv.in_channels, a_values,
+                              net.stem_global.in_features, packed=True,
+                              ruleset=RULESET_CODES[args.ruleset])
         result = score(net, x, g, policy, value, legal, device)
         print(f"{Path(path).name:>44s} {result['policy_ce']:10.4f} {result['value_mse']:10.5f} "
               f"{result['top1']:7.4f} {result['top5']:7.4f}")

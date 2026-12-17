@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 PLANES = 37
 CONTROL_PLANES = 40
+ABSOLUTE_OWNERSHIP_PLANES = 42
 GLOBALS = 24
 CELLS = 81
 POLICY = 729
@@ -414,7 +415,8 @@ class NbtftNet(nn.Module):
         self.blocks = nn.ModuleList(blocks)
         self.nested_transformer = "nbt3tf" in self.trunk
         if self.nested_transformer and (self.trunk != ("nbt3tf",) * 8 or
-                (channels, mid, heads, input_planes, globals_, ownership_classes) != (768, 256, 8, 40, 24, 3)
+                input_planes not in (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES) or
+                (channels, mid, heads, globals_, ownership_classes) != (768, 256, 8, 24, 3)
                 or not wide_heads):
             raise ValueError("invalid nested Transformer architecture")
         self.wide_heads = wide_heads
@@ -566,6 +568,9 @@ FLAG_OWNERSHIP = 1 << 1
 FLAG_TERRITORY = 1 << 2
 FEATURE_VERSION = 1
 CONTROL_FEATURE_VERSION = 2
+ABSOLUTE_OWNERSHIP_FEATURE_VERSION = 3
+FEATURE_VERSIONS = {CONTROL_PLANES: CONTROL_FEATURE_VERSION,
+                    ABSOLUTE_OWNERSHIP_PLANES: ABSOLUTE_OWNERSHIP_FEATURE_VERSION}
 STEM_KERNEL = 5
 
 
@@ -697,7 +702,7 @@ def save_v5(model, path, ruleset=2):
     if model.ownership_head.conv.out_channels == OWN_CLASSES:
         flags |= FLAG_TERRITORY
     planes = model.stem_conv.in_channels
-    features = CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION
+    features = FEATURE_VERSIONS.get(planes, FEATURE_VERSION)
     version = NESTED_TF_VERSION if model.nested_transformer else WIDE_VERSION if model.wide_heads else VERSION
     if getattr(model.value_head, "search_error_head", None) is not None:
         if not model.nested_transformer:
@@ -739,9 +744,11 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if version not in (SEARCH_ERROR_VERSION, NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5) or planes not in (19, PLANES, CONTROL_PLANES) or globals_ not in (22, GLOBALS):
+    if (version not in (SEARCH_ERROR_VERSION, NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5)
+            or planes not in (19, PLANES, CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)
+            or globals_ not in (22, GLOBALS)):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
-    if features != (CONTROL_FEATURE_VERSION if planes == CONTROL_PLANES else FEATURE_VERSION):
+    if features != FEATURE_VERSIONS.get(planes, FEATURE_VERSION):
         raise ValueError(f"unsupported feature layout {features}")
     _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf", 3: "nbt3tf"}
     codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
@@ -778,7 +785,8 @@ def load_v5(path, model=None):
         stem = model.stem_conv
         if stem.in_channels == planes:
             put(stem.weight)
-        elif planes == PLANES and stem.in_channels == CONTROL_PLANES:
+        elif (planes, stem.in_channels) in ((PLANES, CONTROL_PLANES),
+                                             (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)):
             stem.weight.zero_()
             put(stem.weight[:, :planes])
         else:

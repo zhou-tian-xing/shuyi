@@ -1,4 +1,5 @@
 #include "shuyi/position.h"
+#include "shuyi/nn.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -103,6 +104,104 @@ void testNoWrapAndSign() {
     CHECK(position.scoreCell(index(1, 0)) == -1);
     CHECK(position.scoreCell(index(8, 0)) == 1);
     CHECK(position.validate());
+}
+
+void testAbsoluteOwnership() {
+    Position board;
+    CHECK(board.play({index(1, 1), 9}));  // b2
+    CHECK(board.absoluteOwnership()[0].test(index(1, 1)));
+    CHECK(!board.absoluteOwnership()[0].test(index(2, 1))); // a 9 on d2 can tie c2
+    CHECK(board.play({index(3, 1), 9}));
+    CHECK(!board.absoluteOwnership()[0].test(index(2, 1)));
+    CHECK(!board.absoluteOwnership()[1].test(index(2, 1)));
+    board.setRuleset(Ruleset::Classic);
+    CHECK(!board.absoluteOwnership()[0].test(index(1, 1))); // an adjacent 9 is legal
+
+    board = Position{};
+    CHECK(board.play({index(2, 4), 8})); // c5
+    CHECK(!board.absoluteOwnership()[0].test(index(2, 4)));
+    for (int i = 0; i < 3; ++i) {
+        CHECK(board.play({index(8, i + 6), 9}));
+        CHECK(board.play({index(i, 0), 1}));
+    }
+    CHECK(board.absoluteOwnership()[0].test(index(2, 4)));
+    CHECK(!board.absoluteOwnership()[0].test(index(3, 4)));
+    for (int i = 0; i < 3; ++i) {
+        CHECK(board.play({index(7, i + 6), 8}));
+        CHECK(board.play({index(i, 1), 2}));
+    }
+    CHECK(board.absoluteOwnership()[0].test(index(3, 4)));
+
+    board = classicStart();
+    CHECK(board.play({index(0, 0), 4}));
+    CHECK(board.play({index(8, 0), 9}));
+    CHECK(board.play({index(1, 0), 1}));
+    CHECK(board.play({index(8, 1), 8}));
+    CHECK(board.play({index(0, 1), 1}));
+    CHECK(board.absoluteOwnership()[0].test(index(0, 0))); // occupied corner cross
+    CHECK(!board.absoluteOwnership()[0].test(index(1, 0)));
+
+    std::mt19937 rng(20261217);
+    for (const Ruleset rules : {Ruleset::Classic, Ruleset::Blocking, Ruleset::NoPass}) {
+        for (int game = 0; game < 12; ++game) {
+            Position position;
+            position.setRuleset(rules);
+            std::array<Bitboard, 2> previous{};
+            while (true) {
+                const auto owned = position.absoluteOwnership();
+                CHECK((previous[0] & owned[0]) == previous[0]);
+                CHECK((previous[1] & owned[1]) == previous[1]);
+                const bool over = position.gameOver();
+                std::array<int, 2> largest{};
+                for (int n = 1; n <= 9; ++n) {
+                    if (position.remaining(Player::Red, n)) largest[0] = n;
+                    if (position.remaining(Player::Black, n)) largest[1] = n;
+                }
+                std::array<std::int8_t, kCells> stones{};
+                std::array<float, kAbsoluteOwnershipInputPlanes * kCells> encoded{};
+                for (int cell = 0; cell < kCells; ++cell) stones[cell] = position.stoneAt(cell);
+                buildFeaturePlanes(stones, position.ply(), kAbsoluteOwnershipInputPlanes,
+                                   encoded.data(), rules);
+                const auto nearby = [](int a, int b) {
+                    return std::abs(xOf(a) - xOf(b)) + std::abs(yOf(a) - yOf(b)) <= 1;
+                };
+                int difference = 0;
+                for (int cell = 0; cell < kCells; ++cell) {
+                    const int control = position.scoreCell(cell);
+                    int expected = control;
+                    if (control && !over) {
+                        const int adversary = control > 0 ? 1 : 0;
+                        int ownerMaximum = 0;
+                        for (int at = 0; at < kCells; ++at)
+                            if (nearby(cell, at)) ownerMaximum = std::max(ownerMaximum, control * stones[at]);
+                        for (int at = 0; at < kCells && largest[adversary] >= ownerMaximum; ++at) {
+                            if (stones[at] || !nearby(cell, at)) continue;
+                            int blocking = 0;
+                            if (rulesetBlocks(rules)) {
+                                for (int near = 0; near < kCells; ++near)
+                                    if (nearby(at, near)) blocking = std::max(blocking, control * stones[near]);
+                            }
+                            if (largest[adversary] > blocking) expected = 0;
+                        }
+                    }
+                    CHECK(owned[0].test(cell) == (expected > 0));
+                    CHECK(owned[1].test(cell) == (expected < 0));
+                    CHECK(encoded[40 * kCells + cell] == expected);
+                    difference += expected;
+                }
+                CHECK(encoded[41 * kCells] == static_cast<float>(difference) / kCells);
+                if (over) break;
+                const auto moves = position.searchMoves();
+                CHECK(!moves.empty());
+                const Move move = moves[rng() % moves.size()];
+                CHECK(position.play(move));
+                CHECK(position.undo());
+                CHECK(position.absoluteOwnership() == owned);
+                CHECK(position.play(move));
+                previous = owned;
+            }
+        }
+    }
 }
 
 void testEqualMaxima() {
@@ -250,6 +349,8 @@ int main() {
     testSingleStoneScores();
     step("NoWrapAndSign");
     testNoWrapAndSign();
+    step("AbsoluteOwnership");
+    testAbsoluteOwnership();
     step("EqualMaxima");
     testEqualMaxima();
     step("LegalityAndDuplicates");

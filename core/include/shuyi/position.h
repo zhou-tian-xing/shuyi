@@ -54,6 +54,14 @@ constexpr int kTotalMoves = 54;
 enum class Player : std::uint8_t { Red = 0, Black = 1 };
 enum class Outcome : std::int8_t { Ongoing = 0, RedWin = 1, Draw = 2, BlackWin = 3 };
 
+using NumberMasks = std::array<std::array<Bitboard, 10>, 2>;
+
+// Certified final control in fixed Red/Black order. The remaining maxima are
+// 0 for empty hands. Cells outside both masks have no certified owner.
+std::array<Bitboard, 2> absoluteOwnership(const NumberMasks& numbers, Bitboard empty,
+                                        const std::array<int, 2>& largest, Player mover,
+                                        Ruleset ruleset);
+
 constexpr Player opponent(Player p) {
     return p == Player::Red ? Player::Black : Player::Red;
 }
@@ -116,6 +124,7 @@ struct Position {
     int remaining(Player player, int number) const { return remaining_[static_cast<int>(player)][number]; }
     int remainingPieces(Player player) const;
     int scoreCell(int cell) const { return cellScore_[cell]; }
+    std::array<Bitboard, 2> absoluteOwnership() const;
 
     // Symmetry of the board.  Scoring reads a cell plus its four orthogonal
     // neighbours, and the blocking rule reads the same neighbourhood, so every
@@ -187,7 +196,7 @@ private:
     std::array<std::array<std::uint8_t, 10>, 2> remaining_{};
     std::array<std::int8_t, kCells> cellScore_{};
     std::array<Bitboard, 2> occupied_{};
-    std::array<std::array<Bitboard, 10>, 2> number_{};
+    NumberMasks number_{};
     Bitboard empty_{};
     std::uint64_t zobrist_ = 0;
     std::vector<Move> history_;

@@ -933,7 +933,7 @@ public:
                 if (slot.v5) {
                     // Same encoding, free function: a v5 file has no
                     // PolicyValueNet to ask.
-                    buildFeaturePlanes(node.board, node.ply, planes, featureRow);
+                    buildFeaturePlanes(node.board, node.ply, planes, featureRow, g_ruleset);
                     buildGlobals(node.board, node.ply, node.raw, a_, width, globalRow);
                 } else {
                     slot.cpu->buildFeaturePlanes(node.board, node.ply, featureRow);
@@ -3104,7 +3104,7 @@ int runCheck(Evaluator& evaluator, const Options& o) {
             std::fwrite(&ply, sizeof(ply), 1, f);
             std::fwrite(node.board.data(), node.board.size(), 1, f);
             std::fwrite(node.rem.data(), node.rem.size(), 1, f);
-            buildFeaturePlanes(node.board, node.ply, evaluator.planes(0), features.data());
+            buildFeaturePlanes(node.board, node.ply, evaluator.planes(0), features.data(), g_ruleset);
             std::fwrite(features.data(), sizeof(float), features.size(), f);
             buildGlobals(node.board, node.ply, node.raw, evaluator.a(),
                          static_cast<int>(globalCount), globals.data());

@@ -3539,6 +3539,22 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
         line(dc, board.left, y, board.right, y, kBoardLine, i == 0 || i == 9 ? 2 : 1);
     }
 
+    if (g_ownership != OwnershipMode::Off && showsAnalysisNow()) {
+        const auto owned = g_position.absoluteOwnership();
+        const int inset = std::max(1, cell / 20);
+        const int length = std::max(2, cell / 7);
+        for (int square = 0; square < kCells; ++square) {
+            const bool red = owned[0].test(square);
+            if (!red && !owned[1].test(square)) continue;
+            const int x = board.left + xOf(square) * cell;
+            const int y = board.top + (8 - yOf(square)) * cell;
+            const COLORREF ink = red ? kRed : kBlack;
+            line(dc, x + inset, y + inset + length, x + inset + length, y + inset, ink, scale(2));
+            line(dc, x + cell - inset - length, y + cell - inset,
+                 x + cell - inset, y + cell - inset - length, ink, scale(2));
+        }
+    }
+
     if (!preview) drawAnalysisMarks(dc, layout, rankedCells);
 
     const int stars[5][2] = {{2, 2}, {6, 2}, {4, 4}, {2, 6}, {6, 6}};

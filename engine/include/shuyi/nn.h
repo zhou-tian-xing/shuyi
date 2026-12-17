@@ -56,6 +56,7 @@ struct ResWorkspace {
 constexpr int kResInputPlanes = 19;          // legacy
 constexpr int kResInputPlanesV3 = 37;       // explicit hand-count planes
 constexpr int kControlInputPlanes = 40;     // cross maxima and current scoring control
+constexpr int kAbsoluteOwnershipInputPlanes = 42; // certified control and its signed count
 constexpr int kResChannels = 16;
 constexpr int kResBlocks = 2;
 constexpr int kResGlobalFeaturesV3 = 22;    // v3: hands, side, raw, ply, empty
@@ -93,7 +94,7 @@ struct NnOutput {
 //   `out` holds planes * kCells floats  (fixed layout, see buildFeaturePlanes)
 //   `out` holds globals floats          (22-wide ignores A; 24-wide reads it)
 void buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                        float* out);
+                        float* out, Ruleset ruleset = kDefaultRuleset);
 void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
                   int globals, float* out);
 
