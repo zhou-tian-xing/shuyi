@@ -41,8 +41,8 @@ struct Edge {
     // an empty board.
     double scoreWeight = 0.0;
     double valueWeight = 0.0;
-    double searchErrorSum = 0.0;
-    double searchErrorWeight = 0.0;
+    double valueSquaredSum = 0.0;
+    double weightSquaredSum = 0.0;
     double utilitySum = 0.0;
     double utilitySquared = 0.0;
     float prior = 0.0f;
@@ -1198,7 +1198,6 @@ private:
         // model pays nothing for a field nothing will read.
         if (canReportOwnership()) nodeOwnership_.resize(nodeOwnership_.size() + kCells, 0.0f);
         nodeOwnershipValid_.push_back(0);
-        nodeSearchError_.push_back(-1.0f);
         return index;
     }
 
@@ -1218,7 +1217,6 @@ private:
         symmetry_.clear();
         nodeOwnership_.clear();
         nodeOwnershipValid_.clear();
-        nodeSearchError_.clear();
         edges_.clear();
         root_ = newNode(-1, Move{}, false);
         rootKey_ = 0;
@@ -1584,7 +1582,6 @@ private:
                                                        searchable, representatives, transforms, &value,
                                                        &hasValue, scoreOut, hasScore, &complete,
                                                        &ownership, &hasOwnership, &searchError);
-        nodeSearchError_[node] = searchError;
         if (searchErrorOut) *searchErrorOut = searchError;
         if (moves.empty()) {
             terminal_[node] = 1;
@@ -1814,10 +1811,9 @@ private:
             edge.visits++;
             edge.valueWeight += weight;
             edge.valueSum += weight * value;
-            if (searchError >= 0.0f && searchError <= 1.0f) {
-                edge.searchErrorSum += weight * searchError;
-                edge.searchErrorWeight += weight;
-            }
+            // Use the parent's perspective for both moments.
+            edge.valueSquaredSum += weight * value * value;
+            edge.weightSquaredSum += weight * weight;
             if (hasScore) {
                 edge.scoreSum += weight * score;
                 edge.scoreWeight += weight;
@@ -2284,18 +2280,6 @@ private:
         Analysis analysis;
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
-        const double rootError = nodeSearchError_[root_];
-        if (rootError >= 0.0 && rootError <= 1.0) {
-            double errorSum = 0.0;
-            double errorWeight = 0.0;
-            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
-                const Edge& edge = edges_[firstEdge_[root_] + i];
-                errorSum += edge.searchErrorSum;
-                errorWeight += edge.searchErrorWeight;
-            }
-            analysis.hasValueUncertainty = true;
-            analysis.valueUncertainty = std::sqrt(errorWeight > 0.0 ? errorSum / errorWeight : rootError);
-        }
 
         const bool exactMap =
             rootMovesPrepared_ && exactRootValid_ && exactRootKey_ == position.key();
@@ -2338,6 +2322,24 @@ private:
         analysis.valid = true;
         analysis.proven = rootProven;
         analysis.best = exactMap ? topPoint->move : edges_[bestEdge].move;
+        const int valueEdge = exactMap ? topPoint->edge : bestEdge;
+        if (!rootProven && valueEdge >= 0 && !(topPoint && topPoint->exact)) {
+            const Edge& edge = edges_[valueEdge];
+            if (!edgeProven(edge) && edge.valueWeight > 0.0 && edge.weightSquaredSum > 0.0) {
+                const double weight = edge.valueWeight;
+                const double ess = weight * weight / edge.weightSquaredSum;
+                const double mean = edge.valueSum / weight;
+                const double variance = std::max(0.0, edge.valueSquaredSum / weight - mean * mean);
+                // KataGo's low-sample variance prior, in win-probability units.
+                const double priorWeight = weight / (ess * ess * ess);
+                const double totalWeight = weight + priorWeight;
+                const double adjustedEss = totalWeight * totalWeight /
+                    (edge.weightSquaredSum + priorWeight * priorWeight);
+                analysis.hasValueUncertainty = true;
+                analysis.valueUncertainty = std::sqrt(
+                    (variance + 0.25 * priorWeight / totalWeight) / adjustedEss);
+            }
+        }
         // Simulations actually run, not the sum of root-edge visits: the first
         // simulation only expands the root and lands on no edge, so the edge sum
         // is one short.  A rating needs "how much search did this move get",
@@ -2637,7 +2639,6 @@ private:
     // leaves the flags at zero and pays only the empty vector.
     std::vector<float> nodeOwnership_;
     std::vector<std::uint8_t> nodeOwnershipValid_;
-    std::vector<float> nodeSearchError_;
     std::vector<Edge> edges_;
     int root_ = 0;
     // Root width for the current search: the opening width at the start, then

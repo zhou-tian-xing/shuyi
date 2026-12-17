@@ -52,7 +52,7 @@ struct EngineAnalysisView {
     // Empty when the engine has no mode switch.
     std::string mode;
     bool hasValueUncertainty = false;
-    double valueUncertainty = 0.0; // RMS win-probability error, [0,1]
+    double valueUncertainty = 0.0; // Estimated standard error of the reported win probability.
     Move best{};
     int depth = 0;
     long long nodes = 0;

@@ -174,7 +174,7 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `visits`, `nodes` | search effort |
 | `proven` | the position's result is solved: win rate and best move are game-theoretic values; `score` is exact when `has_score` is true, and a proven result without a final margin has no score rather than a sampled network value |
 | `winrate` | win probability for the side to move, `[0,1]` |
-| `value_uncertainty` | Optional short-term win-probability RMS error, in `[0,1]`. During search it is the square root of the weighted mean of leaf error variances, with the root prediction used before the first backup. Requires a model with a search-error head. |
+| `value_uncertainty` | Optional estimated standard error of the reported win probability. Uses the chosen move's weighted search samples, effective sample size `(sum w)^2 / sum(w^2)`, and a variance prior for small samples. Absent for solved results or when the move lacks search samples. |
 | `has_score` | `score` is real (terminal result or a trained score head) |
 | `score` | expected final score, points, side-to-move perspective, includes the A value |
 | `best` | `cell:number`, or `none` |

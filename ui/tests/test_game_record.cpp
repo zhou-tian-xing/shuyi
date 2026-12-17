@@ -160,7 +160,7 @@ void testSaveLoad() {
     const std::string text = record.save(Ruleset::Blocking);
     check(text.find("#node a4:2 wr 0.6200") != std::string::npos,
           "the analysis is written with its move path");
-    check(text.find(" uncertainty 0.12000") != std::string::npos,
+    check(text.find(" winrate_se 0.12000") != std::string::npos,
           "the model's value uncertainty is written with the analysis");
     check(text.find("#cell a4:2 b2:5 0.6200 1200") != std::string::npos, "cells are written");
 

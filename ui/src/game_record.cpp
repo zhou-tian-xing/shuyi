@@ -246,7 +246,7 @@ void GameRecord::writeLineText(std::string& out, int node) const {
 //   #red 你
 //   #black tf2-b4c128nbt-s721707-d12131068.bin
 //   moves a4:2 b2:5 (c3:1 ) d4:7
-//   #node <path> wr <f> uncertainty <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|->
+//   #node <path> wr <f> winrate_se <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|->
 //   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|-> [<line>]
 //   #cand <path> <move> <wr> <visits> <score>
 //
@@ -300,8 +300,8 @@ void GameRecord::writeAnalysis(std::string& out, int node, const std::string& pa
             out += " wr ";
             out += fixed(view.winrate, 4);
         }
-        if (view.hasValueUncertainty) {
-            out += " uncertainty ";
+        if (view.hasValueUncertainty && !view.proven) {
+            out += " winrate_se ";
             out += fixed(view.valueUncertainty, 5);
         }
         out += " visits ";
@@ -604,7 +604,7 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
         const std::string& value = word[i + 1];
         if (key == "wr") {
             if (!parseDouble(value, &view.winrate)) return fail("bad win rate: " + value);
-        } else if (key == "uncertainty") {
+        } else if (key == "winrate_se") {
             if (!parseDouble(value, &view.valueUncertainty) ||
                 !(view.valueUncertainty >= 0.0 && view.valueUncertainty <= 1.0))
                 return fail("bad value uncertainty: " + value);

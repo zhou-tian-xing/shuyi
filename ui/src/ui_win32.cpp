@@ -4122,11 +4122,11 @@ void drawLeftPanel(HDC dc, const Layout& layout, const std::vector<int>& rankedC
         if (redPart.right > redPart.left) roundRect(dc, redPart, scale(7), kRed);
     }
     y += scale(14) + scale(10);
-    if (!over) {
+    if (!over && !analysis.proven) {
         const bool available = analysis.valid && analysis.hasValueUncertainty;
-        const std::wstring uncertainty = available
-            ? L"不确定度：" + formatWinRate(analysis.valueUncertainty)
-            : L"不确定度：--";
+        wchar_t uncertainty[48] = L"不确定度：--";
+        if (available)
+            std::swprintf(uncertainty, 48, L"不确定度：%.2f%%", analysis.valueUncertainty * 100.0);
         drawTextAt(dc, uncertainty, x, y, width, scale(18), g_fontSmall,
                    kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += scale(22);

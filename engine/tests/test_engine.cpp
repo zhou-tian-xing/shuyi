@@ -420,6 +420,7 @@ void testSolvedOwnershipFrame() {
     CHECK(analysis.valid);
     CHECK(analysis.proven);
     CHECK(analysis.hasOwnership);
+    CHECK(!analysis.hasValueUncertainty);
 
     const double sign = late.sideToMove() == Player::Red ? 1.0 : -1.0;
     double sum = 0.0;

@@ -209,7 +209,7 @@ struct Analysis {
     // so when this is false the UI shows "--" and no score is transmitted.
     bool hasScore = false;
     bool hasValueUncertainty = false;
-    double valueUncertainty = 0.0; // RMS win-probability error, [0,1]
+    double valueUncertainty = 0.0; // Estimated standard error of the reported win probability.
     bool valid = false;
     // The search solved the position's result: win rate and best move are exact
     // game-theoretic values rather than estimates, and the visit budget was
