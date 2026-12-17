@@ -265,12 +265,16 @@ parse_prefix() { basename "$1" | sed 's/-s[0-9]*-d[0-9]*\.bin$//'; }
 new_model=$(ls "$DIR"/models/*.bin 2>/dev/null | head -1)
 if [ -z "$new_model" ]; then
     summary_args=()
+    resume_args=()
     if [[ "$input_planes" == 42 ]]; then
         summary_args=(--summary "$DIR/train_summary.json")
+        if [[ -s "$DIR/candidate_last.pt" ]]; then
+            resume_args=(--resume "$DIR/candidate_last.pt")
+        fi
     fi
     log "$GEN training begins: $total_rows positions, $EPOCHS epochs, lr $LR, planes=$input_planes, model=${wide_prefix:-nbtft}, batch=$train_batch, micro_batch=$micro_batch"
     if ! python training/train_model.py \
-        --data $SHARDS "${init_args[@]}" "${wide_args[@]}" \
+        --data $SHARDS "${init_args[@]}" "${wide_args[@]}" "${resume_args[@]}" \
         --arch nbtft --channels "$CHANNELS" --mid "$MID" --heads-nbt "$HEADS_NBT" --trunk "$TRUNK" \
         --input-planes "$input_planes" --ruleset nopass --epochs "$EPOCHS" \
         --batch "$train_batch" --micro-batch "$micro_batch" \
@@ -282,15 +286,22 @@ if [ -z "$new_model" ]; then
         --log-csv "$DIR/train_metrics.csv" "${summary_args[@]}" > "$DIR/train.log" 2>&1; then
         log "$GEN training failed"; exit 1
     fi
-    per=$(grep -o 'step [0-9]*/[0-9]*' "$DIR/train.log" | head -1 | sed 's|.*/||')
-    samples=$(head -1 "$DIR/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+    if [[ "$input_planes" == 42 ]]; then
+        counts=$(python -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["steps"], s["samples"])' \
+            "$DIR/train_summary.json") || exit 1
+        read -r steps samples <<< "$counts"
+    else
+        per=$(grep -o 'step [0-9]*/[0-9]*' "$DIR/train.log" | head -1 | sed 's|.*/||')
+        samples=$(head -1 "$DIR/train.log" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+        steps=$((EPOCHS * per))
+    fi
     prev_s=$(parse_s "$MODEL"); prev_d=$(parse_d "$MODEL"); prefix=$(parse_prefix "$MODEL")
     if [[ -n "$wide_prefix" ]]; then prefix="$wide_prefix"; fi
     if [[ "$input_planes" == 42 && "$prefix" != *-absolute-ownership ]]; then
         prefix+="-absolute-ownership"
     fi
-    [ -n "$per" ] && [ -n "$samples" ] && [ -n "$prev_s" ] || { log "$GEN cannot derive s/d"; exit 1; }
-    new_s=$((10#$prev_s + EPOCHS * per))
+    [[ "$steps" =~ ^[1-9][0-9]*$ && "$samples" =~ ^[1-9][0-9]*$ && -n "$prev_s" ]] || { log "$GEN cannot derive s/d"; exit 1; }
+    new_s=$((10#$prev_s + steps))
     new_d=$((10#$prev_d + samples))
     name=$(printf '%s-s%d-d%d.bin' "$prefix" "$new_s" "$new_d")
     mv -f "$DIR/models/candidate.bin" "$DIR/models/$name"

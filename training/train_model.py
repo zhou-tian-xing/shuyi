@@ -721,7 +721,12 @@ def load_best_weights(model, checkpoint_path, device="cpu"):
     if not best_file.exists():
         return False, float("nan")
     best = torch.load(best_file, map_location=device, weights_only=False)
-    model.load_state_dict(best["model"])
+    state = best["model"]
+    if (isinstance(model, arch_nbtft.NbtftNet) and
+            can_expand_ownership_inputs(state["stem_conv.weight"].shape[1],
+                                        model.stem_conv.in_channels)):
+        state["stem_conv.weight"] = pad_ownership_inputs(state["stem_conv.weight"])
+    model.load_state_dict(state)
     history = best.get("history") or []
     val = float(history[-1].get("val_loss", float("nan"))) if history else float("nan")
     return True, val
@@ -893,6 +898,15 @@ def ownership_plane_weights(model):
                     weights[39:42].tolist()))
 
 
+def can_expand_ownership_inputs(old_planes, new_planes):
+    return (old_planes, new_planes) == (arch_nbtft.CONTROL_PLANES,
+                                        arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES)
+
+
+def pad_ownership_inputs(weight):
+    return F.pad(weight, (0, 0, 0, 0, 0, 2))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--data", nargs="+", default=[], help="dataset shards")
@@ -1052,6 +1066,10 @@ def main(argv=None):
                     f"(A only matters between two integers)")
             seen[key] = value
 
+    absolute_inputs = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    if checkpoint is not None and absolute_inputs:
+        args.seed = checkpoint.get("args", {}).get("seed", args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     if torch.cuda.is_available():
@@ -1161,11 +1179,11 @@ def main(argv=None):
     )
     start_epoch = 0
     history = []
-    checkpoint = None
-    if args.resume:
-        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
+    if checkpoint is not None:
+        old_planes = checkpoint.get("input_planes", INPUT_PLANES)
+        expand_inputs = args.arch == "nbtft" and can_expand_ownership_inputs(old_planes, args.input_planes)
         if (checkpoint["channels"] != args.channels or checkpoint["blocks"] != args.blocks
-                or checkpoint.get("input_planes", INPUT_PLANES) != args.input_planes
+                or (old_planes != args.input_planes and not expand_inputs)
                 or checkpoint.get("globals", globals_width) != globals_width):
             raise ValueError(
                 "checkpoint shape does not match --channels/--blocks/--input-planes/globals"
@@ -1174,14 +1192,26 @@ def main(argv=None):
         if args.arch == "nbtft" and state["ownership_head.conv.bias"].numel() == arch_nbtft.LEGACY_OWN_CLASSES:
             raise ValueError("legacy stone-prediction checkpoint: export it with "
                              "export_v5_checkpoint.py and use --init-model to start control training")
+        if expand_inputs:
+            stem_shape = state["stem_conv.weight"].shape
+            state["stem_conv.weight"] = pad_ownership_inputs(state["stem_conv.weight"])
         model.load_state_dict(state)
         optimizer.load_state_dict(checkpoint["optimizer"])
+        if expand_inputs:
+            stem_state = optimizer.state.get(model.stem_conv.weight, {})
+            for name, tensor in stem_state.items():
+                if isinstance(tensor, torch.Tensor) and tensor.shape == stem_shape:
+                    stem_state[name] = pad_ownership_inputs(tensor)
+            print(f"expanded checkpoint input planes {old_planes} -> {args.input_planes}", flush=True)
         start_epoch = int(checkpoint["epoch"]) + 1
         history = checkpoint.get("history", [])
-        print(f"resumed {args.resume} at epoch {start_epoch}", flush=True)
+        print(f"resumed {args.resume}; next epoch {start_epoch + 1}/{args.epochs}", flush=True)
 
-    absolute_inputs = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
-    initial_ownership_weights = ownership_plane_weights(model) if absolute_inputs else None
+    initial_ownership_weights = None
+    if absolute_inputs:
+        initial_ownership_weights = (checkpoint or {}).get("initial_ownership_weights")
+        if initial_ownership_weights is None:
+            initial_ownership_weights = ownership_plane_weights(model)
     use_amp = bool(args.amp and device.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     if checkpoint is not None and "scaler" in checkpoint:
@@ -1257,7 +1287,9 @@ def main(argv=None):
     if args.log_csv:
         csv_path = Path(args.log_csv)
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        if csv_path.exists():
+        if checkpoint is not None and absolute_inputs:
+            old_rows = history
+        elif csv_path.exists():
             with csv_path.open(newline="", encoding="utf-8") as handle:
                 reader = csv.DictReader(handle)
                 old_columns = reader.fieldnames or []
@@ -1470,6 +1502,8 @@ def main(argv=None):
                 "history": history,
                 "args": vars(args),
             }
+            if absolute_inputs:
+                checkpoint["initial_ownership_weights"] = initial_ownership_weights
             path = Path(args.checkpoint)
             path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(checkpoint, path.with_suffix(".tmp"))
