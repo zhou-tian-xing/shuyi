@@ -41,6 +41,8 @@ struct Edge {
     // an empty board.
     double scoreWeight = 0.0;
     double valueWeight = 0.0;
+    double searchErrorSum = 0.0;
+    double searchErrorWeight = 0.0;
     double utilitySum = 0.0;
     double utilitySquared = 0.0;
     float prior = 0.0f;
@@ -1812,6 +1814,10 @@ private:
             edge.visits++;
             edge.valueWeight += weight;
             edge.valueSum += weight * value;
+            if (searchError >= 0.0f && searchError <= 1.0f) {
+                edge.searchErrorSum += weight * searchError;
+                edge.searchErrorWeight += weight;
+            }
             if (hasScore) {
                 edge.scoreSum += weight * score;
                 edge.scoreWeight += weight;
@@ -2278,10 +2284,17 @@ private:
         Analysis analysis;
         analysis.kind = kind();
         if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
-        const float rootError = nodeSearchError_[root_];
-        if (rootError >= 0.0f && rootError <= 1.0f) {
+        const double rootError = nodeSearchError_[root_];
+        if (rootError >= 0.0 && rootError <= 1.0) {
+            double errorSum = 0.0;
+            double errorWeight = 0.0;
+            for (int i = 0; i < static_cast<int>(edgeCount_[root_]); ++i) {
+                const Edge& edge = edges_[firstEdge_[root_] + i];
+                errorSum += edge.searchErrorSum;
+                errorWeight += edge.searchErrorWeight;
+            }
             analysis.hasValueUncertainty = true;
-            analysis.valueUncertainty = std::sqrt(rootError);
+            analysis.valueUncertainty = std::sqrt(errorWeight > 0.0 ? errorSum / errorWeight : rootError);
         }
 
         const bool exactMap =
