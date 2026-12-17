@@ -6,9 +6,9 @@
 
 | 文档 | 内容 |
 |---|---|
-| [../conclusions/README.md](../conclusions/README.md) | 结论索引：对局结论、147 个终局分数见证、ONNX 对照报告、同步校验 |
+| [../conclusions/README.md](../conclusions/README.md) | 结论索引：对局结论、终局分数见证、ONNX 对照报告、同步校验 |
 
-## 两个产品
+## 主线产品（界面与引擎）
 
 | 文档 | 内容 |
 |---|---|
@@ -30,10 +30,10 @@
 | 文档 | 内容 |
 |---|---|
 | [../protocol/ENGINE_PROTOCOL.md](../protocol/ENGINE_PROTOCOL.md) | 协议 v2：命令、JSON 流式分析、错误与版本规则 |
-| [ENGINE_ARCHITECTURE.zh-CN.md](ENGINE_ARCHITECTURE.zh-CN.md) | 数据结构、搜索流程、MCTS、网络与 CUDA 后端；§10 为 5000v 分支因子实测 |
+| [ENGINE_ARCHITECTURE.zh-CN.md](ENGINE_ARCHITECTURE.zh-CN.md) | 数据结构、搜索流程、MCTS、网络与 CUDA 后端；§9 为 5000v 分支因子实测 |
 | [ELO_METHODOLOGY.zh-CN.md](ELO_METHODOLOGY.zh-CN.md) | 评测协议与 Elo 拟合（含"预算必须按 visits"的硬规则） |
 | [../shuyi_nnue/docs/DESIGN.zh-CN.md](../shuyi_nnue/docs/DESIGN.zh-CN.md) | NNUE 一期：十字码本、增量特征、PVS α-β、实测吞吐 |
-| [../shuyi_nnue/docs/PLAN_TRAINING.zh-CN.md](../shuyi_nnue/docs/PLAN_TRAINING.zh-CN.md) | NNUE 训练计划与耗时方案（T0 冒烟已完成，T1/T2 预算） |
+| [../shuyi_nnue/docs/PLAN_TRAINING.zh-CN.md](../shuyi_nnue/docs/PLAN_TRAINING.zh-CN.md) | NNUE 训练计划与耗时方案 |
 
 ## 训练与评测
 
@@ -43,21 +43,26 @@
 | 文档 | 内容 |
 |---|---|
 | [plans/SERVER_PLAN.zh-CN.md](plans/SERVER_PLAN.zh-CN.md) | 服务器预案：预算模型、visits 取值、质量闸门 |
-| [plans/NEXT_STEPS.zh-CN.md](plans/NEXT_STEPS.zh-CN.md) | 当前棋力提升计划、固定参照、停滞诊断 |
+| [plans/NEXT_STEPS.zh-CN.md](plans/NEXT_STEPS.zh-CN.md) | 棋力提升计划、固定参照、停滞诊断 |
 | [plans/KATAGO_PORT.zh-CN.md](plans/KATAGO_PORT.zh-CN.md) | 完全仿照 KataGo 的移植计划：vendor 清单、数据格式、头与损失、里程碑 |
 | [reports/NUMERITH_ONNX_MODEL.zh-CN.md](reports/NUMERITH_ONNX_MODEL.zh-CN.md) | 外部 ONNX 模型（tf3-b7c192nbt，18.6M）解构、6–0 对局记录、该抄什么 |
 | [reports/KATAGO_TRAINING_GAP.zh-CN.md](reports/KATAGO_TRAINING_GAP.zh-CN.md) | 训练方法 vs KataGo：八处缺失、我们自己的实测、待办清单 |
 | [reports/NETWORK_ARCH_GAP.zh-CN.md](reports/NETWORK_ARCH_GAP.zh-CN.md) | 网络架构 vs KataGo：逐层对照、五处缺陷、transformer/bottleneck 分阶段方案 |
-| [reports/ARCH_V5_SPEC.zh-CN.md](reports/ARCH_V5_SPEC.zh-CN.md) | 下一代架构 v5 规格：4 nbt + 2 attention 256/128、价值出口 3 路池化、47 层、格式与引擎改动清单 |
+| [reports/ARCH_V5_SPEC.zh-CN.md](reports/ARCH_V5_SPEC.zh-CN.md) | v5 架构规格：4 nbt + 2 attention 256/128、价值出口 3 路池化、47 层、格式与引擎改动清单 |
+| [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md) | 历代模型、搜索策略与 A 值等结论的时间线，逐节链接实现与证据 |
 | [reports/LADDER_512.zh-CN.md](reports/LADDER_512.zh-CN.md) | 512 visits 阶梯：按不确定度分配局数、两表对比、断开图的坑 |
 | [reports/RUN_20261127A.zh-CN.md](reports/RUN_20261127A.zh-CN.md) | 修复后首轮 4 代：提升只在 512/1024 visits 显现，64 visits 几乎不动 |
 | [reports/SCALING_ANALYSIS.zh-CN.md](reports/SCALING_ANALYSIS.zh-CN.md) | 变慢归因：数据量–Elo 曲线、两轮对比、已修的三处训练缺陷、容量对照方案 |
 | [reports/RUN_20261126A.zh-CN.md](reports/RUN_20261126A.zh-CN.md) | 十一小时 12 代：续训规模、固定参照竞技场、64 visits 补测新末代、四个观察 |
 | [reports/RUN_20261125C.zh-CN.md](reports/RUN_20261125C.zh-CN.md) | 八小时 9 代：规模、逐代竞技场、三个观察（其中 Elo 一节已标为作废，见十二代报告） |
-| [TRAINING_SERVER.zh-CN.md](TRAINING_SERVER.zh-CN.md) | 服务器部署与运维 |
-| [reports/](reports/) | 历次运行报告（srv1、one-hour、b10c128、v3fix、诊断、ELO 报表）+ 当次模型 |
+| [TRAINING_SERVER.zh-CN.md](TRAINING_SERVER.zh-CN.md) | 历史服务器训练流程（已被 plans/SERVER_PLAN 取代） |
+| [reports/](reports/) | 历次运行报告（srv1、one-hour、b10c128、v3fix、诊断、ELO 报表等） |
 
 ## 历史运行报告
+
+> `reports/` 下的报告都是写入日期（或标题所标日期）的当时快照；其中的“当前/现在/最新/
+> 最强”只描述当时状态。跨时间的结论以 [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md)、
+> [MODELS.zh-CN.md](MODELS.zh-CN.md) 和当前榜单为准。
 
 | 报告 | 是什么 |
 |---|---|
@@ -66,9 +71,9 @@
 | [reports/B10C128_3H_RUN.zh-CN.md](reports/B10C128_3H_RUN.zh-CN.md) | b10c128 容量实验 |
 | [reports/V3FIX_RUN.zh-CN.md](reports/V3FIX_RUN.zh-CN.md) | 特征平面 v3 修复后的复跑 |
 | [reports/DIAGNOSIS_2026-11-22.zh-CN.md](reports/DIAGNOSIS_2026-11-22.zh-CN.md) | 一次系统性诊断 |
-| [reports/ELO_REPORT.md](reports/ELO_REPORT.md)、[reports/elo_results.csv](reports/elo_results.csv) | 早期循环赛的 Elo 报表 |
+| [reports/ELO_REPORT.md](reports/ELO_REPORT.md) | 早期循环赛的 Elo 报表（原始 CSV 已随 `runs/` 归档，不入库） |
 
 > 报告里的命令路径可能还停留在旧目录结构（`tools/`、`training/`），
-> 现在的对应位置见 [MAINTAINERS.zh-CN.md](MAINTAINERS.zh-CN.md)。
-> 历史计划和报告里的 `models/...` 也是旧路径；当前权重在 `runs/training/`，选型看
+> 文件位置以 [MAINTAINERS.zh-CN.md](MAINTAINERS.zh-CN.md) 为准。
+> 历史计划和报告里的 `models/...` 也是旧路径；训练权重在 `runs/training/`，选型看
 > `runs/leaderboard/`，完整约定见 [MODELS.zh-CN.md](MODELS.zh-CN.md)。

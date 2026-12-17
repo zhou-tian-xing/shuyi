@@ -5,16 +5,18 @@
 
 ```
 ../core/include/shuyi/
-  rules.h         规则枚举 Classic / Blocking、规则名与模型后缀、过手哨兵
+  rules.h         规则枚举 Classic / Blocking / NoPass、规则名与模型后缀、过手哨兵
   position.h      棋盘状态：落子、撤销、合法着法、终局、哈希、对称
   format.h        显示格式（访问数、胜率、均分、目差）
   io.h            UTF-8 路径与 argv
 
 include/shuyi/
-  engine.h        Engine 基类、EngineOptions、SearchRequest（visits/interval）、Analysis
+  engine.h        Engine 基类、EngineOptions、SearchRequest（visits/reportIntervalMs）、Analysis
   endgame.h       终盘精确求解：可控节点预算 + 墙钟上限
-  nn.h            策略价值网络：SHUYINN3/SHUYINN4 文件格式、特征平面、CPU 前向、分数头
+  nn.h            策略价值网络：SHUYINN2/3/4 文件格式、特征平面、CPU 前向、分数头
   nn_cuda.h       CUDA 批量前向接口
+  nn_v5.h         SHUYINN5 模型（NBT/注意力、嵌套瓶颈 Transformer）加载与 CPU 前向
+  nn_cuda_v5.h    SHUYINN5 的 CUDA 批量前向接口
   protocol.h      行协议会话：命令解析、位置状态、单搜索线程
 
 src/
@@ -23,6 +25,9 @@ src/
   engine.cpp      Engine 实现（random / mcts / mcts_nn）
   nn.cpp          模型读写 + CPU 前向
   nn_cuda.cu      im2col + cuBLAS 的 CUDA 前向（含分数头）
+  nn_v5.cpp       SHUYINN5 加载与 CPU 前向
+  nn_cuda_v5.cu   SHUYINN5 的 CUDA 批量前向
+  config.cpp      shuyi.cfg 专家配置解析
   protocol.cpp    命令集、严格错误、启动握手、bench / selfplay
   protocol_json.cpp  Analysis → JSON
   main.cpp        stdin 循环

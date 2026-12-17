@@ -12,18 +12,20 @@ Products, because the UI and the engine are separate programs:
     shuyi-<version>-engine-cpu.zip   headless CPU engine
     shuyi-<version>-engine-cuda.zip  headless CUDA engine (+ the MSVC runtime it needs)
     shuyi-<version>-engine-onnx.zip  headless ONNX score-network engine, no model inside
+    shuyi-<version>-engine-prob.zip  headless traditional (probability-territory) engine
 
 The UI package does not carry an engine: `shuyi_engine.exe` comes from one of the
 engine packages and is unzipped next to `shuyi.exe`, which is what `engine=` in
-shuyi-ui.ini points at.  Every engine package names its binary `shuyi_engine.exe`
-so unpacking the CUDA one over the CPU one swaps the backend without editing a
-config file; the ONNX route is a different program (`numerith_onnx_engine.exe`)
-and is driven through the protocol, since the UI does not discover `.onnx` models.
+shuyi-ui.ini points at.  The CPU and CUDA packages both name the binary
+`shuyi_engine.exe`, so unpacking the CUDA one over the CPU one swaps the backend
+without editing a config file; the ONNX route is a different program
+(`numerith_onnx_engine.exe`) which the UI starts when an `.onnx` model is chosen,
+and the traditional route is `shuyi_prob_engine.exe`.
 
-Weights: since 1.5 the UI package carries the strongest model of the day in its
-`models/` folder (`--model`), so a download of the UI plus one engine package is
-playable without hunting for anything else.  Engine packages never carry one --
-they stay swappable, and a stronger weight only replaces a file next to the UI.
+Weights: since 1.5 the UI package can carry a release model in its `models/` folder
+(`--model`), so a download of the UI plus one engine package is playable without
+hunting for anything else.  Engine packages never carry one -- they stay
+swappable, and a different weight only replaces a file next to the UI.
 `--engine-onnx` decides whether the ONNX package exists at all (the older
 versions predate that route).
 """
@@ -187,7 +189,7 @@ ENGINE_README = """数弈 {version} — 无头引擎
     set_model models/<name>.bin
     set_engine mcts_nn
 
-权重是数据，不随引擎包发布：界面包里带着发布时的最强模型（`models/`），要换就换那一个
+权重是数据，不随引擎包发布：界面包里带着发布时选定的模型（`models/`），要换就换那一个
 文件，或者从发布页找同名资产：
 https://github.com/zhou-tian-xing/shuyi/releases
 """
@@ -269,7 +271,7 @@ PROB_README = """数弈 {version} — 传统引擎（概率领地 alpha-beta）
 
 它不是 MCTS，也不读神经网络：每一手按「概率领地」打分，再做 alpha-beta 搜索
 （`capabilities` 报 `engine=shuyi_prob`、`display=search`、`model=0`、`stateless=1`）。
-三种模式用 `set_mode v0|v4|v4e` 选，默认 `v4`。它不产生逐格 ownership。
+四种模式用 `set_mode v0|v4|v4e|v5` 选，默认 `v5`。它不产生逐格 ownership。
 
 和界面一起用
 ------------

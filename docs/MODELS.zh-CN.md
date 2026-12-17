@@ -15,14 +15,11 @@ NNUE 见 [../shuyi_nnue/README.md](../shuyi_nnue/README.md)，ONNX 引擎见
 
 | 目的 | 位置 | 看什么 |
 |---|---|---|
-| 取权重 | `runs/training/<run>/gen_XXX/models/<name>.bin` | 每一代的最终模型；`<run>/manifest.json` 记着它的来历 |
+| 取权重 | `runs/training/<run>/gen_XXX/models/<name>.bin` | 每一代的最终模型；`<run>/manifest.json` 或 `<run>/generations.jsonl` 记着它的来历 |
 | 比强弱 | [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md) 与 `matches_<visits>.csv` | Elo 排名、95% 区间、原始胜/和/负；每个 visits 一张表 |
 
 `runs/leaderboard/` **不存权重**，它只回答“哪个名字更强”。先在榜单里选名字，再到
-`runs/training/` 找同名文件。例如榜单当前第一是
-`b8c768nbt3tf-s1352603-d28226716`，对应的文件在
-`runs/training/b8c768nbt3tf-nopass-20261215/gen_001/models/` 下；实际以榜单文件为准。
-`runs/leaderboard/lineage.md` 记录各代之间的接续关系。
+`runs/training/` 找同名文件；`runs/leaderboard/lineage.md` 记录各代之间的接续关系。
 
 查看 `runs/training/` 时先挑 run（名字写了主干、规则集和日期），再挑代；不要只看
 `s`/`d` 数字大就认为强，跨规则、跨 visits 的数字不可直接比较。规则集写在模型头里，
@@ -40,7 +37,7 @@ ONNX 模型走 `model/` 目录和 `numerith_onnx_engine.exe`，与 SHUYINN 权�
 | 文件族 | 主干 | 格式 | 备注 |
 |---|---|---|---|
 | `b<blocks>c<channels>-s<steps>-d<samples>.bin` | ResNet | `SHUYINN2/3/4` | v2 为 19 平面、22 维全局量；v3 为 37 平面；v4 把 A 加进 24 维全局量 |
-| `tfA-bMcNnbt-s<steps>-d<samples>.bin`、`b8c768nbt3tf-...` | NBT/注意力 | `SHUYINN5`（版本 5–8） | 当前主力；瓶颈卷积 + 相对位置注意力，格式与引擎读取见 `engine/src/nn_v5.cpp` |
+| `tfA-bMcNnbt-s<steps>-d<samples>.bin`、`b8c768nbt3tf-...` | NBT/注意力、嵌套瓶颈 Transformer | `SHUYINN5`（版本见 `engine/src/nn_v5.cpp`） | 瓶颈卷积 + 相对位置注意力；`b8c768nbt3tf` 是 8×3 嵌套瓶颈 Transformer 主干 |
 
 两种主干的输出形状一致：
 
@@ -49,6 +46,8 @@ ONNX 模型走 `model/` 目录和 `numerith_onnx_engine.exe`，与 SHUYINN 权�
 - **分数**（可选）：当前行棋方视角的终局 raw score，供 `mcts_nn` 的目差项使用。
 - **ownership**（v5，可选）：每格三分类（对方控制 / 中立 / 我方控制），发布为
   `p(我方) - p(对方)`；旧模型的 19 类头保留兼容，但不作为 ownership 发布。
+- **搜索价值 / 误差**（`SHUYINN5` 版本 9，可选）：在 value 头旁增加 root search value
+  与误差预测头，供搜索的不确定性加权和动态 PUCT 使用；没有这两个头的模型按单位权重处理。
 
 输入特征、全局量、动作编码和格式必须训练端与 C++ 推理端同步：
 `training/train_model.py`、`training/arch_nbtft.py`、`engine/include/shuyi/nn.h`、
@@ -58,7 +57,7 @@ ONNX 模型走 `model/` 目录和 `numerith_onnx_engine.exe`，与 SHUYINN 权�
 和 [reports/NETWORK_ARCH_GAP.zh-CN.md](reports/NETWORK_ARCH_GAP.zh-CN.md)；
 引擎侧总览见 [ENGINE_ARCHITECTURE.zh-CN.md](ENGINE_ARCHITECTURE.zh-CN.md) §5。
 
-`training/arch_nbtft.py` 与 `training/tests/test_arch_nbtft.py` 钉住当前 NBTFT 的
+`training/arch_nbtft.py` 与 `training/tests/test_arch_nbtft.py` 钉住本仓库的 NBTFT
 形状、层数和初始化；`training/v5_parity.py` 逐值比较 PyTorch 与 C++ 前向。
 改网络形状时先改规格/测试，再同时改训练端和引擎读取端，否则引擎会拒收或跑出
 “看起来合法但数值错了”的权重。

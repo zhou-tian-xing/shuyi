@@ -1,6 +1,10 @@
 # 十小时自动训练计划（3080，2026-11-25）
 
-这一页记录当时的预算与实跑。后续续训见[当前棋力提升计划](NEXT_STEPS.zh-CN.md)。
+> 历史计划（2026-11-25）。模型、预算和结论只代表当时；后续发展见
+> [`conclusions/FINDINGS.md`](../../conclusions/FINDINGS.md) 与
+> [`training/README.md`](../../training/README.md)。
+
+这一页记录当时的预算与实跑。后续续训见[当时的棋力提升计划](NEXT_STEPS.zh-CN.md)。
 
 一句话：**每代的数据量和梯度步数由模型规模决定，窗口只决定能跑几代。** 上一轮 375 局/代
 （19,499 局面、1,440 步）对 103 万参数的网只是噪声；这一轮按 1M 参数的下限配：**每代
@@ -242,7 +246,7 @@ bash training/run_session.sh
 上次十小时的账：每代 91 分钟，其中**自对弈 82 分钟**、竞技场 5 分钟、训练 4 分钟。
 自对弈 23,417 sims/s，而同一张卡纯前向是 36,756 evals/s —— 差的 25–30% 是 tick 里
 卡在空转：`descend(CPU) → eval(GPU) → expand(CPU)` 严格串行。详见
-`docs/ENGINE_ARCHITECTURE.zh-CN.md` §12。
+`docs/ENGINE_ARCHITECTURE.zh-CN.md` §11。
 
 改动：
 
@@ -282,4 +286,3 @@ grep -E "groups=|fastest" runs/training/<run>/logs/probe_g*.log runs/training/<r
 | `BLOCKS=8 CHANNELS=128` | 前向慢 2 倍 → 3 代 | 只在"连续 10 代没有新高"之后（见 §1.1） |
 
 现在**不要**换网络结构：这条曲线还在涨，换大网等于把已经买到的 60 万局面重新学一遍。
-

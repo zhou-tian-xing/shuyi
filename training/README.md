@@ -4,7 +4,7 @@
 改训练相关的东西时，先把改动写进第 6 节的记录，再改代码。
 
 文件都在这个目录下（`training/`），需要完整文件地图看
-[../../docs/MAINTAINERS.zh-CN.md](../../docs/MAINTAINERS.zh-CN.md)：
+[../docs/MAINTAINERS.zh-CN.md](../docs/MAINTAINERS.zh-CN.md)：
 
 | 要做什么 | 用哪个文件 |
 |---|---|
@@ -99,7 +99,7 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步当前训练链。模型正式命名后即可同步权重和训练日志，评测发布后会同步代际记录、评测报告和 512 visits 榜。各架构使用对应的本地归档目录。新模型会校验 SHA-256，已有榜单记录冲突时会报错。用 `--run` 指定服务器上的其他训练目录，通用目录拉取仍可用 `pull.py`。
 
-`b8c768nbt3tf` 使用 SHUYINN5 版本 8。主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer。训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
+`b8c768nbt3tf` 的主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer；普通模型用 SHUYINN5 版本 8，带搜索价值/误差头的 uncertainty 模型用版本 9。训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
 
 同一条服务器训练链切换架构后，本地会按模型名前缀存入独立目录，沿用原运行后缀和世代编号。比如 `gen_029` 起的 `tf3-b15c512nbt2` 模型会进入 `runs/training/tf3-b15c512nbt2-nopass-20261208/`，该目录有自己的 `generations.jsonl`。已同步到旧目录的世代会在校验模型后迁移。跨架构的评测仍进入共用的 512 visits 榜。
 
@@ -219,21 +219,12 @@ python training/rename_models.py            # 只打印计划
 python training/rename_models.py --apply    # 改名并同步更新 manifest 里的路径
 ```
 
-## 3.7 编译与发包：`release/build_release.py`
+## 3.7 打包与发布：`release/build_packages.py`
 
-一条命令做完"编译 → 测试 → 打包"，**包里不带模型**：
-
-```bash
-python release/build_release.py --cuda-build build-cuda     # 引擎与界面都取 CUDA 树
-python release/build_release.py --cuda-build build-cuda \
-    --model runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin
-```
-
-- 权重是数据，不是产品：模型几乎每天都在变，二进制不是。没有模型也能启动，
-  界面会直接说"把 b<blocks>c<channels>-s<steps>-d<data>.bin 放进 models/"。
-- `ctest` 不通过就不发包；UI 和引擎必须同时存在（两个程序才是一个产品）。
-- CUDA 树在 Windows 上要先 `vcvars64`，所以默认**不替它编译**，只取它的产物；
-  `--build-cuda` 才会去编（Linux 上直接可用）。
+发布包由 [`release/build_packages.py`](../release/build_packages.py) 打包并验证；它支持
+界面包、CPU/CUDA/ONNX/传统引擎包与源码包，`--model` 指定随界面包分发的权重（不指定则不带）。
+旧的 `release/build_release.py` 是早期脚本，已被它取代。具体参数见脚本本身的
+`--help` 与 `release/NOTES-*.md` 的发布说明。
 
 ## 4. 横评（所有线路、所有模型）
 
@@ -254,15 +245,10 @@ EVAL_VISITS = 512      # 每一步、每个参赛者，都用这个数
 | `gpu:<model>` | 一次树搜索模拟 = 一次批量 CUDA 前向 |
 | `mcts_nn:<model>` | 一次树搜索模拟 = 一次 CPU 前向 |
 | `mcts` | 一次树搜索模拟 = 一次 rollout |
-| `pruning` | **一个节点 = 一次叶子评估**（alpha-beta 没有"模拟"，用节点数对齐） |
 
 实施细节（都是为了让数字可复现）：
 
-- `shuyi_engine` 的 `set_visits N` 现在对四种引擎都生效。剪枝引擎以前收到 `visits>0`
-  会把 `timeLimitMs` 设成 0 然后**立刻中止**（等于下随机棋），所以旧脚本只能给它按时间跑——
-  这是错的。现在 `SearchOptions::nodeLimit` 走节点预算，**完全不看墙钟**。
-- 剪枝会搜完当前这一层才停（不能用一个半成品深度的着法），所以节点数会在预算之上溢出一点；
-  这个溢出是**确定的**，两次相同输入永远给出相同的节点数与着法（`shuyi_visit_budget` 测试）。
+- `shuyi_engine` 的 `set_visits N` 是搜索预算；主线引擎按访问次数计，不按时间。
 - `arena.py` 里 `--time` 只保留为**挂死保护**（默认 1 小时，正常永远不会触发），
   `--hang-guard-ms` 可调。它必须永远晚于访问预算触发，否则表就变成主机性能表。
 - `elo.py --report` **拒绝合并预算不同的矩阵**（旧表 96/128/192 混着合并过，那是错的，
@@ -272,7 +258,7 @@ EVAL_VISITS = 512      # 每一步、每个参赛者，都用这个数
 
 ```bash
 export OMP_NUM_THREADS=1     # 必须：多个 serve 进程各吃满线程会假死
-python training/arena.py --players random pruning mcts \
+python training/arena.py --players random mcts \
     mcts_nn:runs/training/b4c32-blocking-20261122/models/b4c32-s34760-d470705.bin \
     gpu:runs/training/b4c32-blocking-20261122/models/b4c32-s34760-d470705.bin \
     --games 6 --visits 512 --komi 1.26 --ruleset blocking --workers 2 \
@@ -290,17 +276,16 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 | 参赛者 | 每步 | 每局（~52 手） | 机器 |
 |---|---|---|---|
 | `gpu:*` | ~0.19 s | ~10 s | 本机 MX350 |
-| `pruning` | ~2 ms | ~0.1 s | 本机 CPU |
 | `mcts` | ~15 ms | ~0.8 s | 本机 CPU |
 | `mcts_nn:*`（b4c32，CPU 前向 ~3.6 ms/次） | ~1.9 s | **~100 s** | 本机 CPU |
 
-→ GPU 线路和剪枝/MCTS 线路在 512 visits 下都能跑完整表；CPU 版的 MCTS-NN 每局 ~100 s，
+→ GPU 线路和 MCTS 线路在 512 visits 下都能跑完整表；CPU 版的 MCTS-NN 每局 ~100 s，
 只够跑少数几对（GPU 上同样 512 visits 只要 10 s）。这不是预算问题，是 CPU 前向的固有限制——
 所以**不要**为了让它跑快而给它更少的 visits，那样表就不可比了；要么接受它贵，要么上 GPU。
 
 ---
 
-## 5. 规则隔离（两套规则并行）
+## 5. 规则隔离（多套规则并行）
 
 - 模型 `SHUYINN3`、数据 `SYSELF3` 都带 `ruleset` 字节；**加载时双向校验**，
   阻挡模型配经典规则直接拒绝。
@@ -312,6 +297,10 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 ---
 
 ## 6. 改进记录
+
+> 本条起按日期倒序记录当时的测量与决策。条目里的“现在/当前/最新”均指该条日期；
+> 模型名、吞吐、局数和排名是会随训练前进的快照，实时榜单看
+> [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
 
 ### 2026-12-03 · 热启动会毁掉折叠的 BatchNorm（这一条让每代少涨约 100 ELO）
 
@@ -933,8 +922,8 @@ CPU MCTS-NN ~100 s/局。所以 512 的表能完整跑前三种，CPU MCTS-NN �
 1. 目录：`engine/`（include+src+tests）、`ui/`（src+include+tests）、
    `experimental/`（selfplay / research / training / tests）。`data/ models/ runs/` 是共享数据，
    留在根目录并写进文件地图；`docs/` 拆出 `plans/` 与 `reports/`。
-2. 文档：新增 [../../docs/MAINTAINERS.zh-CN.md](../../docs/MAINTAINERS.zh-CN.md)（每个文件在哪、干什么、
-   改它注意什么）、[../../docs/README.md](../../docs/README.md)（文档索引），
+2. 文档：新增 [../docs/MAINTAINERS.zh-CN.md](../docs/MAINTAINERS.zh-CN.md)（每个文件在哪、干什么、
+   改它注意什么）、[../docs/README.md](../docs/README.md)（文档索引），
    以及 `engine/README.md`、`ui/README.md`、`tools/README.md`。
 3. **模型菜单修好了**：以前按相对路径找 `models/` 和 `runs/*/models`，从 `build/shuyi.exe` 启动时
    工作目录是 `build/`，于是只剩两个夹具模型。现在扫描 exe 目录、其父目录（仓库根）、当前目录

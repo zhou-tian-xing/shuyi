@@ -208,4 +208,4 @@ b4c32 及以上，所以默认走 GEMM 路径；b2c16 只用于快速冒烟。
 
 同一个二进制现在还负责一层扫描（`--mode oneply`）、换色评估（`--mode match`）、
 吞吐基准（`--mode bench`）和随机对局（`--mode random`），
-训练编排见 [SERVER_PLAN.zh-CN.md](SERVER_PLAN.zh-CN.md)。
+训练编排见 [SERVER_PLAN.zh-CN.md](../plans/SERVER_PLAN.zh-CN.md)。

@@ -96,7 +96,7 @@ T0 的另一个结论：随机对局产生的位置分布太偏（大量"已经�
 | 代数 | 10–20 代 → **10–20 h** |
 | 闸门 | 每代 vs 固定参照 200 局；Elo 提升 ≥ 15 才晋升；连续 3 代 < 15 触发数据/模型复核 |
 
-> T2 需要一个新的数据出口：当前 `shuyi_nnue` 只有 `nnue_move`/`nnue_bench`，还不能像
+> T2 需要一个新的数据出口：编写计划时 `shuyi_nnue` 只有 `nnue_move`/`nnue_bench`，还不能像
 > `tools/selfplay/selfplay_gpu.cpp` 那样批量产出 shard。**这是二期的第一件工程任务**
 > （预计 1–2 天：把 `Searcher` 包成 `--mode selfplay`，按 V2 格式写分片，policy 用根节点
 > 访问/分数分布）。
@@ -179,7 +179,7 @@ T0 的另一个结论：随机对局产生的位置分布太偏（大量"已经�
 
 **这一轮在数据里抓到一个真 bug**：shard 的 `score` 字段是"行棋方视角的终局 P"，而 A 只加
 在红方。原来的转换写成 `score + A` 对双方一律相加，等于让一半样本的 A 符号反了（A=±1.5 时
-偏差 3 分）。现在按 `score + sign(side) * A` 转换，并在 `shards_to_corpus.py` 的注释里写明。
+偏差 3 分）。修复后按 `score + sign(side) * A` 转换，并在 `shards_to_corpus.py` 的注释里写明。
 
 ### 7.2 训练
 
@@ -216,10 +216,10 @@ T0 的另一个结论：随机对局产生的位置分布太偏（大量"已经�
 
 | 项 | 值 |
 |---|---|
-| 对手 | `mcts_nn` + `models/b4c32-s42012-d595499.bin`，512 visits（本机 **1.6–1.8 s/步**） |
+| 对手 | `mcts_nn` + `runs/training/b4c32-blocking-20261123/models/b4c32-s42012-d595499.bin`，512 visits（本机 **1.6–1.8 s/步**） |
 | NNUE | 200k–300k 节点（**0.46–0.75 s/步**，约为对手一半时间） |
 | 结果 | **0 胜 0 和 5 负**；分差 −10.5、+21.5、−10.5、−12.5、+11.5 |
-| 参照 | b4c32 在 512 visits 榜上约 +2700–2900，最强模型 +4020（`runs/leaderboard/leaderboard.md`） |
+| 参照 | 当时（2026-12-13）b4c32 在 512 visits 榜约 +2700–2900，当时最强模型约 +4020；实时排名以 `runs/leaderboard/leaderboard.md` 为准 |
 
 工具：`python/tools/match_engines.py`（两侧独立预算 + 每步毫秒），协议由
 `shuyi_nnue_engine` 提供（`genmove`/`play`/`analyze`/`report`/`set_*`，与 `shuyi_engine.exe`

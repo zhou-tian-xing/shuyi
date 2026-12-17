@@ -62,7 +62,7 @@ cmake --build build -j 8
 | 可执行文件 | 用途 |
 | --- | --- |
 | `shuyi_prob_engine` | 行协议前端，供主 UI 作为独立进程启动；`display=search`、`modes=v0,v4,v4e,v5`，默认 `v5` |
-| `shuyi_prob_tests` | 估值、搜索、残局的单元测试（51 个测试，71360 条断言） |
+| `shuyi_prob_tests` | 估值、搜索、残局的单元测试 |
 | `prob_bench` | 估值吞吐 / 搜索吞吐 / 与参考实现的一致性 |
 | `prob_move` | 给定着一串着法，输出最佳着法、J 与搜索统计 |
 | `prob_match` | 可复现的对抗测试（引擎 vs 引擎、引擎 vs 纯策略 argmax） |
@@ -156,7 +156,8 @@ random                                        # 均匀随机（基准）
 
 ## 实测摘要
 
-全部来自本机实际运行；完整数字、命令和棋谱路径见
+以下是对应开发阶段的实测快照（当时的构建与种子），不代表阅读时的最新状态；验证时以
+[`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 与 `results/` 为准。完整数字、命令和棋谱路径见
 [`docs/DESIGN.zh-CN.md`](docs/DESIGN.zh-CN.md) 第 3.8–3.9 节和第 9 节。
 
 - V4 对 b4c32 纯策略 argmax，300 ms/步，两个种子共 40 局：**38 胜 1 和 1 负，

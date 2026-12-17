@@ -1,9 +1,9 @@
-# 数弈服务器训练（历史版本，已被 docs/SERVER_PLAN.zh-CN.md 取代）
+# 数弈服务器训练（历史版本，已被 [plans/SERVER_PLAN.zh-CN.md](plans/SERVER_PLAN.zh-CN.md) 取代）
 
 > **注意**：这份文档描述的是旧流程（CPU 自对弈 + Python 并行多进程 + 时间预算）。
-> 现在所有产生局面的步骤都在 `shuyi_selfplay_gpu`（C++ 树 + 批量 CUDA）里，
+> 后续流程中，所有产生局面的步骤都改在 `shuyi_selfplay_gpu`（C++ 树 + 批量 CUDA）里，
 > 预算是访问次数而不是毫秒，生成分三阶段（随机 → 一层扫描 → MCTS）。
-> 现行操作手册见 [SERVER_PLAN.zh-CN.md](SERVER_PLAN.zh-CN.md)，本文件仅作历史记录。
+> 操作手册见 [plans/SERVER_PLAN.zh-CN.md](plans/SERVER_PLAN.zh-CN.md)，本文件仅作历史记录。
 
 这份文档描述的是**替代 180 局基线**的正式训练流程。目标不是再手工跑一次
 `selfplay + train`，而是让服务器在无人值守的情况下完成：
@@ -321,10 +321,10 @@ python training/diagnose_openings.py \
 - 如果 final ELO 仍不理想，优先增加 `--games-per-gen`、`--time-ms` 和
   `--promotion-games`，而不是只堆 epoch。自对弈数据质量比重复拟合旧数据更重要。
 
-## 10. 当前限制（如实说明）
+## 10. 当时的限制（如实说明）
 
 - 自对弈是 **C++ CPU 多进程**，不是 GPU batch MCTS；GPU 只用于训练。
-  32×4 模型在 CPU 上每步评估比 16×2 慢，这是当前吞吐的瓶颈。
+  32×4 模型在 CPU 上每步评估比 16×2 慢，这是当时的吞吐瓶颈。
 - 晋升对局只有 40 局，统计噪声大；它只用于防止明显退化，不是论文级评测。
 - 第 0 代用普通 MCTS bootstrap，前期模型的 policy target 质量有限；
   后续代际会逐步改善。

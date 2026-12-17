@@ -5,21 +5,24 @@
 
 ---
 
-## 1. 顶层：三个产品 + 两份开发资料
+## 1. 顶层：产品与开发目录
 
 ```
 数弈/
-├── core/            规则库：棋盘、着法合法性、计分、对称。两侧都只链接它，且只链接它
+├── core/            规则库：棋盘、着法合法性、计分、对称。各产品只链接 core 的规则层
 ├── engine/          shuyi_engine.exe：无头引擎（搜索/分析/走棋/bench/自对弈）+ 行协议
 ├── ui/              shuyi.exe：Win32 界面。只管规则与调用，不含任何搜索
 ├── protocol/        引擎协议（唯一的契约）+ 一致性测试
 ├── tools/           开发工具：bench、证明检查、自对弈、锦标赛。不随发布
 ├── training/        Python 训练流水线。不随发布
-├── release/         打包脚本（alpha 包由这里生成）
+├── release/         打包脚本
 ├── conclusions/     结论与证据：FINDINGS、终局分数见证、ONNX 对照报告、同步校验
 ├── fixtures/        回归测试夹具（classic-v2.bin、blocking-v4.bin 两个小模型）
 ├── runs/            训练与评测输出（不入库；权重在 runs/training/，榜单在 runs/leaderboard/）
-├── shuyi_nnue/      NNUE：模式码本求值器 + PVS α-β 搜索 + 训练/导出/对拍（一期，独立构建）
+├── shuyi_nnue/      NNUE：模式码本求值器 + PVS α-β 搜索 + 训练/导出/对拍（独立构建）
+├── shuyi_prob/      传统引擎：概率领地估值 + alpha-beta，协议前端 shuyi_prob_engine
+├── numerith_onnx/   ONNX 分数网络引擎，独立构建
+├── config/          引擎专家配置示例（shuyi.cfg）
 ├── docs/            规则、架构、评测方法、计划、历次运行报告
 ├── build/           CPU 构建目录（MinGW）
 └── build-cuda/      junction → 仓库外的 CUDA 构建树（MSVC + nvcc）
@@ -44,7 +47,7 @@
 
 ```
 core/include/shuyi/
-├── rules.h          Ruleset 枚举（Classic / Blocking）、规则名与后缀、过手哨兵
+├── rules.h          Ruleset 枚举（Classic / Blocking / NoPass）、规则名与后缀、过手哨兵
 ├── position.h       棋盘状态：落子/撤销/合法着法/终局/哈希/对称（kSymmetryCount=8）
 ├── format.h         显示格式（访问数、胜率、均分、目差）
 └── io.h             UTF-8 路径与 argv（仓库路径含中文，必须走这里）
@@ -63,8 +66,10 @@ engine/include/shuyi/
 ├── engine.h         Engine 基类、EngineOptions、SearchRequest（visits/reportIntervalMs）、Analysis
 ├── endgame.h        终盘精确求解：单调界、排序、置换表、渐进式接口
 ├── mcts.h           （无独立头）MCTS 在 src/mcts.cpp，接口即 Engine
-├── nn.h             策略价值网络：SHUYINN3/V4 格式、特征平面、CPU 前向、NnOutput
+├── nn.h             策略价值网络：SHUYINN2/3/4 格式、特征平面、CPU 前向、NnOutput
 ├── nn_cuda.h        CUDA 批量前向接口（nn_cuda.cu 实现）
+├── nn_v5.h          SHUYINN5 模型读取与 CPU 前向
+├── nn_cuda_v5.h     SHUYINN5 的 CUDA 批量前向接口
 └── protocol.h       行协议会话（命令解析、位置状态、单搜索线程）
 ```
 
@@ -75,6 +80,8 @@ engine/src/
 ├── engine.cpp       三种 Engine 实现（random/mcts/mcts_nn）的适配层
 ├── nn.cpp           网络加载与前向
 ├── nn_cuda.cu       CUDA 批量前向
+├── nn_v5.cpp        SHUYINN5（NBT/注意力、嵌套瓶颈 Transformer）加载与 CPU 前向
+├── nn_cuda_v5.cu    SHUYINN5 的 CUDA 批量前向
 ├── protocol.cpp     命令集、错误处理、启动握手、bench/selfplay
 ├── protocol_json.cpp  Analysis → JSON（协议第 4 节的唯一实现）
 └── main.cpp         stdin 循环
@@ -134,8 +141,8 @@ training/                     训练流水线（pipeline.py 是入口）、评�
 ```
 
 `tools/` 与 `training/` 永远不进发布包；`release/build_packages.py` 只拷 `ui/`、`engine/`、
-`numerith_onnx/`、`protocol/` 的产物（`--model` 才会把一份权重塞进 UI 包，默认不带；
-ONNX 引擎包永远不带模型和 ONNX Runtime）。
+`numerith_onnx/`、`shuyi_prob/`、`protocol/` 的产物（`--model` 才会把一份权重塞进 UI 包，
+默认不带；ONNX 引擎包永远不带模型和 ONNX Runtime）。
 
 ---
 
@@ -154,16 +161,17 @@ cmake -S ui     -B build-ui
 cmake -S .    -B build -DSHUYI_BUILD_TOOLS=ON
 cmake -S tools -B build-tools
 
-# 发布包（界面包 + engine-cpu / engine-cuda / engine-onnx + 源码包，默认不带权重）
-python release/build_packages.py --version 1.4 --tag v1.4 \
-    --engine-onnx numerith_onnx/build/numerith_onnx_engine.exe
+# 发布包（界面包 + 各引擎包 + 源码包，默认不带权重）；按需选择要打哪些包
+python release/build_packages.py --version <version> --tag <tag> \
+    --engine-cpu <cpu exe> --engine-cuda <cuda exe> \
+    --engine-onnx <onnx exe> --engine-prob <prob exe> --model <权重.bin>
 ```
 
 `release/make_alpha.py` 与 `release/build_release.py` 是 1.0 之前那两代打包脚本，已被
 `build_packages.py` 取代；留着只是因为历史运行日志里引用了它们的命令行。
 
 CUDA 构建走 `tools\build_cuda.bat`：nvcc 不接受中文路径，所以源码经一个 ASCII 镜像目录进去，
-构建树也放在仓库外（默认 `F:\projects\shuyi_cuda\{src,build}`，`SHUYI_CUDA_ROOT` 可改）。
+构建树也放在仓库外（默认 `<ASCII 路径>\{src,build}`，`SHUYI_CUDA_ROOT` 可改）。
 仓库里的 `build-cuda` 是指向构建树的 junction，不要把它当真目录提交。
 
 ---

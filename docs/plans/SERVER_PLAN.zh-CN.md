@@ -2,7 +2,7 @@
 
 这份文档是给"租一台 2 小时 GPU 机器"准备的操作手册 + 预算模型 + 质量闸门。
 所有产生局面的步骤（自对弈、一层扫描、对局评估）都由同一个 C++/CUDA 二进制完成，
-训练由 `training/train_resnet.py` 在同一块 GPU 上完成，**流程里没有 Python MCTS，也没有 CPU 推理**。
+训练由 `training/train_model.py` 在同一块 GPU 上完成，**流程里没有 Python MCTS，也没有 CPU 推理**。
 
 ---
 
@@ -31,7 +31,7 @@
 | 一层全宽价值扫描（gen1..K） | `--mode oneply` | GPU，每局面 729 次前向 |
 | MCTS 自对弈（gen K+1..） | `--mode selfplay --visits N` | GPU，每次模拟一次前向 |
 | 对局评估（换色） | `--mode match` | GPU |
-| 训练 | `training/train_resnet.py` | GPU（PyTorch，AMP） |
+| 训练 | `training/train_model.py` | GPU（PyTorch，AMP） |
 | 吞吐基准 | `--mode bench` | GPU |
 
 `--mode oneply` 的语义：把当前局面的**每个合法着法**都走一步，用价值网评估子局面，
@@ -224,5 +224,7 @@ python training/elo.py --report runs/probes/elo/matrix.json      # 从已存对�
 2. **komi 已定标（2026-11-22 srv1 实跑）**：用训练后的网络自对弈测颜色平衡，
    komi 0 时红胜 52.4%，komi −5 时红胜 10.9% ⇒ 公平 komi ≈ **−0.3**，默认已改为 −0.5。
    之前 "−4.5…−6" 的结论是用退化网络（b2c16，64 visits）标的，已作废。
-   注意价值头编码了 komi，换 komi 必须重训。详见 [SRV1_RUN.zh-CN.md](SRV1_RUN.zh-CN.md)。
-3. **ELO 未接**：现在只用 arena 胜率（≥0.55 晋升）。CPU 引擎的锦标赛留作离线分析。
+   注意价值头编码了 komi，换 komi 必须重训。详见 [SRV1_RUN.zh-CN.md](../reports/SRV1_RUN.zh-CN.md)。
+3. **ELO 未接（已过时）**：这是 2026-11-22 的状态；之后链条改为顺序训练 + ELO 标定，
+   旧的 arena 胜率晋升做法只留在历史记录里，见
+   [`training/README.md`](../../training/README.md) 的改进记录。

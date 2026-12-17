@@ -1,11 +1,12 @@
 # runs/ — 训练与评测的全部输出
 
-这个目录**不入库**（见 `.gitignore`）：里面是二进制权重、自对弈数据、日志和评测
+除本 README 外，这个目录**不入库**（见 `.gitignore`）：里面是二进制权重、自对弈数据、日志和评测
 结果，都可以由 `training/` 下的脚本重新生成。人写的说明在 `docs/`。
 
 ## 选模型看哪里
 
-- **权重**在 `runs/training/<run>/gen_XXX/models/`（每个 run 的 manifest 记着来历）。
+- **权重**在 `runs/training/<run>/gen_XXX/models/`（每个 run 的 `manifest.json` 或
+  `generations.jsonl` 记着来历）。
 - **强弱**看 `runs/leaderboard/leaderboard.md` 和 `matches_<visits>.csv`；榜单本身
   不存权重，先在榜单里选名字，再到 `runs/training/` 找同名文件。
 
@@ -42,13 +43,15 @@
 4. **`s`/`d` 是整条链的累计值**，不是"这次训练"的计数：接着
    `b4c32-s34760-d470705` 训出来的 gen0 是 `-s36776-`。历史文件已用
    `training/rename_models.py` 对齐，所以 `training/b4c32-blocking-20261123`
-   的第三代现在就叫 `b4c32-s42012-d595499.bin`。源码树没有 `models/`，发布副本由打包脚本
+   的第三代即 `b4c32-s42012-d595499.bin`。源码树没有 `models/`，发布副本由打包脚本
    放进界面包。
 
 5. **同一份权重只出现一次**：`runs/training/<run>/models/` 只留产出副本；发布时再由
    打包脚本复制进界面包的 `models/`。界面菜单按内容去重。
 
 ## 布局
+
+以下以示例说明目录结构（2026-11 快照）；完整的 run 列表以本地 `runs/training/` 为准。
 
 ```
 runs/
@@ -57,13 +60,13 @@ runs/
 │   ├── b4c32-blocking-20261123/    acon：A 进网络（v4）+ 热启动，4 代
 │   └── b6c96-nopass-20261124/      两小时试水：nopass，随机起步，5 代
 ├── nnue/                           shuyi_nnue 的产物，按类型分目录
-│   ├── models/                     导出的 SHUYINUE 模型（当前/测试默认引用的）
+│   ├── models/                     导出的 SHUYINUE 模型（测试/默认配置引用的）
 │   ├── checkpoints/                PyTorch 检查点
 │   ├── corpora/                    训练语料 .npz
 │   ├── shards/                     原始自对弈分片 .zst
 │   └── matches/                    对局原始 JSON
 ├── eval/                           按预算组织的两两对局原始结果（排行榜/报告的数据）
-├── leaderboard/                    当前榜单表、来源账本、历史榜与旧源数据
+├── leaderboard/                    榜单表、来源账本、历史榜与旧源数据
 ├── probes/                         一次性测量输出，纯记录，不参与训练
 │   ├── arena/                      横向对局矩阵（blocking / blocking512 / probe）
 │   ├── avalue/                     A 值标定（komi 扫描）
@@ -83,8 +86,8 @@ runs/
 ```
 
 跨实验的结论和终局见证不在 `runs/` 里：它们在仓库根目录的 [`conclusions/`](../conclusions/README.md)
-（`FINDINGS.md`、`SYNC.md`、`score_witnesses.txt`、`onnx_match/` 摘要）。`data/` 只剩
-`data/test_models/` 的两个回归测试夹具。
+（`FINDINGS.md`、`SYNC.md`、`score_witnesses.txt`、`onnx_match/` 摘要）。回归测试夹具有两个：
+仓库根 `fixtures/` 下的 `classic-v2.bin` 与 `blocking-v4.bin`。
 
 ## shuyi_nnue 产物
 
@@ -242,7 +245,7 @@ A 输入，会自己补偿。结论在 `docs/RULES.zh-CN.md` §4.4。
 `training/` 一行未动；其余目录按“结论 / 原始数据 / 临时产物”重新归类：
 
 - **结论迁到 `conclusions/`**：`FINDINGS.md`、`SYNC.md`、`data/score_witnesses.txt`，
-  以及 `onnx_match/*/summary.md` 手写报告。`data/` 现在只剩两个测试模型夹具。
+  以及 `onnx_match/*/summary.md` 手写报告。`data/` 当时只剩两个测试模型夹具（后来迁到仓库根 `fixtures/`）。
 - **删除的临时/过期目录**：`logs/`（旧运行日志）、`smoke/`（pipeline 冒烟）、
   `avalue/`（旧源码快照和 smoke）、`eval-stale/`（与 `eval/v512-20261201/` 重复）、
   `search_util/`（无元数据的一次性对局 CSV）、`diagnosis/`（旧服务器一次性脚本）。

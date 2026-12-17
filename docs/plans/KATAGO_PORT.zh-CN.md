@@ -1,7 +1,7 @@
 # 完全仿照 KataGo：移植计划
 
 > **2026-12-01 定位**：这套 vendored KataGo 训练栈**不是主线**。主线保持数弈自定义架构与
-> 自定义训练器（`training/train_resnet.py` + `models/*.bin`）；ONNX 只作为引擎侧的推理通道
+> 自定义训练器（`training/train_model.py` + `runs/training/`）；ONNX 只作为引擎侧的推理通道
 > （外部模型能在 engine 上用 CUDA EP 跑起来即可）。本文件的工作保留为可用实验与规格参考。
 
 2026-12-01。用户定的方向：**不要模仿那个外部 ONNX 模型**（它只是存在性证据），
@@ -167,7 +167,7 @@ KataGo 的训练数据质量一半来自搜索，这几条要一起搬（否则�
 - 论文：[Accelerating Self-Play Learning in Go](https://arxiv.org/abs/1902.10565)
 - 方法汇总：[docs/KataGoMethods.md](https://github.com/lightvector/KataGo/blob/master/docs/KataGoMethods.md)
 - 架构说明：[docs/NetworkArchitectures.md](https://github.com/lightvector/KataGo/blob/master/docs/NetworkArchitectures.md)
-- ONNX：`docs/ONNX_Model_Files.md`（v1.18+ 的 `dumponnx` 与 `.onnx` 直接加载）
+- ONNX：KataGo 上游的模型导出说明（v1.18+ 的 `dumponnx` 与 `.onnx` 直接加载）
 - 我们的差距清单：[KATAGO_TRAINING_GAP.zh-CN.md](../reports/KATAGO_TRAINING_GAP.zh-CN.md)、
   [NETWORK_ARCH_GAP.zh-CN.md](../reports/NETWORK_ARCH_GAP.zh-CN.md)
 - 外部模型只作参考解构，**不作模板**：[NUMERITH_ONNX_MODEL.zh-CN.md](../reports/NUMERITH_ONNX_MODEL.zh-CN.md)
@@ -229,7 +229,7 @@ checkpoint 里 `policy_head.conv2p.weight` 是 `(54, 32, 1, 1)` = 6 个 policy �
 **训练不再是瓶颈**：一代 3,774 局自对弈（约 19.6 万局面）在 3080 上要 77 分钟，训练 4 遍才
 3 分钟。窗口预算应该继续往"多产数据"倾斜。
 
-**当前阻塞**：租的服务器已经回收（`SHUYI_HOST` 连接失败：`Unable to connect to port 10912
+**2026-12-01 时的阻塞**：租的服务器已经回收（`SHUYI_HOST` 连接失败：`Unable to connect to port 10912
 on 223.109.239.36`）。本机只有 MX350（2 GB，compute 6.1，Triton 拒绝编译），跑不出"高性能"。
 需要一台新机器；准备好之后：
 
@@ -241,7 +241,7 @@ bash training/katago/bootstrap_server.sh
 PYTHONPATH=training/katago python -m numerith.run_loop     --shards runs/training/<run>/gen_00N/<shard>.dat     --workdir runs/training/<run>/katago     --batch-size 256 --samples-per-epoch <train_rows> --epochs 4
 ```
 
-仍未做：三个辅助价值档位与 ownership 目标（需要 selfplay 记录每手 MCTS 根值/分差，数据格式
+计划快照（后续进展见 `training/README.md` 的改进记录）：三个辅助价值档位与 ownership 目标（需要 selfplay 记录每手 MCTS 根值/分差，数据格式
 v5），以及引擎侧摄入 KataGo 契约的 ONNX（M3 的 C++ 半边）。
 
 ## 11. M3 已闭合：引擎直接吃 KataGo 契约的 ONNX（2026-12-01）
