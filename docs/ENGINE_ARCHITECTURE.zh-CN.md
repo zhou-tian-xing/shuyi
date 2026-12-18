@@ -148,8 +148,9 @@ edgePrior[]       NN 先验 / 均匀先验
     可选分数头输出终局 raw score；
   - 通道数/残差块数不是编译期常量：模型头记录 shape，C++ 运行时按头加载。
   - `SHUYINN5` 主干（版本 5–9）：NBT + 相对位置注意力；v6 改成均值池化，v7 加宽输出头，
-    v8 是 768/256 嵌套瓶颈 Transformer，v9 在 value 头增加搜索价值与误差预测头。37/40 输入
-    平面、24 维全局量、三分类 ownership；格式、层数和训练端入口见
+    v8 是 768/256 嵌套瓶颈 Transformer，v9 在 value 头增加搜索价值与误差预测头。常见
+    37/40 输入平面 + 24 维全局量；2026-12-17 起的绝对拥有版用 41 平面 + 25 维全局量
+    （特征版本 4），旧 42 平面广播模型仍可读。三分类 ownership、格式、层数和训练端入口见
     [MODELS.zh-CN.md](MODELS.zh-CN.md) 与 `engine/src/nn_v5.cpp`。
 - 仓库不再随附训练权重。测试夹具是 `fixtures/classic-v2.bin`（16×2 v2）和
   `fixtures/blocking-v4.bin`（随机初始化的阻挡规则 v4）；实际模型在 `runs/training/`，按

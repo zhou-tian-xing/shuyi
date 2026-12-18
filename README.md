@@ -198,7 +198,7 @@ HOURS=8 MODEL=<起始 .bin> RUN_NAME=<名字> bash training/run_session.sh
 - [`docs/README.md`](docs/README.md)：文档索引
 - [`docs/reports/`](docs/reports/)：历次运行报告
 - [`docs/reports/EVOLUTION.zh-CN.md`](docs/reports/EVOLUTION.zh-CN.md)：历代模型、搜索与结论的
-  时间线（截至 2026-12-17）
+  日期化演进日志
 
 ## 实现要点
 
@@ -210,6 +210,8 @@ HOURS=8 MODEL=<起始 .bin> RUN_NAME=<名字> bash training/run_session.sh
   解出一手就发布，再继续解剩余点里当前 AI 的一选，直到所有点解出；单次分析请求有时间/节点总预算，已证明点不再分配 MCTS 访问或求解节点，所有算力只给未证明点。访问预算用完后求解器仍按自己的节点/时间预算收尾并持续发布。
 - 网络：ResNet、`SHUYINN5` 的 nbt+注意力主干（含 nbt2 嵌套瓶颈）和嵌套瓶颈 Transformer
   （`b8c768nbt3tf`，`SHUYINN5` 版本 8；带搜索价值/误差头的 uncertainty 版为版本 9）都能读；
+  常见输入是 37/40 平面 + 24 维全局量，2026-12-17 起的
+  [绝对拥有版](docs/ABSOLUTE_OWNERSHIP.zh-CN.md)为 41 平面 + 25 维全局量（特征版本 4）；
   CPU 与 CUDA（im2col + cuBLAS，批量前向）
   双后端，`--check` 逐位对拍。
 - 界面：未解算的点按**访问量**排序；已解算的点按胜率插入所有点之间（精确点之间按目差排序，赢的精确点默认一选），但所有已证明的棋盘标记无条件显示，不按胜率或访问量隐藏。标记上的胜率就是搜索给出的胜率估计，已解算的用精确值显示目差；目差还没解出时不显示网络采样分，写 `--`。已证明点即使没有展开搜索树，也带求解器给出的后续走法，悬停可预览。

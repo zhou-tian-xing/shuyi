@@ -99,7 +99,7 @@ RUN_NAME=b6c96-nopass-20261125a bash training/run_session.sh
 
 从本地仓库运行 `python training/sync_server.py`，可用与 `check_server.py` 相同的 SSH 配置同步当前训练链。模型正式命名后即可同步权重和训练日志，评测发布后会同步代际记录、评测报告和 512 visits 榜。各架构使用对应的本地归档目录。新模型会校验 SHA-256，已有榜单记录冲突时会报错。用 `--run` 指定服务器上的其他训练目录，通用目录拉取仍可用 `pull.py`。
 
-`b8c768nbt3tf` 的主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer；普通模型用 SHUYINN5 版本 8，带搜索价值/误差头的 uncertainty 模型用版本 9。训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
+`b8c768nbt3tf` 的主干是 8 个 768→256→768 的外层残差块，每块含 3 层 Pre-RMSNorm / SwiGLU Transformer；普通模型用 SHUYINN5 版本 8，带搜索价值/误差头的 uncertainty 模型用版本 9。基础输入为 40 平面、24 维全局量，训练使用 `--arch nbtft --nested-tf --input-planes 40 --a-cond`。2026-12-17 起从 gen_004 增加[绝对拥有输入](../docs/ABSOLUTE_OWNERSHIP.zh-CN.md)：41 平面、25 维全局量（`SHUYINN5` 特征版本 4，训练时 `--input-planes 41`），旧 40 平面与 42 平面广播模型仍可读。新训练目录中将 `nested_tf_from` 设为 `gen_000`，并用 `MODEL` 指向 teacher。若完整 teacher 语料已放在 `gen_000/selfplay/shard_000.bin`，恢复脚本会直接冷启动训练，累计 `s/d` 以 teacher 为基准，随后切换为同架构热启动。
 
 同一条服务器训练链切换架构后，本地会按模型名前缀存入独立目录，沿用原运行后缀和世代编号。比如 `gen_029` 起的 `tf3-b15c512nbt2` 模型会进入 `runs/training/tf3-b15c512nbt2-nopass-20261208/`，该目录有自己的 `generations.jsonl`。已同步到旧目录的世代会在校验模型后迁移。跨架构的评测仍进入共用的 512 visits 榜。
 
@@ -298,7 +298,11 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 
 ## 6. 改进记录
 
-### 胜率回升复核与采样
+> 以下按日期倒序记录当时的测量与决策。条目里的“现在/当前/最新”均指该条日期；
+> 模型名、吞吐、局数和排名会随训练变化，实时榜单看
+> [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
+
+### 2026-12-18 · 胜率回升复核与采样
 
 在训练目录写入 `rebound_surprise_from` 启用，例如 `gen_007`。默认 `REBOUND_VISITS=512`，设为 0 可以关闭。进入「胜负已分」要求同一颜色连续 5 手的根胜率达到 95%。根值以红方视角比较，走子方视角只用于训练标签。
 
@@ -306,11 +310,9 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 
 精确求解成功的尾局样本继续每局面写一条。若完整求解给出的赢家与先前「胜负已分」判断不一致，或求得和棋，紧前一手已有的搜索样本也按同一上限增加一条。语料格式仍为 `SYSELF7`。`REBOUND` 日志记录候选、复核、确认、额外访问、额外样本和精确求解反例。复核前后对实际终局的绝对误差总和仅用于诊断，除以 `labeled_reviews` 可得平均误差。
 
-2026-12-17 起，嵌套 Transformer 从 gen004 增加[绝对拥有分布和全局差值](../docs/ABSOLUTE_OWNERSHIP.zh-CN.md)。gen004 沿用最近完整 checkpoint 和同一份自对弈语料，将输入权重与逐项验证结果保存到 `train_summary.json`。
+### 2026-12-17 · 绝对拥有输入（gen_004 起）
 
-> 本条起按日期倒序记录当时的测量与决策。条目里的“现在/当前/最新”均指该条日期；
-> 模型名、吞吐、局数和排名是会随训练前进的快照，实时榜单看
-> [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
+嵌套 Transformer 从 gen_004 增加[绝对拥有分布和全局差值](../docs/ABSOLUTE_OWNERSHIP.zh-CN.md)（41 平面、25 维全局量）。gen_004 沿用最近完整 checkpoint 和同一份自对弈语料，将输入权重与逐项验证结果保存到 `train_summary.json`。
 
 ### 2026-12-03 · 热启动会毁掉折叠的 BatchNorm（这一条让每代少涨约 100 ELO）
 

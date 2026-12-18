@@ -39,6 +39,10 @@ ONNX 模型走 `model/` 目录和 `numerith_onnx_engine.exe`，与 SHUYINN 权�
 | `b<blocks>c<channels>-s<steps>-d<samples>.bin` | ResNet | `SHUYINN2/3/4` | v2 为 19 平面、22 维全局量；v3 为 37 平面；v4 把 A 加进 24 维全局量 |
 | `tfA-bMcNnbt-s<steps>-d<samples>.bin`、`b8c768nbt3tf-...` | NBT/注意力、嵌套瓶颈 Transformer | `SHUYINN5`（版本见 `engine/src/nn_v5.cpp`） | 瓶颈卷积 + 相对位置注意力；`b8c768nbt3tf` 是 8×3 嵌套瓶颈 Transformer 主干 |
 
+输入布局：`SHUYINN5` 常见为 37/40 个 9×9 平面 + 24 维全局量；2026-12-17 起的
+[绝对拥有版](ABSOLUTE_OWNERSHIP.zh-CN.md)为 41 平面 + 25 维全局量（特征版本 4），
+同时兼容旧的 42 平面广播模型。
+
 两种主干的输出形状一致：
 
 - **策略**：81 格 × 9 个数字 = 729 个 logits；搜索只在合法着法上做掩码/归一化。

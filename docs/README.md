@@ -24,6 +24,7 @@
 | [A_VALUE_ANALYSIS.zh-CN.md](A_VALUE_ANALYSIS.zh-CN.md) | A值的平局可达性：`P ∈ [-73, 73]` 的证明与 147 个见证 |
 | [plans/PLAN_BLOCK_RULE.zh-CN.md](plans/PLAN_BLOCK_RULE.zh-CN.md) | 阻挡规则的设计、实测数据、A值标定结果 |
 | [MODELS.zh-CN.md](MODELS.zh-CN.md) | 模型的选型入口（`runs/training`、`runs/leaderboard`）与主线网络设计 |
+| [ABSOLUTE_OWNERSHIP.zh-CN.md](ABSOLUTE_OWNERSHIP.zh-CN.md) | 绝对拥有输入：判据、41 平面 + 25 全局量的编码、热启动与诊断 |
 
 ## 引擎
 
@@ -49,7 +50,7 @@
 | [reports/KATAGO_TRAINING_GAP.zh-CN.md](reports/KATAGO_TRAINING_GAP.zh-CN.md) | 训练方法 vs KataGo：八处缺失、我们自己的实测、待办清单 |
 | [reports/NETWORK_ARCH_GAP.zh-CN.md](reports/NETWORK_ARCH_GAP.zh-CN.md) | 网络架构 vs KataGo：逐层对照、五处缺陷、transformer/bottleneck 分阶段方案 |
 | [reports/ARCH_V5_SPEC.zh-CN.md](reports/ARCH_V5_SPEC.zh-CN.md) | v5 架构规格：4 nbt + 2 attention 256/128、价值出口 3 路池化、47 层、格式与引擎改动清单 |
-| [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md) | 历代模型、搜索策略与 A 值等结论的时间线，逐节链接实现与证据 |
+| [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md) | 按日期追加的模型、搜索与 A 值演进日志 |
 | [reports/LADDER_512.zh-CN.md](reports/LADDER_512.zh-CN.md) | 512 visits 阶梯：按不确定度分配局数、两表对比、断开图的坑 |
 | [reports/RUN_20261127A.zh-CN.md](reports/RUN_20261127A.zh-CN.md) | 修复后首轮 4 代：提升只在 512/1024 visits 显现，64 visits 几乎不动 |
 | [reports/SCALING_ANALYSIS.zh-CN.md](reports/SCALING_ANALYSIS.zh-CN.md) | 变慢归因：数据量–Elo 曲线、两轮对比、已修的三处训练缺陷、容量对照方案 |
@@ -60,9 +61,9 @@
 
 ## 历史运行报告
 
-> `reports/` 下的报告都是写入日期（或标题所标日期）的当时快照；其中的“当前/现在/最新/
-> 最强”只描述当时状态。跨时间的结论以 [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md)、
-> [MODELS.zh-CN.md](MODELS.zh-CN.md) 和当前榜单为准。
+> `reports/` 下的报告按写入日期（或标题所标日期）记录当时的观察；其中的“当前/现在/最新/
+> 最强”只描述当时。跨时间的结论以 [reports/EVOLUTION.zh-CN.md](reports/EVOLUTION.zh-CN.md)、
+> [MODELS.zh-CN.md](MODELS.zh-CN.md) 和 [runs/leaderboard](../runs/leaderboard/leaderboard.md) 为准。
 
 | 报告 | 是什么 |
 |---|---|
