@@ -5,6 +5,7 @@
 #include "shuyi/rules.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -110,7 +111,13 @@ struct Position {
     // when both sides pass in a row; under NoPass the moment the side to move
     // has no legal placement (there is no pass to fall back on).
     bool gameOver() const {
-        return stones_ >= kTotalMoves || passes_ >= 2 ||
+        // Only two passes in a row end a game.  passes_ counts every pass in the
+        // whole game (validate() and history replay need that total), so the
+        // history is what tells consecutive passes from non-consecutive ones.
+        const std::size_t count = history_.size();
+        const bool consecutivePasses =
+            count >= 2 && isPass(history_[count - 1]) && isPass(history_[count - 2]);
+        return stones_ >= kTotalMoves || consecutivePasses ||
                (!rulesetHasPass(ruleset_) && !hasPlacement());
     }
     // Can the side to move place anything?  Under the blocking rule it can be

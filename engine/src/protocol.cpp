@@ -337,6 +337,9 @@ void ProtocolSession::handle(const std::string& raw) try {
         if (!parseRuleset(lower(value), parsed)) {
             return respond(false, "usage: ruleset [classic|blocking|nopass]");
         }
+        // A running search holds a tree, a model and an evaluator built for the
+        // old rule set; join it before the engine that owns them is destroyed.
+        stopAndJoin();
         position_.setRuleset(parsed);
         // The tree, the model and the evaluator all belong to the old rule set.
         // Rather than silently searching a blocking game with a classic model,

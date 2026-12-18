@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
 
 using namespace shuyi;
@@ -32,6 +33,17 @@ void checkImpl(bool condition, const char* expression, int line) {
 bool hasMove(const std::vector<Move>& moves, int cell, int number) {
     return std::any_of(moves.begin(), moves.end(),
                        [&](Move m) { return m.cell == cell && m.number == number; });
+}
+
+Move parseMoveToken(const std::string& token) {
+    if (token == "pass") return Move(kPassCell, kPassNumber);
+    const std::size_t colon = token.find(':');
+    int cell = 0;
+    if (colon == std::string::npos || !parseSquare(token.substr(0, colon), cell)) {
+        CHECK(false);
+        return Move();
+    }
+    return Move(cell, std::stoi(token.substr(colon + 1)));
 }
 
 Position blockingStart() {
@@ -255,6 +267,55 @@ void testPassRoundTrip() {
     }
 }
 
+void testNonConsecutivePassesDoNotEnd() {
+    // A legal blocking position reached in 52 placements: Red is starved while
+    // Black still has one placement in hand.  Red passes, Black places d3:1, Red
+    // passes again.  The two Red passes are not consecutive, so the game is not
+    // over yet; Black's forced pass right after them is the second consecutive
+    // pass and does end it.
+    const std::string line =
+        "f6:5 c2:8 g4:3 e2:7 i4:3 e7:5 a4:4 f1:2 g2:2 c4:9 a6:9 h4:5 g3:8 a1:5 "
+        "d6:8 i1:6 b3:5 i6:6 h2:5 g1:3 f8:7 e4:3 b1:6 c7:8 b5:3 e3:7 i9:4 h7:8 "
+        "g8:1 c9:6 i3:2 e5:7 a2:6 h9:9 a3:8 c3:9 a9:4 d8:3 a5:6 d4:4 g6:7 c8:4 "
+        "d5:9 i5:4 f9:9 b8:2 e9:1 i7:2 e8:7 b7:1 d1:2 h5:1";
+    Position position = blockingStart();
+    std::istringstream input(line);
+    std::string token;
+    while (input >> token) {
+        CHECK(position.play(parseMoveToken(token)));
+        CHECK(position.validate());
+    }
+    CHECK(position.stones() == 52);
+    CHECK(position.sideToMove() == Player::Red);
+    CHECK(position.mustPass());
+    CHECK(!position.gameOver());
+
+    CHECK(position.pass());
+    CHECK(position.passes() == 1);
+    CHECK(!position.gameOver());
+    CHECK(position.sideToMove() == Player::Black);
+    int d3 = 0;
+    CHECK(parseSquare("d3", d3));
+    CHECK(position.play(Move(d3, 1)));
+    CHECK(position.sideToMove() == Player::Red);
+    CHECK(position.mustPass());
+    CHECK(!position.gameOver());
+    CHECK(position.pass());
+    CHECK(position.passes() == 2);
+    // The bug: this used to report game over because passes_ was already 2.
+    CHECK(!position.gameOver());
+    CHECK(position.stones() == 53);
+    CHECK(position.sideToMove() == Player::Black);
+    // Black has used its last stone, so its forced pass makes two in a row.
+    CHECK(position.mustPass());
+    const auto moves = position.searchMoves();
+    CHECK(moves.size() == 1 && isPass(moves[0]));
+    CHECK(position.play(moves[0]));
+    CHECK(position.passes() == 3);
+    CHECK(position.gameOver());
+    CHECK(position.validate());
+}
+
 
 void testVisitAbbreviations() {
     // The mark shows at most four characters, so 1.2k / 12k / 120k / 1.2M.
@@ -390,6 +451,7 @@ int runRulesTests() {
     testNoPassEndsWhenStarved();
     testNoPassPlacementMatchesBlocking();
     testPassRoundTrip();
+    testNonConsecutivePassesDoNotEnd();
     testRulesetNames();
     testVisitAbbreviations();
     testScoreFormatting();

@@ -2706,7 +2706,11 @@ private:
     // cached map belongs to and `ownershipVisits_` the number of visits the tree
     // had when it was computed: the map is a search result, so a cache that
     // outlived new visits would be the old fixed answer again.
-    bool reportOwnership_ = false;
+    // The protocol thread may flip the display switch while the search thread is
+    // publishing, so it is atomic like hovered_ below.  The map and its cache key
+    // stay search-thread state: report/snapshot only touch them after the worker
+    // has been joined.
+    std::atomic<bool> reportOwnership_{false};
     // The move under the front end's pointer, packed into one atomic: the protocol
     // thread writes it, the search thread reads it while it publishes, and nothing
     // waits for anything.
@@ -2717,7 +2721,7 @@ private:
     }
     std::atomic<std::uint32_t> hovered_{kNoHover};
     mutable std::array<float, kCells> ownershipMap_{};
-    mutable bool ownershipValid_ = false;
+    mutable std::atomic<bool> ownershipValid_{false};
     mutable std::uint64_t ownershipKey_ = 0;
     mutable std::uint32_t ownershipVisits_ = 0;
 

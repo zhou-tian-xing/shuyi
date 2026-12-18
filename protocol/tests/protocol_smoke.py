@@ -141,6 +141,32 @@ def main(argv):
         reply = engine.command("bench 64")
         check(reply.ok and "visits_per_second=" in reply.text, f"bench: {reply.text}")
 
+        # A search may still be running when the rule set changes (the rule set
+        # can only change before the first stone).  The engine must join the
+        # worker before rebuilding the engine, not free the engine underneath it.
+        check(engine.command("clear_board").ok, "clear_board before ruleset test")
+        check(engine.command("set_engine mcts").ok, "model-free engine for ruleset test")
+        running = engine.send("analyze red 0 interval 20")
+        time.sleep(0.2)
+        reply = engine.command("ruleset nopass")
+        check(reply.ok, f"ruleset during search: {reply}")
+        stopped = engine.wait_reply(running, timeout=10)
+        check(stopped.text.startswith("stopped"), f"ruleset must stop the search: {stopped}")
+        check(engine.command("capabilities").ok, "engine must survive a rule-set change")
+
+        # Ownership is a display switch that the UI flips during a running
+        # search.  It must not disturb the search or the stream.
+        check(engine.command("clear_board").ok, "clear_board before ownership test")
+        check(engine.command("set_engine mcts").ok, "model-free engine for ownership test")
+        running = engine.send("analyze red 0 interval 20")
+        time.sleep(0.2)
+        for value in (0, 1, 0, 1):
+            reply = engine.command(f"set_ownership {value}")
+            check(reply.ok, f"set_ownership {value} during search: {reply}")
+        check(engine.command("stop").ok, "stop after ownership toggles")
+        stopped = engine.wait_reply(running, timeout=10)
+        check(stopped.text.startswith("stopped"), f"ownership toggles must not end the search: {stopped}")
+
         print("protocol smoke passed")
     return 0
 
