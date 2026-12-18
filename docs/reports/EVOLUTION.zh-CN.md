@@ -372,15 +372,29 @@
   checkpoint 时保留逐格分布通道，丢弃广播差值卷积核，并将全局投影的新增列补零；
   `train_summary.json` 记录逐项置零验证。实现开销：每局面特征
   微基准低于 1 微秒；MX350、批量 512 下 40/42 平面约 108/107 局面/秒。
-  界面在分析中开启当前或预测 ownership 时，用格边内侧的红、黑短斜线标出绝对拥有，
-  底色仍表示当前控制或模型预测。
   证据：[`ABSOLUTE_OWNERSHIP.zh-CN.md`](../ABSOLUTE_OWNERSHIP.zh-CN.md)、
   [`training/README.md`](../../training/README.md) §3.5、
-  [`training/arch_nbtft.py`](../../training/arch_nbtft.py)、
-  [`../../ui/src/ui_win32.cpp`](../../ui/src/ui_win32.cpp)。
+  [`training/arch_nbtft.py`](../../training/arch_nbtft.py)。
 
 ## 2026-12-18
 
+- **判为“胜负已分”后发生逆转时的自对弈语料补采**：两档搜索使用
+  `--full-visits` 时，旧的“已分”逻辑一旦置位就不再撤销，后续满算比例降到 5%、
+  其余手只做 50 visits 快算且不写语料；盘面真的翻转时，最需要训练的回升段反而
+  得不到满算目标。现在按红方视角要求同一领先方连续 5 手根胜率达到 95% 才进入
+  “已分”（旧逻辑只看走子方的 `|v-0.5|`，不能保证连续几手是同一方领先）；
+  原领先方胜率回落到 90% 或以下即触发复核，先补到复核预算
+  （`REBOUND_VISITS=512`）与正常满算预算的较大值，每条主线或分支最多两次需要
+  额外搜索的复核。复核后原领先方胜率仍未回到 90% 以上则确认，退出“已分”，
+  当前局面写入复核后的足额搜索目标，紧前一手已有的满算样本再追加一条，每条路径
+  最多增加 4 条；未保存的上一手快算目标不补写，短期 value 取复核后的根胜率。
+  精确求解给出的赢家与“已分”判断不一致或结果为和棋时，也按同一上限给紧前一手
+  补记。语料仍为 `SYSELF7`；`REBOUND` 日志记录候选、复核、确认、额外访问/样本
+  和精确求解反例。训练目录写入 `rebound_surprise_from` 后启用，`REBOUND_VISITS=0`
+  可关闭。证据：
+  [`../../training/README.md`](../../training/README.md) 的 2026-12-18 记录、
+  [`../../tools/selfplay/selfplay_gpu.cpp`](../../tools/selfplay/selfplay_gpu.cpp)、
+  [`../../training/oneway_step.sh`](../../training/oneway_step.sh)。
 - **b8 绝对拥有链的两代**：gen_004（`...-absolute-ownership-s1399387-d29802233`）对
   gen_003 为 0.5575、+40.1；gen_005（`...-s1415051-d30328966`）对 gen_004 为
   0.5075、+5.2。两代均为 6000 局 × 256 visits、16 epochs，训练行数 525,962 /
@@ -394,6 +408,10 @@
   证据：[`../../training/oneway_step.sh`](../../training/oneway_step.sh)、
   [`../../runs/training/b8c768nbt3tf-nopass-20261215/`](../../runs/training/b8c768nbt3tf-nopass-20261215/)、
   [`../../runs/training/b8c768nbt3tf-uncertainty-nopass-20261215/`](../../runs/training/b8c768nbt3tf-uncertainty-nopass-20261215/)。
+- **自对弈续跑**：`training/continue_selfplay.py` 从已完成的 `SYSELF7` 分块继续，
+  校验 game ID 后合并为完整分片；`oneway_step.sh` 在存在 `selfplay/continue` 标记时
+  使用它。证据：[`../../training/continue_selfplay.py`](../../training/continue_selfplay.py)、
+  [`../../training/README.md`](../../training/README.md) 的 2026-12-18 记录。
 - **关闭旧的阻塞式证明器**：`search.proof_top_moves` 设为 0；旧配置的 5 手/3M 节点/
   每次 1 s 会在剩余 8 手时阻塞 info 流约 1.46 s、剩余 7 手约 1.31 s，关闭后同局面
   最大 info 间隔约 59/56 ms；旧路径还会改变最佳着法（实测 i7:8→f3:8）。证明器 API 保留
@@ -403,18 +421,3 @@
   `endgame.time_ms`/`endgame.nodes` 的预算分片收尾并持续发布，直到解出或预算用完；
   已证明根的目差只能来自精确求解，不能把网络采样分标成精确值。新增 16-visit 上限、
   7 手局面的回归测试。证据：[`ENGINE_ARCHITECTURE.zh-CN.md`](../ENGINE_ARCHITECTURE.zh-CN.md) §3。
-- **已证明点不再浪费或隐藏**：已证明候选人从 `chooseChild`、探索质量、根展宽名额和
-  精确求解目标中剔除；未展开子树的已证明点通过 `solveEndgameLine` 生成后续，写入
-  `cells[].pv` 并可悬停预览；棋盘上所有证明点无条件显示。证据：
-  [`ENGINE_ARCHITECTURE.zh-CN.md`](../ENGINE_ARCHITECTURE.zh-CN.md) §5、
-  [`../../ui/README.md`](../../ui/README.md)。
-- **自对弈胜率回升复核**：在训练目录写 `rebound_surprise_from` 启用，默认
-  `REBOUND_VISITS=512`；同一颜色连续 5 手根胜率达到 95% 进入“胜负已分”，原领先方
-  降到 90% 或以下时复核并补算，确认回升后重新满算并给当前/紧前一手增加样本；
-  精确求解与“已定”判断不一致时也复核。语料仍为 `SYSELF7`。证据：
-  [`../../training/README.md`](../../training/README.md) 的 2026-12-18 记录、
-  [`../../tools/selfplay/selfplay_gpu.cpp`](../../tools/selfplay/selfplay_gpu.cpp)。
-- **自对弈续跑**：`training/continue_selfplay.py` 从已完成的 `SYSELF7` 分块继续，
-  校验 game ID 后合并为完整分片；`oneway_step.sh` 在存在 `selfplay/continue` 标记时
-  使用它。证据：[`../../training/continue_selfplay.py`](../../training/continue_selfplay.py)、
-  [`../../training/README.md`](../../training/README.md) 的 2026-12-18 记录。
