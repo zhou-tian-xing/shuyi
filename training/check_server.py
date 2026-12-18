@@ -54,6 +54,7 @@ elif [ -n "$current" ]; then
         if [ -s "$path" ]; then
             printf '\n%s/%s\n' "$current" "$name"
             tail -2 "$path" | cut -c1-280
+            if [ "$name" = selfplay.log ]; then grep '^REBOUND ' "$path" | tail -1; fi
         elif [ "$name" = selfplay.log ] && [ "$latest" = "$current self-play begins" ]; then
             printf '\n%s/%s\n' "$current" "$name"
             printf '自对弈已启动，等待首批对局完成后输出局数。\n'

@@ -312,14 +312,14 @@ struct Options {
     // 目标变宽，不是生产配置。
     bool noReuse = false;
     bool refreshReusedRoot = false;
-    // 胜负已分之后降档：连续 `decided-window` 手的胜率都偏在一端
-    //（|v-0.5| > 0.5-decided-winrate）就算分出胜负，此后满算比例降到
+    // 胜负已分之后降档：同一方连续 `decided-window` 手的胜率达到阈值，此后满算比例降到
     // `decided-full-prob`，快算预算降到 `decided-visits`。一盘棋的后半段往往早就
     // 没有信息量，继续给它 512 次访问是纯烧显卡。
     int decidedWindow = 5;
     double decidedWinRate = 0.05;
     double decidedFullProb = 0.05;
     int decidedVisits = 50;
+    int reboundVisits = 0;  // Minimum root visits for a rebound review; zero disables it.
     // 很小概率走一手"非常规分支"（不选访问最多的那一手），并让下一个局面强制满算，
     // 好让少见分支也能产出目标，而不是所有对局都沿着同一条主变。
     double oddProb = 0.025;
@@ -402,7 +402,8 @@ void usage() {
         << "                       visits and is written; otherwise it gets only the fast\n"
         << "                       budget and is NOT written (full-visits 0 = off, old mode)\n"
         << "  --decided-window K / --decided-winrate F / --decided-full-prob P / --decided-visits N\n"
-        << "                       once |P(win)-0.5| > 0.5-F for K plies, lower both tiers\n"
+        << "                       lower both tiers after one side has win rate >= 1-F for K plies\n"
+        << "  --rebound-visits N   review a 10%-90% rebound at N or full-budget visits, whichever is higher\n"
         << "  --odd-prob P         chance of playing a non-best root move and forcing a\n"
         << "                       full search on the position it leads to (two-tier only)\n"
         << "  --branch-prob P      fork an independent non-best continuation per main-line move\n"
@@ -516,6 +517,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.decidedFullProb = std::clamp(std::stod(next("--decided-full-prob")), 0.0, 1.0);
         } else if (arg == "--decided-visits") {
             o.decidedVisits = std::max(1, std::stoi(next("--decided-visits")));
+        } else if (arg == "--rebound-visits") {
+            o.reboundVisits = std::max(0, std::stoi(next("--rebound-visits")));
         } else if (arg == "--odd-prob") {
             o.oddProb = std::clamp(std::stod(next("--odd-prob")), 0.0, 1.0);
         } else if (arg == "--branch-prob") {
@@ -627,8 +630,8 @@ bool parse(int argc, char** argv, Options& o) {
         std::cerr << "--refresh-reused-root requires self-play with tree reuse\n";
         return false;
     }
-    if ((o.branchProb > 0.0 || o.exactEndgamePlies > 0) && o.mode != "selfplay") {
-        std::cerr << "side branches and exact endgame targets require --mode selfplay\n";
+    if ((o.branchProb > 0.0 || o.exactEndgamePlies > 0 || o.reboundVisits > 0) && o.mode != "selfplay") {
+        std::cerr << "side branches, exact endgame targets and rebound reviews require --mode selfplay\n";
         return false;
     }
     return true;
@@ -996,6 +999,8 @@ struct Sample {
     // the row is written, never what it says.
     float surprise = 0.0f;
     bool exact = false;  // In-memory only; exact rows are always written once.
+    bool rebound = false;
+    float valueBeforeReview = -1.0f;  // In-memory diagnostic for a reviewed root.
 };
 
 std::int8_t clampScoreByte(int score) {
@@ -1190,11 +1195,13 @@ struct Search {
     std::vector<std::array<float, 4>> dbg;
     bool budgetFull = false; // 本步是否满算（只有满算的局面写进语料）
     bool forceFull = false;  // 上一步走了非常规分支，本步强制满算
-    // 最近几手的 |根胜率-0.5|，用来判"胜负已分"。
-    double recent[16] = {};
-    int recentCount = 0;
-    int recentNext = 0;
+    int leadingSide = 0;  // +1 Red, -1 Black, 0 neither.
+    int leadingStreak = 0;
     bool decided = false;
+    int paidReboundReviews = 0;
+    float valueBeforeReview = -1.0f;
+    bool confirmedRebound = false;
+    int reboundRows = 0;
 };
 
 struct Scratch {
@@ -1530,6 +1537,58 @@ void tick(Evaluator& evaluator, std::vector<Search>& games, const std::vector<in
     }
 }
 
+double meanRootValue(const Tree& tree) {
+    double sum = 0.0;
+    double weight = 0.0;
+    const int end = tree.firstEdge[0] + tree.edgeCount[0];
+    for (int e = tree.firstEdge[0]; e < end; ++e) {
+        sum += tree.edges[e].value;
+        weight += tree.edges[e].weight;
+    }
+    return weight > 0 ? std::clamp(sum / weight, 0.0, 1.0) : 0.5;
+}
+
+double redWinRate(double moverValue, int mover) {
+    return mover == 0 ? moverValue : 1.0 - moverValue;
+}
+
+void trackDecided(Search& game, const Options& o, double redValue) {
+    if (game.decided) return;
+    const int side = redValue >= 1.0 - o.decidedWinRate ? 1 :
+                     redValue <= o.decidedWinRate ? -1 : 0;
+    game.leadingStreak = side == 0 ? 0 : side == game.leadingSide ? game.leadingStreak + 1 : 1;
+    game.leadingSide = side;
+    game.decided = game.leadingStreak >= o.decidedWindow;
+}
+
+bool reboundCandidate(const Search& game, double redValue) {
+    // A direct reversal also leaves the original winner's >=90% region.
+    return game.decided && (game.leadingSide > 0 ? redValue <= 0.90 : redValue >= 0.10);
+}
+
+void markReboundRow(Search& game, Sample& row) {
+    constexpr int maxReboundRows = 4;
+    if (!row.exact && !row.rebound && game.reboundRows < maxReboundRows) {
+        row.rebound = true;
+        ++game.reboundRows;
+    }
+}
+
+void markPreviousReboundRow(Search& game, int ply) {
+    if (!game.samples.empty() && game.samples.back().ply + 1 == ply) {
+        markReboundRow(game, game.samples.back());
+    }
+}
+
+bool confirmRebound(Search& game, double moverValue) {
+    if (!reboundCandidate(game, redWinRate(moverValue, game.tree.nodes[0].side))) return false;
+    game.decided = false;
+    game.leadingSide = 0;
+    game.leadingStreak = 0;
+    game.confirmedRebound = true;
+    return true;
+}
+
 // Store the cumulative root policy, pick a move, and promote its subtree when enabled.
 bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperature,
              std::mt19937_64* branchRng = nullptr, Search* branch = nullptr) {
@@ -1550,33 +1609,8 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
     }
     if (bestEdge < 0 || total <= 0.0) return false;
 
-    // 根的胜率（走子方视角）。满算时写进目标；任何预算下都用来判"胜负已分"。
-    // 这里用累计访问加权（继承来的评估也是同一个根的子节点评估，仍然是有效的证据）。
-    double valueSum = 0.0;
-    double valueWeight = 0.0;
-    for (int e = begin; e < end; ++e) {
-        valueSum += tree.edges[e].value;
-        valueWeight += tree.edges[e].weight;
-    }
-    const double rootValue = valueWeight > 0 ? std::clamp(valueSum / valueWeight, 0.0, 1.0) : 0.5;
-
-    // 胜负已分：连续 decided-window 手的胜率都偏在一端就算完了。用"离五五开有多远"
-    // 而不是"谁在赢"，是因为走子方每手交替，同一个已定的局面在两边看都是偏离 0.5。
-    g.recent[g.recentNext] = std::fabs(rootValue - 0.5);
-    g.recentNext = (g.recentNext + 1) % 16;
-    if (g.recentCount < 16) ++g.recentCount;
-    if (!g.decided && g.recentCount >= o.decidedWindow) {
-        bool all = true;
-        for (int i = 0; i < o.decidedWindow; ++i) {
-            int idx = (g.recentNext - 1 - i) % 16;
-            if (idx < 0) idx += 16;
-            if (g.recent[idx] < 0.5 - o.decidedWinRate) {
-                all = false;
-                break;
-            }
-        }
-        if (all) g.decided = true;
-    }
+    const double rootValue = meanRootValue(tree);
+    if (o.mode == "selfplay") trackDecided(g, o, redWinRate(rootValue, root.side));
 
     // A forced pass has no policy entry, so it is not a training position.
     const bool passOnly = end - begin == 1 && isPass(tree.move[begin]);
@@ -1602,6 +1636,11 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
             surprise += target * static_cast<double>(std::log(target / prior));
         }
         out.surprise = static_cast<float>(surprise < 0.0 ? 0.0 : surprise);
+        if (g.confirmedRebound) {
+            out.valueBeforeReview = g.valueBeforeReview;
+            markReboundRow(g, out);
+            markPreviousReboundRow(g, root.ply);
+        }
         g.samples.push_back(out);
         int touched = 0;
         for (int e = begin; e < end; ++e) {
@@ -1660,6 +1699,9 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
             if (applyMove(next, alternative, o.ruleset)) {
                 branch->tree.reset(next);
                 branch->rng.seed((*branchRng)());
+                branch->decided = g.decided;
+                branch->leadingSide = g.leadingSide;
+                branch->leadingStreak = g.leadingStreak;
                 if (o.exactEndgamePlies > 0) {
                     branch->history = g.history;
                     branch->history.push_back(alternative);
@@ -1827,6 +1869,30 @@ int runRandom(const Options& o) {
 
 // One CUDA batch's worth of games, start to finish.  Self-contained: it owns its
 // trees and its RNG (seeded by game index), so several of these can run at once.
+struct ReboundStats {
+    long long candidates = 0;
+    long long reviews = 0;
+    long long confirmed = 0;
+    long long extraVisits = 0;
+    long long extraRows = 0;
+    long long exactDisagreements = 0;
+    long long labeledReviews = 0;
+    double beforeError = 0.0;
+    double afterError = 0.0;
+
+    void add(const ReboundStats& other) {
+        candidates += other.candidates;
+        reviews += other.reviews;
+        confirmed += other.confirmed;
+        extraVisits += other.extraVisits;
+        extraRows += other.extraRows;
+        exactDisagreements += other.exactDisagreements;
+        labeledReviews += other.labeledReviews;
+        beforeError += other.beforeError;
+        afterError += other.afterError;
+    }
+};
+
 struct ChunkResult {
     std::vector<Sample> samples;
     std::vector<std::array<float, 4>> dbg;
@@ -1847,6 +1913,7 @@ struct ChunkResult {
     long long exactRows = 0;
     long long exactNodes = 0;
     double exactSeconds = 0.0;
+    ReboundStats rebound;
 };
 
 bool finishExactTail(Search& game, const Options& o, ChunkResult& stats) {
@@ -1887,6 +1954,15 @@ bool finishExactTail(Search& game, const Options& o, ChunkResult& stats) {
         if (!position.play(solved.best)) return false;
     }
     if (!position.gameOver()) return false;
+    // A completed minimax tail can refute the predicted winner without a NN
+    // check. Keep the exact rows once, and revisit the preceding search row.
+    if (o.reboundVisits > 0 && game.decided) {
+        const double score = position.finalScore(o.komi);
+        if (reboundCandidate(game, score > 0 ? 1.0 : score < 0 ? 0.0 : 0.5)) {
+            ++stats.rebound.exactDisagreements;
+            markPreviousReboundRow(game, root.ply);
+        }
+    }
     game.tree.reset(nodeFromPosition(position));
     game.samples.insert(game.samples.end(), tail.begin(), tail.end());
     ++stats.exactTails;
@@ -1945,9 +2021,78 @@ double rootVisits(const Search& s) {
     return sum;
 }
 
+void reviewRebounds(Evaluator& evaluator, std::vector<Search>& games, const std::vector<int>& active,
+                    std::vector<int>& pending, std::vector<int>& live, Scratch& scratch,
+                    const Options& o, ChunkResult& out) {
+    pending.clear();
+    const int cap = std::max({o.reboundVisits, o.visits, o.fullVisits});
+    constexpr int maxPaidReviews = 2;
+    for (int index : active) {
+        Search& game = games[index];
+        game.confirmedRebound = false;
+        if (!game.decided) continue;
+        const int have = static_cast<int>(rootVisits(game));
+        if (have <= 0) continue;
+        const double value = meanRootValue(game.tree);
+        if (!reboundCandidate(game, redWinRate(value, game.tree.nodes[0].side))) continue;
+        ++out.rebound.candidates;
+        game.budget = std::max(0, cap - have);
+        if (game.budget > 0 && game.paidReboundReviews >= maxPaidReviews) continue;
+        if (game.budget > 0) ++game.paidReboundReviews;
+        game.ticksDone = 0;
+        game.valueBeforeReview = static_cast<float>(value);
+        pending.push_back(index);
+        ++out.rebound.reviews;
+    }
+    while (true) {
+        live.clear();
+        for (int index : pending) {
+            if (games[index].ticksDone < games[index].budget) live.push_back(index);
+        }
+        if (live.empty()) break;
+        tick(evaluator, games, live, scratch, o, o.stats ? &out.timing : nullptr);
+        out.rebound.extraVisits += static_cast<long long>(live.size());
+        for (int index : live) ++games[index].ticksDone;
+    }
+    for (int index : pending) {
+        Search& game = games[index];
+        if (confirmRebound(game, meanRootValue(game.tree))) {
+            game.budgetFull = true;
+            ++out.rebound.confirmed;
+        }
+    }
+}
+
 int runSearchCheck() {
     Options o;
     o.ruleset = g_ruleset = Ruleset::NoPass;
+    Search rebound;
+    rebound.tree.reset(makeStart());
+    for (int i = 0; i < o.decidedWindow * 2; ++i) {
+        trackDecided(rebound, o, i % 2 == 0 ? 0.97 : 0.03);
+        if (rebound.decided) return 1;
+    }
+    for (int i = 0; i < o.decidedWindow; ++i) {
+        // Alternating mover estimates of the same leading colour count together.
+        trackDecided(rebound, o, redWinRate(i % 2 == 0 ? 0.98 : 0.02, i % 2));
+    }
+    if (!rebound.decided || rebound.leadingSide != 1 || !reboundCandidate(rebound, 0.9) ||
+        !reboundCandidate(rebound, 0.01) || confirmRebound(rebound, 0.92) ||
+        !rebound.decided || !confirmRebound(rebound, 0.85) || rebound.decided ||
+        rebound.leadingStreak != 0) return 1;
+    for (int i = 0; i < o.decidedWindow; ++i) trackDecided(rebound, o, 0.02);
+    if (!reboundCandidate(rebound, 0.10) || reboundCandidate(rebound, 0.09)) return 1;
+    rebound.samples.emplace_back();
+    rebound.samples.back().ply = 4;
+    markPreviousReboundRow(rebound, 6);  // A missing preceding full-search row must stay missing.
+    if (rebound.samples.back().rebound) return 1;
+    markPreviousReboundRow(rebound, 5);
+    for (int i = 0; i < 5; ++i) {
+        rebound.samples.emplace_back();
+        markReboundRow(rebound, rebound.samples.back());
+    }
+    if (!rebound.samples.front().rebound || rebound.reboundRows != 4 ||
+        rebound.samples.back().rebound) return 1;
     if (totalMarginFromMover(4.0, 0, 0.5) != 4.5 ||
         totalMarginFromMover(4.0, 1, 0.5) != 3.5 ||
         totalMarginFromMover(-4.0, 0, -0.5) != -4.5 ||
@@ -2038,7 +2183,19 @@ int runSearchCheck() {
         if (!sample.exact || sample.value != sample.rootValue ||
             std::abs(std::accumulate(sample.policy.begin(), sample.policy.end(), 0.0) - 1.0) > 1e-6) return 1;
     }
-    std::puts("searchcheck: promotion, branch labels, and exact-tail targets passed");
+    Search exactRebound;
+    exactRebound.tree.reset(nodeFromPosition(late));
+    exactRebound.history = late.history();
+    exactRebound.decided = true;
+    const double finalRed = tail.tree.nodes[0].raw + o.komi;
+    exactRebound.leadingSide = finalRed > 0 ? -1 : 1;
+    exactRebound.samples.emplace_back();
+    exactRebound.samples.back().ply = static_cast<std::uint8_t>(late.ply() - 1);
+    o.reboundVisits = 512;
+    if (!finishExactTail(exactRebound, o, stats) || stats.rebound.exactDisagreements != 1 ||
+        !exactRebound.samples.front().rebound || !exactRebound.samples.back().exact ||
+        exactRebound.samples.back().rebound) return 1;
+    std::puts("searchcheck: promotion, branch labels, rebound state and exact-tail targets passed");
     return 0;
 }
 
@@ -2053,6 +2210,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                      o.seed + 7919ULL * static_cast<std::uint64_t>(start + g));
     }
     std::vector<int> live;
+    std::vector<int> reviews;
     for (int moveNo = 0; moveNo < kMaxPlies + 4; ++moveNo) {
         active.clear();
         for (int g = 0; g < static_cast<int>(games.size()); ++g) {
@@ -2110,6 +2268,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 for (int g : live) ++games[static_cast<std::size_t>(g)].ticksDone;
             }
         }
+        if (o.reboundVisits > 0) reviewRebounds(evaluator, games, active, reviews, live, scratch, o, out);
         if (o.depthStats) {
             for (int g : active) {
                 accumulateDepth(games[static_cast<std::size_t>(g)].tree, out);
@@ -2145,6 +2304,17 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
         // Keep a branch and its opening in the same training/validation split.
         labelOutcome(game, o.komi, static_cast<std::uint32_t>(start + (g < count ? g : game.branchFrom)));
         auto& gameSamples = game.samples;
+        for (const Sample& sample : gameSamples) {
+            if (sample.rebound) {
+                out.samples.push_back(sample);
+                ++out.rebound.extraRows;
+            }
+            if (sample.valueBeforeReview >= 0.0f) {
+                ++out.rebound.labeledReviews;
+                out.rebound.beforeError += std::fabs(sample.valueBeforeReview - sample.value);
+                out.rebound.afterError += std::fabs(sample.rootValue - sample.value);
+            }
+        }
         if (g >= count) {
             out.branchRows += static_cast<long long>(gameSamples.size());
             out.samples.insert(out.samples.end(), gameSamples.begin(), gameSamples.end());
@@ -2170,6 +2340,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 const double share = sample.surprise / surpriseSum;
                 weight = (1.0 - o.surpriseWeight) + o.surpriseWeight * share * n;
             }
+            if (sample.rebound) weight = std::max(1.0, weight);
             if (weight > o.surpriseCap) weight = o.surpriseCap;
             const int whole = static_cast<int>(weight);
             for (int copy = 0; copy < whole; ++copy) out.samples.push_back(sample);
@@ -2206,6 +2377,7 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     long long exactRows = 0;
     long long exactNodes = 0;
     double exactSeconds = 0.0;
+    ReboundStats rebound;
 
     // A "batch" is one CUDA call's worth of games.  `--groups` runs several of
     // them at once, each on its own thread with its own model instance and
@@ -2334,6 +2506,7 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         exactRows += r.exactRows;
         exactNodes += r.exactNodes;
         exactSeconds += r.exactSeconds;
+        rebound.add(r.rebound);
     }
 
     const double seconds =
@@ -2383,6 +2556,14 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         std::printf("SELFPLAY_EXTRAS branches=%d branch_rows=%lld exact_tails=%d exact_rows=%lld "
                     "exact_fallbacks=%d exact_nodes=%lld exact_worker_seconds=%.3f\n",
                     branches, branchRows, exactTails, exactRows, exactFallbacks, exactNodes, exactSeconds);
+    }
+    if (o.reboundVisits > 0) {
+        std::printf("REBOUND candidates=%lld reviews=%lld confirmed=%lld extra_visits=%lld "
+                    "extra_rows=%lld exact_disagreements=%lld labeled_reviews=%lld "
+                    "outcome_abs_error_before_sum=%.6f outcome_abs_error_after_sum=%.6f\n",
+                    rebound.candidates, rebound.reviews, rebound.confirmed, rebound.extraVisits,
+                    rebound.extraRows, rebound.exactDisagreements, rebound.labeledReviews,
+                    rebound.beforeError, rebound.afterError);
     }
     reportTargets(all, o.ruleset);
     // 诊断（`SHUYI_DBG_SAMPLES=1`）：语料行的目标里有多少访问是"继承来的"。

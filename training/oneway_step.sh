@@ -157,6 +157,13 @@ if [[ -s "$RUN/selfplay_extras_from" ]]; then
         selfplay_args+=(--branch-prob 0.025 --exact-endgame-plies 5 --exact-endgame-nodes 4096)
     fi
 fi
+if [[ -s "$RUN/rebound_surprise_from" ]]; then
+    read -r first_gen < "$RUN/rebound_surprise_from"
+    if [[ "$GEN" =~ ^gen_[0-9]+$ && "$first_gen" =~ ^gen_[0-9]+$ ]] &&
+       (( 10#${GEN#gen_} >= 10#${first_gen#gen_} )); then
+        selfplay_args+=(--rebound-visits "${REBOUND_VISITS:-512}")
+    fi
+fi
 
 # 同一个目录只跑一次：有了 shard 就不再采，有了模型就不再训。
 mkdir -p "$DIR/selfplay" "$DIR/models"
