@@ -30,6 +30,48 @@ def test_current_versions_are_read(tmp_path):
         assert pipeline.shard_stats(path) == 1234
 
 
+def test_selfplay_continuation_keeps_batches_and_relabels_new_game_ids(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import continue_selfplay
+    from train_model import MAGIC7, V7_DTYPE, _read_shard
+
+    def write_rows(path, game_ids):
+        rows = np.zeros(len(game_ids), dtype=V7_DTYPE)
+        rows['game'] = game_ids
+        with path.open('wb') as handle:
+            handle.write(MAGIC7 + struct.pack('<II', 7, len(rows)) + b'\x02\0\0\0')
+            rows.tofile(handle)
+
+    old = tmp_path / 'shard_000.part001.bin'
+    write_rows(old, [2, 2, 3])
+    old_bytes = old.read_bytes()
+    (tmp_path / 'shard_000.part002.bin').write_bytes(b'SYSELF7\0')
+    attempt = tmp_path / 'continuation' / 'attempt-0001'
+    attempt.mkdir(parents=True)
+    (attempt / 'games.txt').write_text('4')
+    write_rows(attempt / 'shard_000.part001.bin', [2, 3])
+    (attempt / 'shard_000.bin').write_bytes(b'SYSELF7\0')
+
+    def run(command, check):
+        assert command[command.index('--games') + 1] == '2'
+        assert command[command.index('--seed') + 1] != '17'
+        assert command[command.index('--rebound-visits') + 1] == '512'
+        write_rows(Path(command[command.index('--out') + 1]), [0, 1])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(continue_selfplay.subprocess, 'run', run)
+    output = tmp_path / 'shard_000.bin'
+    assert continue_selfplay.main(['selfplay', '--games', '6', '--batch-games', '2',
+                                  '--seed', '17', '--out', str(output), '--rebound-visits', '512']) == 0
+    merged, version, rules = _read_shard(output)
+    assert version == 7 and rules == 2
+    assert merged['game'].tolist() == [2, 2, 3, 6, 7, 8, 9]
+    assert old.read_bytes() == old_bytes
+
+
 def test_future_version_is_read(tmp_path):
     """A format bump must not need this function edited again."""
     path = tmp_path / "v6.bin"

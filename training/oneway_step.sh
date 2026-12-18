@@ -228,9 +228,13 @@ own_shards() {
     fi
 }
 
-if [ -z "$(own_shards)" ]; then
+selfplay_command=("$selfplay_binary")
+if [[ -f "$DIR/selfplay/continue" ]]; then
+    selfplay_command=(python -u training/continue_selfplay.py "$selfplay_binary")
+fi
+if [ -z "$(own_shards)" ] || [[ -f "$DIR/selfplay/continue" && ! -s "$DIR/selfplay/shard_000.bin" ]]; then
     log "$GEN self-play begins, parent $(basename "$MODEL"), cpuct=$CPUCT, tier: ${TIER_ARGS:-none}, ${selfplay_args[*]} ${search_tuning_args[*]}"
-    if ! "$selfplay_binary" --mode selfplay --model "$MODEL" \
+    if ! "${selfplay_command[@]}" --mode selfplay --model "$MODEL" \
         --games "$GAMES" --batch-games "$BATCH_GAMES" --groups "$PLAY_GROUPS" --stats \
         --ruleset nopass --opening 1 --komi "$KOMI" --temp-moves "$TEMP_MOVES" --temperature 1.0 \
         --a-values 0.5,1.5,-0.5 --visits "$VISITS" $SEARCH_SHAPE $TIER_ARGS "${selfplay_args[@]}" \
