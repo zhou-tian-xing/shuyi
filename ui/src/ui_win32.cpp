@@ -3208,8 +3208,6 @@ void drawStone(HDC dc, int cx, int cy, int radius, bool red, int number, bool gh
 // searched: the board should answer "what are the candidates", not "what did the
 // engine touch".
 constexpr double kMarkWinRateWindow = 0.10;
-constexpr double kMarkVisitFloor = 0.20;
-constexpr int kMarkAlwaysShow = 6;
 
 // A move that gained this much is marked as a find (blue) rather than as a good
 // move (green): five points of win rate, or five points of margin when the rate
@@ -3245,36 +3243,13 @@ COLORREF verdictColour(const MoveVerdict& verdict) {
     return mixColor(kMarkRed, kMarkPurple, cost - 1.0);
 }
 
-// Which moves the board actually marks: six always, then only the ones close to
-// the best and really searched.  It is also the set a hover can answer for -- a
-// point that is not on the board cannot be pointed at.
+// Which moves the board actually marks: six always, the ones close to the best
+// and really searched, and every proven point regardless of rate or visits.  It
+// is also the set a hover can answer for -- a point that is not on the board
+// cannot be pointed at.
 std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
                               const std::vector<int>& rankedCells) {
-    std::vector<int> visible;
-    if (rankedCells.empty()) return visible;
-    // The list is ordered by attention now, so its first row is not necessarily
-    // the highest number on the board: the colour ramp and the window below are
-    // relative to the best *evaluation*, which has to be searched for.  Solved
-    // points take the same visibility rule as the estimates; they are ranked in
-    // the list, not forced onto the board.
-    double bestRate = 0.0;
-    int mostVisits = 0;
-    for (int index : rankedCells) {
-        bestRate = std::max(bestRate, analysis.cells[index].winrate);
-        mostVisits = std::max(mostVisits, analysis.cells[index].visits);
-    }
-    for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
-        const int cellIndex = rankedCells[rank];
-        const auto& info = analysis.cells[cellIndex];
-        const bool topMark = rank < kMarkAlwaysShow;
-        const double relative = info.winrate - bestRate;
-        if (!topMark && relative < -kMarkWinRateWindow) continue;
-        if (!topMark && info.visits < static_cast<int>(mostVisits * kMarkVisitFloor)) {
-            continue;
-        }
-        visible.push_back(cellIndex);
-    }
-    return visible;
+    return visibleAnalysisMarks(analysis, rankedCells);
 }
 
 void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& rankedCells) {

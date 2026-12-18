@@ -118,6 +118,11 @@ constexpr int kSolvedOwnershipTimeMs = 120;
 constexpr long long kSolvedLineNodes = 400000;
 constexpr int kSolvedLineTimeMs = 150;
 constexpr int kSolvedLinePlies = 8;
+// A proven cell in a partially solved root has no expanded tree to read its
+// continuation from.  Ask the line solver once per move and cache the answer:
+// hovering a proof must still show what follows, not just the first mark.
+constexpr long long kProvenCellLineNodes = 200000;
+constexpr int kProvenCellLineTimeMs = 80;
 
 enum class ExactSliceResult { None, Partial, Solved };
 
@@ -914,6 +919,8 @@ private:
     Analysis exactCached_{};
     EndgameSolution exactSolution_{};
     long long exactTotalNodes_ = 0;
+    // Keyed by cell * 10 + number, valid only for the current root position.
+    mutable std::array<std::string, kCells * 10> provenLineCache_{};
     // The root moves the progressive solve is working through.  This list is all
     // legal moves, independent of which of them the search tree has opened (a root
     // carried in from its parent can hold only a subset).
@@ -929,6 +936,7 @@ private:
         exactTotalNodes_ = 0;
         rootMoves_.clear();
         rootMovesPrepared_ = false;
+        for (std::string& line : provenLineCache_) line.clear();
     }
 
     void beginExactRoot(const Position& position) {
@@ -1123,8 +1131,13 @@ private:
         const std::vector<RootPoint> points = rootPointInfos();
         const std::vector<int> order = rankedRootPoints(points);
         for (int index : order) {
-            const int state = points[static_cast<std::size_t>(index)].state;
-            if (state >= 0 && !rootMoves_[static_cast<std::size_t>(state)].solved) {
+            const RootPoint& point = points[static_cast<std::size_t>(index)];
+            const int state = point.state;
+            // A proof from the full-width tree (win/loss/draw without a final
+            // margin) is already a proven point.  It gets no more exact-solver
+            // slices either: only points with no proof at all are unfinished.
+            if (state >= 0 && !rootMoves_[static_cast<std::size_t>(state)].solved &&
+                !point.exact) {
                 return state;
             }
         }
@@ -1259,6 +1272,7 @@ private:
         rootKey_ = 0;
         rootValid_ = false;
         rootNoiseApplied_ = false;
+        for (std::string& line : provenLineCache_) line.clear();
     }
 
     void ensureRoot(const Position& position) {
@@ -1667,7 +1681,10 @@ private:
         const int end = begin + static_cast<int>(edgeCount_[root_]);
         int opened = 0;
         for (int e = begin; e < end; ++e) {
-            if (edges_[e].searchable) ++opened;
+            // A proven root move no longer competes for simulations, so it
+            // must not occupy one of the progressive opening slots either.
+            const bool proven = edges_[e].child >= 0 && provenValue_[edges_[e].child] >= 0.0;
+            if (edges_[e].searchable && !proven) ++opened;
         }
         const int ceiling = std::min(static_cast<int>(edgeCount_[root_]),
                                      std::min(std::max(1, options_.mctsRootChildren),
@@ -1682,8 +1699,12 @@ private:
         }
         std::stable_sort(order.begin(), order.end(),
                          [&](int a, int b) { return edges_[a].prior > edges_[b].prior; });
-        for (std::size_t i = 0; i < order.size() && static_cast<int>(i) < desired; ++i) {
-            edges_[order[i]].searchable = true;
+        for (std::size_t i = 0; i < order.size() && opened < desired; ++i) {
+            const int e = order[i];
+            if (edges_[e].child >= 0 && provenValue_[edges_[e].child] >= 0.0) continue;
+            if (edges_[e].searchable) continue;
+            edges_[e].searchable = true;
+            ++opened;
         }
     }
 
@@ -1738,13 +1759,29 @@ private:
         double bestScore = -std::numeric_limits<double>::infinity();
         const int begin = firstEdge_[node];
         const int end = begin + static_cast<int>(edgeCount_[node]);
-        const double logVisits = std::log(static_cast<double>(visits_[node]) + 1.0);
+        // A proven child is finished work, not an option to explore again.  Keep
+        // its visits in the published statistics, but remove them from the
+        // exploration mass and never pick that edge: every further simulation
+        // must go to a move that can still change or refine its answer.
+        double unprovenVisits = 0.0;
+        double provenVisits = 0.0;
+        for (int e = begin; e < end; ++e) {
+            const Edge& edge = edges_[e];
+            if (edge.child < 0) continue;
+            if (provenValue_[edge.child] >= 0.0) {
+                provenVisits += static_cast<double>(edge.visits);
+            } else {
+                unprovenVisits += static_cast<double>(edge.visits);
+            }
+        }
+        const double logVisits = std::log(unprovenVisits + 1.0);
         const bool scoreMode = options_.searchUtility == EngineOptions::SearchUtility::Score;
         double puct = scoreMode ? options_.scorePuct : options_.mctsPuct;
-        double mass = visits_[node];
+        double mass = std::max(0.0, static_cast<double>(visits_[node]) - provenVisits);
         if (useNn_ && (options_.uncertaintyWeight || options_.dynamicCpuct)) {
             double weight = 0.0, sum = 0.0, squared = 0.0;
             for (int e = begin; e < end; ++e) {
+                if (edges_[e].child >= 0 && provenValue_[edges_[e].child] >= 0.0) continue;
                 weight += edges_[e].valueWeight;
                 sum += edges_[e].utilitySum;
                 squared += edges_[e].utilitySquared;
@@ -1759,6 +1796,7 @@ private:
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
             if (!edge.searchable || edge.child < 0 || edge.visits == 0) continue;
+            if (provenValue_[edge.child] >= 0.0) continue;  // finished: no more compute
             const double mean = edgeUtility(edge);
             double exploration;
             if (useNn_) {
@@ -2057,6 +2095,36 @@ private:
     }
 
     std::string pvFromRoot() const { return pvFrom(root_, 0); }
+
+    // The continuation after a move whose subtree the solver proved.  Unlike an
+    // ordinary searched cell this subtree may never have been expanded, in which
+    // case pvFor() can only return the move itself.  The exact solver can walk
+    // its own answer, so use that for a proof (including non-full-width proofs)
+    // and cache it for later snapshots/hover reports at this root.
+    std::string provenPvFor(const Position& position, Move move) const {
+        const auto token = [](Move step) {
+            if (isPass(step)) return std::string("pass");
+            return squareName(step.cell) + ":" +
+                   std::to_string(static_cast<int>(step.number));
+        };
+        std::string pv = token(move);
+        const bool cacheable = !isPass(move) && move.cell < kCells &&
+                               move.number >= 1 && move.number <= 9;
+        const int key = cacheable ? move.cell * 10 + static_cast<int>(move.number) : -1;
+        if (cacheable && !provenLineCache_[key].empty()) return provenLineCache_[key];
+        Position child = position;
+        if (child.play(move)) {
+            const EndgameLine line =
+                solveEndgameLine(child, options_.aValue, kSolvedLinePlies,
+                                 kProvenCellLineNodes, kProvenCellLineTimeMs);
+            for (const Move& step : line.moves) {
+                pv += ',';
+                pv += token(step);
+            }
+        }
+        if (cacheable) provenLineCache_[key] = pv;
+        return pv;
+    }
 
     // Value of an edge for the side to move at its parent.  A solved subtree
     // returns the exact result; anything else returns the sampled average, so an
@@ -2450,7 +2518,11 @@ private:
         analysis.score = analysis.hasScore
                              ? static_cast<int>(std::lround(analysis.averageScore))
                              : 0;
-        analysis.pv = exactMap ? pvFor(analysis.best) : pvFromRoot();
+        const bool bestIsProven =
+            exactMap ? topPoint->exact
+                     : (bestEdge >= 0 && edgeScoreExact(edges_[bestEdge]));
+        analysis.pv = bestIsProven ? provenPvFor(position, analysis.best)
+                                   : (exactMap ? pvFor(analysis.best) : pvFromRoot());
         // The positional overlays the front end asked for (if any): the network's
         // per-cell control of this same position, not of the line, and the map of
         // the move under its pointer so the board can paint what that move leads
@@ -2480,8 +2552,9 @@ private:
                 CellAnalysis cellInfo;
                 cellInfo.cell = cell;
                 cellInfo.move = Move(cell, point.move.number);
-                cellInfo.pv = pvFor(point.move);
                 cellInfo.proven = point.exact;
+                cellInfo.pv = point.exact ? provenPvFor(position, cellInfo.move)
+                                          : pvFor(point.move);
                 cellInfo.hasData = true;
                 cellInfo.visits = point.visits;
                 cellInfo.winrate = point.winrate;
@@ -2520,6 +2593,9 @@ private:
                 // `hasData = false` and the serializer dropped it, which made the
                 // protocol and the engine's own view of `cells` disagree.
                 cellInfo.proven = edgeProven(edge);
+                if (cellInfo.proven) {
+                    cellInfo.pv = provenPvFor(position, cellInfo.move);
+                }
                 cellInfo.hasData = edge.visits > 0 || cellInfo.proven;
                 if (!cellInfo.hasData) continue;
                 // The line the engine expects after this move, starting with the move

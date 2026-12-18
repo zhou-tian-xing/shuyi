@@ -1247,9 +1247,19 @@ void testAdaptiveProof() {
     CHECK(analysis.hasScore);
     // Some cell must carry the proof, and its margin must match the solver.
     int provenCells = 0;
+    int provenWithContinuation = 0;
     for (const CellAnalysis& info : analysis.cells) {
         if (!info.proven) continue;
         ++provenCells;
+        // A proven cell whose subtree was never expanded by MCTS still has to
+        // carry the solver's continuation: otherwise hovering that mark has no
+        // line after the first move.
+        if (info.move.cell >= 0) {
+            const std::string head = squareName(info.move.cell) + ":" +
+                                     std::to_string(static_cast<int>(info.move.number));
+            CHECK(info.pv.rfind(head, 0) == 0);
+            if (info.pv.find(',') != std::string::npos) ++provenWithContinuation;
+        }
         Position child = late;
         child.play(info.move);
         const EndgameSolution solved = solveEndgame(child, options.aValue, 2000000);
@@ -1259,6 +1269,7 @@ void testAdaptiveProof() {
         CHECK(std::fabs(info.averageScore + solved.score) < 1e-9);
     }
     CHECK(provenCells > 0);
+    CHECK(provenWithContinuation > 0);
 }
 
 void testTerminalProof() {

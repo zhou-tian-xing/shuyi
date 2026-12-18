@@ -86,6 +86,11 @@ struct EngineAnalysisView {
 };
 
 std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Position& position);
+// The cells the board draws: its six leading candidates plus nearby, well
+// searched estimates -- and every proven point, whatever its win rate, visit
+// count or rank.  A proof is a fact, not a candidate that can be hidden.
+std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
+                                      const std::vector<int>& rankedCells);
 // The same ranking with symmetric equivalents collapsed to their best
 // representative: for a list of moves, not for the board.
 std::vector<int> distinctSymmetricCells(const std::vector<int>& ranked,

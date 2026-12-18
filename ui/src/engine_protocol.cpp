@@ -117,6 +117,38 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
     return order;
 }
 
+std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
+                                      const std::vector<int>& rankedCells) {
+    // The ordinary mark budget stays small so a converged opening is not a wall
+    // of numbers.  A proof is exempt from both the win-rate window and the visit
+    // floor: an already proven loss may be far behind and have zero visits, and
+    // it still has to be on the board to be read or hovered.
+    constexpr double kWinRateWindow = 0.10;
+    constexpr double kVisitFloor = 0.20;
+    constexpr int kAlwaysShow = 6;
+    std::vector<int> visible;
+    if (rankedCells.empty()) return visible;
+    double bestRate = 0.0;
+    int mostVisits = 0;
+    for (int index : rankedCells) {
+        bestRate = std::max(bestRate, view.cells[index].winrate);
+        mostVisits = std::max(mostVisits, view.cells[index].visits);
+    }
+    for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
+        const int index = rankedCells[rank];
+        const CellAnalysisView& info = view.cells[index];
+        if (info.proven) {
+            visible.push_back(index);
+            continue;
+        }
+        const bool topMark = rank < kAlwaysShow;
+        if (!topMark && info.winrate - bestRate < -kWinRateWindow) continue;
+        if (!topMark && info.visits < static_cast<int>(mostVisits * kVisitFloor)) continue;
+        visible.push_back(index);
+    }
+    return visible;
+}
+
 std::vector<int> distinctSymmetricCells(const std::vector<int>& ranked,
                                         const EngineAnalysisView& view,
                                         const Position& position) {

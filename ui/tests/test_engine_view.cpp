@@ -5,6 +5,7 @@
 // engine answered correctly, which is exactly the failure mode worth a test.
 #include "engine_view.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -414,6 +415,38 @@ void testMoveTokens() {
     check(!parseMoveToken("z9:1").valid(), "cell out of board");
 }
 
+void testEveryProvenMarkIsVisible() {
+    EngineAnalysisView view;
+    view.valid = true;
+    view.best = Move(sq("a1"), 1);
+    const int ordinary[] = {sq("b1"), sq("c1"), sq("d1"), sq("e1"),
+                            sq("f1"), sq("g1"), sq("h1")};
+    for (int i = 0; i < 7; ++i) {
+        view.hasCell[ordinary[i]] = true;
+        CellAnalysisView& cell = view.cells[ordinary[i]];
+        cell.move = Move(ordinary[i], 1);
+        cell.hasData = true;
+        cell.visits = 1000 - i * 10;
+        cell.winrate = 0.95 - i * 0.01;
+    }
+    // A proven loss: last by win rate, zero visits, far outside the ordinary
+    // 10-point window.  It is a fact and must still be drawn and hoverable.
+    view.hasCell[sq("i9")] = true;
+    CellAnalysisView& loss = view.cells[sq("i9")];
+    loss.move = Move(sq("i9"), 1);
+    loss.hasData = true;
+    loss.proven = true;
+    loss.hasScore = true;
+    loss.visits = 0;
+    loss.winrate = 0.0;
+    loss.averageScore = -6.0;
+
+    const auto ranked = rankAnalysisCells(view, Position{});
+    const auto visible = visibleAnalysisMarks(view, ranked);
+    check(std::find(visible.begin(), visible.end(), sq("i9")) != visible.end(),
+          "every proven cell is visible regardless of win rate, visits or rank");
+}
+
 } // namespace
 
 int main() {
@@ -430,6 +463,7 @@ int main() {
     testFinishedPosition();
     testBrokenInput();
     testMoveTokens();
+    testEveryProvenMarkIsVisible();
     if (failures == 0) std::printf("engine view tests passed\n");
     return failures == 0 ? 0 : 1;
 }
