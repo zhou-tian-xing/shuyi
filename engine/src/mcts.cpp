@@ -614,6 +614,10 @@ public:
         // stream for its whole budget.  The table survives both the slices and
         // the repeated calls on this position; the totals are per request.
         const auto paceStarted = Clock::now();
+        const auto started = Clock::now();
+        auto lastReport = started - std::chrono::milliseconds(1000);
+        const int reportInterval = std::max(1, request.reportIntervalMs);
+        const int timeLimit = std::max(0, request.timeLimitMs);
         auto lastSlice = paceStarted;
         double requestSolverMs = 0.0;
         long long requestSolverNodes = 0;
@@ -706,6 +710,49 @@ public:
             return solvedAny ? ExactSliceResult::Partial : ExactSliceResult::None;
         };
 
+        // The visit budget owns the MCTS search, not the exact solver.  Once the
+        // visits are spent (or a full-width proof has settled the root's result)
+        // keep solving in the same short slices, publishing on the normal report
+        // interval, until the solver's own time/node budget is exhausted.  The
+        // old path returned after one slice here, so a 512-visit search could end
+        // with the exact solver barely started and leave only a partial proof.
+        const auto drainExact = [&]() -> bool {
+            while (exactGate && !exactSolved_ && !solverExhausted) {
+                if (request.stop && request.stop->load(std::memory_order_relaxed)) break;
+                if (timeLimit > 0 &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started)
+                            .count() >= timeLimit) {
+                    break;
+                }
+                if (!solverBudgetLeft()) {
+                    solverExhausted = true;
+                    break;
+                }
+                const long long nodesBefore = requestSolverNodes;
+                const double msBefore = requestSolverMs;
+                const ExactSliceResult outcome = runExactSlice(kEndgameSliceTimeMs);
+                lastSlice = Clock::now();
+                if (outcome == ExactSliceResult::Solved) {
+                    Analysis exact = exactToPublish(position);
+                    if (request.onUpdate) request.onUpdate(exact);
+                    return true;
+                }
+                const auto now = Clock::now();
+                if (request.onUpdate &&
+                    (outcome == ExactSliceResult::Partial ||
+                     std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport)
+                             .count() >= reportInterval)) {
+                    lastReport = now;
+                    ensureOwnership(position);
+                    request.onUpdate(snapshot(position));
+                }
+                // A slice that consumed neither clock nor nodes made no progress
+                // (nothing left to try).  Stop instead of spinning.
+                if (requestSolverNodes == nodesBefore && requestSolverMs == msBefore) break;
+            }
+            return false;
+        };
+
         // The budget is what the position should hold when the search is over,
         // not what this call may add: `analyze 1000` on a position that inherited
         // 300 visits from its parent spends 700, and the panel reads 1000 when it
@@ -715,18 +762,7 @@ public:
         // the return value.
         const int visitLimit = std::max(0, request.visits);
         if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) {
-            if (exactGate && !exactSolved_ && !solverExhausted && visits_[root_] > 0 &&
-                !(request.stop && request.stop->load(std::memory_order_relaxed))) {
-                int cap = kEndgameSliceTimeMs;
-                if (request.timeLimitMs > 0) {
-                    cap = std::min(cap, std::max(1, request.timeLimitMs));
-                }
-                if (runExactSlice(cap) == ExactSliceResult::Solved) {
-                    Analysis exact = exactToPublish(position);
-                    if (request.onUpdate) request.onUpdate(exact);
-                    return exact;
-                }
-            }
+            if (visits_[root_] > 0 && drainExact()) return exactToPublish(position);
             Analysis held = snapshot(position);
             ensureOwnership(position);
             attachOwnership(held, position.key());
@@ -739,10 +775,6 @@ public:
             applyRootNoiseToEdges();
         }
 
-        const auto started = Clock::now();
-        auto lastReport = started - std::chrono::milliseconds(1000);
-        const int reportInterval = std::max(1, request.reportIntervalMs);
-        const int timeLimit = std::max(0, request.timeLimitMs);
         // The root starts narrow and widens with the visits it has actually spent:
         // every root move costs one network forward, and before PUCT can rank
         // anything each open move takes one visit.  Sizing that opening from the
@@ -804,7 +836,11 @@ public:
             // change the result, so the rest of the budget stays unspent on
             // purpose.  A solved value with an unfinished margin keeps searching,
             // because the score is part of the answer.
-            if (provenValue_[root_] >= 0.0 && scoreExact_[root_]) break;
+            // A proven root is not a leaf for MCTS to visit: simulate() would
+            // stop there and only burn the remaining visit counter.  Leave the
+            // simulation loop; if the margin is not exact yet, drainExact()
+            // below spends the solver's own budget trying to replace it.
+            if (provenValue_[root_] >= 0.0) break;
             if (visitLimit > 0 && visits_[root_] >= static_cast<std::uint32_t>(visitLimit)) break;
             const auto now = Clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count() >=
@@ -852,6 +888,7 @@ public:
         } while (true);
 
         ensureOwnership(position);
+        if (drainExact()) return exactToPublish(position);
         proveBestMoves(position, true);
         if (exactGate && !exactSolved_ && rootMovesPrepared_) {
             syncRootMovesFromTree(position);
@@ -2357,7 +2394,10 @@ private:
                 if (scoreExact_[root_]) {
                     analysis.hasScore = true;
                     analysis.averageScore = provenScore_[root_];
-                } else if (topPoint->hasScore) {
+                } else if (topPoint->exact && topPoint->hasScore) {
+                    // Only another solved move's exact margin may stand in for
+                    // the provisional root score.  A sampled estimate here used
+                    // to be printed as the margin of a "proven" position.
                     analysis.hasScore = true;
                     analysis.averageScore = topPoint->score;
                 } else {

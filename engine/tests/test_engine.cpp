@@ -995,6 +995,36 @@ void testProgressiveExactEndgame() {
     CHECK(reported.nodes == analysis.nodes);
 }
 
+// `visits` budgets MCTS simulations, not the exact solver.  With the visit cap
+// reached almost immediately, the solver must still finish its own node budget:
+// returning after the first slice used to leave an exact-capable endgame as a
+// partial proof (or no exact answer at all) simply because the visit counter was
+// full.
+void testExactSolverOutlivesVisitBudget() {
+    Position late = randomLate(7, 4242u + 2u * 977u, Ruleset::NoPass);
+    if (late.gameOver() || kTotalMoves - late.stones() != 7) return;
+    const EndgameSolution reference = solveEndgame(late, 1.0, 1000000, 0);
+    CHECK(reference.solved);
+
+    EngineOptions options = optionsFor(53);
+    options.proofTopMoves = 0;
+    options.proofEveryVisits = 0;
+    options.exactEndgameNodes = 2000000;
+    options.exactEndgameTimeMs = 2000;
+    auto engine = makeEngine(EngineKind::Mcts, options);
+    SearchRequest request;
+    request.visits = 16;
+    request.timeLimitMs = 0;
+    const Analysis analysis = engine->search(late, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.proven);
+    CHECK(analysis.hasScore);
+    CHECK(analysis.visits == 0);        // replaced by the exact answer
+    CHECK(analysis.nodes > 25000);      // continued past the first slice
+    CHECK(std::fabs(analysis.averageScore - reference.score) < 1e-9);
+    CHECK(late.isLegal(analysis.best));
+}
+
 // The progressive solver's first slice goes to the move the search has just
 // chosen, not to the first legal move in the list.  With a node budget equal to
 // that child's own solve, that point becomes exact while the rest stay estimates;
@@ -1792,6 +1822,7 @@ int runEngineTests() {    testEngineKinds();
     testExactEndgameAllRulesets();
     testEndgameSolverSplits();
     testProgressiveExactEndgame();
+    testExactSolverOutlivesVisitBudget();
     testProgressiveStartsAtSearchChoice();
     testProvenCellsDoNotPublishNetworkScores();
     testSolvedOwnershipFromCache();
