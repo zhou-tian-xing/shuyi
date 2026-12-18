@@ -105,18 +105,15 @@ struct EngineOptions {
     // the request, and a move solved early stays published if the budget runs out.
     long long exactEndgameNodes = 4000000;
     int exactEndgameTimeMs = 2000;
-    // Adaptive proving of the moves the search likes.  After the visits, the most
-    // visited root moves are solved outright, each with a budget that starts small
-    // and doubles on every pass while it keeps failing, up to proofMaxNodes.  A
-    // solved move is marked proven in the tree, so later visits return there
-    // instead of calling the network again; the ordinary proof machinery lifts it
-    // to the root.  Measured (tools/research/endgame_cost.cpp): one ply of solving
-    // at 7 left costs 0.5-1.8 M nodes, at 8 it is 10 M -- hence the ply cap and the
-    // doubling schedule rather than one big blind spend.
-    int proofTopMoves = 3;
-    // Run a proof pass every this many simulations (0 = only once, when the visit
-    // budget is spent).  Interleaving is what makes the doubling schedule reach a
-    // useful budget inside one analysis: 512 visits buys four passes.
+    // Legacy adaptive proving of the moves the search likes.  These passes call
+    // solveEndgame synchronously, inside search(), outside the progressive root
+    // solver's slices and its time/node budget.  Off by default: the old config's
+    // 5 moves / 200k->1M nodes / 3M total / 1 s per attempt froze the info stream
+    // for 1.46 s at 8 stones left and 1.31 s at 7.  Kept as an opt-in experiment,
+    // not as a normal endgame path; `endgame.*` above does the default solving.
+    int proofTopMoves = 0;
+    // When explicitly opted in, run a proof pass every this many simulations
+    // (0 = only once, when the visit budget is spent).  This is still blocking.
     int proofEveryVisits = 512;
     // Starting budget, per-pass ceiling and total ceiling for proving.  Every
     // attempt also has a wall-clock limit, because one ply of solving costs

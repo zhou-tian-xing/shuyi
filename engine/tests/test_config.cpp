@@ -45,6 +45,10 @@ void testDefaultsAreTheKataShape() {
     CHECK(options.winLossUtilityFactor > 0.0);
     CHECK(options.scoreUtilityFactor > 0.0);
     CHECK(options.scoreUtilityScale > 0.0);
+    // The blocking adaptive prover is opt-in now; the default endgame solver is
+    // the progressive one.  Enabling these passes stopped the info stream for
+    // over a second on a carried root with 8 stones left.
+    CHECK(options.proofTopMoves == 0);
 }
 
 void testFileAppliesEveryKey() {
@@ -86,6 +90,17 @@ void testFileAppliesEveryKey() {
     CHECK(options.exactEndgamePlies == 5);
     CHECK(options.exactEndgameTimeMs == 1500);
     CHECK(options.exactEndgameNodes == 2500000);
+    std::remove(path.c_str());
+}
+
+void testLegacyProofIsOptIn() {
+    const std::string path = writeTemp("shuyi_cfg_legacy_proof.cfg",
+        "search.proof_top_moves = 3\n");
+    EngineOptions options;
+    std::string error;
+    CHECK(loadEngineConfig(path, options, &error));
+    CHECK(error.empty());
+    CHECK(options.proofTopMoves == 3);
     std::remove(path.c_str());
 }
 
@@ -143,6 +158,7 @@ int runConfigTests() {
     const int before = failures;
     testDefaultsAreTheKataShape();
     testFileAppliesEveryKey();
+    testLegacyProofIsOptIn();
     testAnUnknownKeyIsRefusedWithItsLine();
     testOutOfRangeValuesAreRefused();
     testMissingFileIsReportedNotIgnored();

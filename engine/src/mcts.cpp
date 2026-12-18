@@ -1834,12 +1834,14 @@ private:
         }
     }
 
-    // Spend proof budget where the search says the game is: the most visited root
-    // moves.  A solved child is marked proven with its exact margin, the ordinary
-    // proof machinery lifts it to the root, and every later visit returns at that
-    // node instead of touching the network.  A failed attempt costs its whole
-    // budget and leaves nothing (the solver keeps no state), so the budget starts
-    // small and doubles on each pass -- that is the "grow it until it pays" part.
+    // Legacy adaptive prover: spend proof budget on the most visited root moves.
+    // A solved child is marked proven with its exact margin, the ordinary proof
+    // machinery lifts it to the root, and every later visit returns at that node
+    // instead of touching the network.  These are synchronous solveEndgame calls,
+    // so with proofTopMoves enabled they block the search and its info stream;
+    // it is opt-in (default 0) since the progressive exact root solve took over.
+    // A failed attempt costs its whole budget and leaves nothing (the solver keeps
+    // no state), so the budget starts small and doubles on each pass.
     // Prove a few of the moves the search likes, each with a budget that doubles
     // while it keeps failing.  `finalPass` is the one that runs when the search is
     // over: it is the ranking the panel shows, so it gets its own half of the
