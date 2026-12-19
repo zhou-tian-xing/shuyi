@@ -421,3 +421,33 @@
   `endgame.time_ms`/`endgame.nodes` 的预算分片收尾并持续发布，直到解出或预算用完；
   已证明根的目差只能来自精确求解，不能把网络采样分标成精确值。新增 16-visit 上限、
   7 手局面的回归测试。证据：[`ENGINE_ARCHITECTURE.zh-CN.md`](../ENGINE_ARCHITECTURE.zh-CN.md) §3。
+
+## 2026-12-19
+
+- **尾盘“已分”误判：回升复核接入数据生成后的两代结果**：针对尾盘判为胜负已分后
+  结果又不准的弱点，12-18 的复核从 s1415051（gen_005）生成 gen_006 数据时接入。
+  gen_006 日志显示 `continuation preserved=2048/6000`，续跑的 3952 局才带
+  `REBOUND` 统计并启用复核；gen_007 的 6000 局全部启用。gen_006 因此是部分复核
+  语料，gen_007 才是全量复核语料。证据：
+  [`gen_006/selfplay.log`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_006/selfplay.log)、
+  [`gen_007/selfplay.log`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_007/selfplay.log)。
+- **复核命中**：gen_006 续跑段候选 1142、复核 1074、确认 815、额外样本 1545 条、
+  精确求解反例 6 次；gen_007 对应 1817、1715、1270、2396 条、10 次。复核前后
+  根胜率对实际终局的绝对误差平均值（诊断量）从 0.1994 降到 0.1968（gen_006，
+  `labeled_reviews=815`），从 0.2054 降到 0.2030（gen_007，`labeled_reviews=1270`）。
+  证据：[`gen_006/selfplay.log`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_006/selfplay.log)、
+  [`gen_007/selfplay.log`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_007/selfplay.log)。
+- **两代 Elo**：修复接入后，gen_006 对 s1415051 为 206–194（+10.4），gen_007 对
+  gen_006 为 213–187（+22.6）。榜上 s1415051、gen_006、gen_007 以 +4256、+4266、
+  +4289 占据前三；从 s1415051 到 s1446507 的榜上 Elo 增加 33。
+
+| 代 | 模型 | 对父代 | 对父代 Elo | 榜位 / Elo（95% CI） |
+| --- | --- | --- | ---: | --- |
+| gen_005 | `b8c768nbt3tf-uncertainty-absolute-ownership-s1415051-d30328966` | 203–197 | +5.2 | 3 / +4256 [+3929, +4566] |
+| gen_006 | `b8c768nbt3tf-uncertainty-absolute-ownership-s1430795-d30859086` | 206–194 | +10.4 | 2 / +4266 [+3953, +4583] |
+| gen_007 | `b8c768nbt3tf-uncertainty-absolute-ownership-s1446507-d31387482` | 213–187 | +22.6 | 1 / +4289 [+3986, +4610] |
+
+  证据：[`generations.jsonl`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/generations.jsonl)、
+  [`gen_006/arena_vs_parent.json`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_006/arena_vs_parent.json)、
+  [`gen_007/arena_vs_parent.json`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_007/arena_vs_parent.json)、
+  [`leaderboard.md`](../../runs/leaderboard/leaderboard.md)。
