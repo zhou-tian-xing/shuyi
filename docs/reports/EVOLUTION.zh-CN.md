@@ -474,3 +474,13 @@
 - **困难局面复核方案**：把困难样本方向落实为“触发—原树补搜—修正 policy/rootValue—有限写入”，
   保留真实终局作为主 value 目标，不按终局误差重复加权，不恢复两档采样，也不要求为每个小参数做
   大规模 A/B。方案见 [`plans/HARD_SAMPLE_REVIEW.zh-CN.md`](../plans/HARD_SAMPLE_REVIEW.zh-CN.md)。
+- **分歧复核第一版落地**：surprise 与 search error 同时达到分块 q90 的根进入候选，按二者乘积排序，
+  每块最多 8 个；与回升复核共享每局两次付费上限，保留原树补搜，复核后重写 policy/rootValue，
+  不改主 value 和精确终局标签，`SYSELF7` 格式不变。`HARD_REVIEW` 与 `DIVERGENCE` 记录预算、耗时、
+  目标变化和 search error 异常。证据：[`tools/selfplay/selfplay_gpu.cpp`](../../tools/selfplay/selfplay_gpu.cpp)、
+  [`training/README.md`](../../training/README.md) §6。
+- **CUDA 短链路验证与无中断接管**：MSVC + nvcc 实际编译 CUDA 引擎和 `shuyi_selfplay_gpu`，
+  `searchcheck`、v5 CUDA parity、引擎、协议和 visit 预算六项测试通过。真实 v9 模型 2 局触发 4 次
+  分歧复核、增加 66 visits，训练器读取 104 行且 policy 行和均为 1；旧模型保持零分歧复核并生成精确尾盘行。
+  服务器在独立目录构建并通过 `searchcheck`，独立看守服务等待 gen_008 的自对弈 PID 724053 自然退出后
+  原子安装；训练链保持 active、`NRestarts=0`，没有提前覆盖活动二进制。此处只验证标签链路，不声称棋力收益。

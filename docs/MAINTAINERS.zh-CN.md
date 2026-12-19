@@ -170,9 +170,12 @@ python release/build_packages.py --version <version> --tag <tag> \
 `release/make_alpha.py` 与 `release/build_release.py` 是 1.0 之前那两代打包脚本，已被
 `build_packages.py` 取代；留着只是因为历史运行日志里引用了它们的命令行。
 
-CUDA 构建走 `tools\build_cuda.bat`：nvcc 不接受中文路径，所以源码经一个 ASCII 镜像目录进去，
-构建树也放在仓库外（默认 `<ASCII 路径>\{src,build}`，`SHUYI_CUDA_ROOT` 可改）。
-仓库里的 `build-cuda` 是指向构建树的 junction，不要把它当真目录提交。
+CUDA 构建走 `tools\build_cuda.bat`：使用 MSVC + nvcc，nvcc 不接受中文路径，所以源码经一个
+ASCII 镜像目录进去，构建树也放在仓库外（默认 `<ASCII 路径>\{src,build}`，
+`SHUYI_CUDA_ROOT` 可改）。仓库里的 `build-cuda` 是指向构建树的 junction，不要把它当真目录提交。
+引擎、搜索和 CUDA 自对弈改动必须完成这条构建并实际编出 CUDA 引擎；`build/` 的 MinGW
+CPU 构建与测试只能补充检查，不能替代。自对弈改动还必须在 `build-cuda` 对应构建树启用
+`SHUYI_BUILD_TOOLS=ON` 并编译 `shuyi_selfplay_gpu`。
 
 ---
 

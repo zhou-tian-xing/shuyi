@@ -106,6 +106,11 @@ tools\build_cuda.bat
 （`SHUYI_CUDA_ROOT` 可改这个位置）。仓库里的 `build-cuda` 是指向该构建树的 junction，
 所以 `../build-cuda` 那套引擎发现和打包脚本照旧。
 
+Windows 上改动引擎、搜索或 CUDA 自对弈后，**必须至少通过上述 MSVC + nvcc 构建，且 CUDA
+引擎目标必须实际编译成功**。仓库里的 `build/` 是 MinGW CPU 快测目录（`SHUYI_CUDA=OFF`），
+其测试只能作补充，不能代替 CUDA 验收，也不要把它当作发布或服务器部署产物。验证
+`shuyi_selfplay_gpu` 时还要在同一 ASCII 构建树配置 `-DSHUYI_BUILD_TOOLS=ON`，并显式编译该目标。
+
 出安装包（界面包 + 引擎包 + 源码包）：
 
 ```bash

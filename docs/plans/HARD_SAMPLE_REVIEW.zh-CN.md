@@ -107,6 +107,12 @@
 
 这些指标用于检查标签管线，不作为要求逐项显著的棋力实验。棋力继续由现有逐代对局和跨代榜单观察趋势。
 
+## 第一版落地参数与验证（2026-12-20）
+
+实现复用 `--rebound-visits`，不增加自动训练脚本参数。每个分块对有效根分别取 surprise 与 search error 的 q90，双高根按 `surprise × search error` 排序，每块最多复核 8 个；每条主线或分支的回升与分歧复核共享两次付费上限。没有 search error 头的模型跳过额外根评估，精确求解成功的尾盘不进入分歧复核。
+
+本地 Windows 验收已用 MSVC + nvcc 实际编译 CUDA 引擎和 `shuyi_selfplay_gpu`；`searchcheck`、v5 CUDA parity、引擎与协议相关六项测试通过。真实 v9 模型的 2 局短自对弈触发 4 次分歧复核、增加 66 visits，训练器读取了全部 104 行，policy 行和均为 1、非法着法概率质量为 0。无 search error 头的旧模型短自对弈为零分歧复核，精确尾盘仍生成精确行。上述只验证标签链路，不声称棋力收益。
+
 ## 实施步骤
 
 ### 1. 主引擎先保持一致
@@ -123,7 +129,9 @@
 
 ### 4. 短链路正确性验证
 
-使用小规模自对弈检查：
+先在 Windows 的 ASCII junction 构建树中用 MSVC + nvcc 编译 CUDA 引擎和
+`shuyi_selfplay_gpu`；MinGW 的 CPU 测试只能补充，不能替代 CUDA 构建与 `searchcheck`。
+再使用小规模自对弈检查：
 
 - 复核是在原树上增加 visits；
 - 回升与困难复核不会绕过共享上限；

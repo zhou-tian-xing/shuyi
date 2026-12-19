@@ -817,6 +817,7 @@ struct ModelSlot {
     Ruleset ruleset = kDefaultRuleset;
     bool aInput = true;
     bool scoreHead = true;
+    bool searchErrorHead = false;
     bool v5 = false;
 };
 
@@ -855,6 +856,7 @@ public:
                 slot.ruleset = cpu->ruleset();
                 slot.aInput = true;    // v5 always reads A
                 slot.scoreHead = true; // and always carries a score head
+                slot.searchErrorHead = cpu->hasSearchError();
                 slot.cpuV5 = std::move(cpu);
                 slot.gpuV5 = std::move(gpu);
             } else {
@@ -905,6 +907,7 @@ public:
     double a() const { return a_; }
     bool aInput() const { return slots_[0].aInput; }
     bool hasScoreHead(int index) const { return slots_[index].scoreHead; }
+    bool hasSearchError(int index) const { return slots_[index].searchErrorHead; }
     bool isV5(int index) const { return slots_[index].v5; }
 
     int planes(int index) const { return slots_[index].planes; }
@@ -968,6 +971,8 @@ private:
 };
 // --------------------------------------------------------------- samples ---
 
+enum class ReviewKind : std::uint8_t { None, Rebound, Divergence };
+
 struct Sample {
     std::uint8_t side = 0;
     std::array<std::int8_t, kCells> board{};
@@ -1000,6 +1005,7 @@ struct Sample {
     float surprise = 0.0f;
     bool exact = false;  // In-memory only; exact rows are always written once.
     bool rebound = false;
+    ReviewKind reviewKind = ReviewKind::None;
     float valueBeforeReview = -1.0f;  // In-memory diagnostic for a reviewed root.
 };
 
@@ -1198,9 +1204,12 @@ struct Search {
     int leadingSide = 0;  // +1 Red, -1 Black, 0 neither.
     int leadingStreak = 0;
     bool decided = false;
-    int paidReboundReviews = 0;
+    int paidReviews = 0;
     float valueBeforeReview = -1.0f;
     bool confirmedRebound = false;
+    ReviewKind reviewKind = ReviewKind::None;
+    std::vector<float> policyBeforeReview;
+    int top1BeforeReview = -1;
     int reboundRows = 0;
 };
 
@@ -1548,6 +1557,50 @@ double meanRootValue(const Tree& tree) {
     return weight > 0 ? std::clamp(sum / weight, 0.0, 1.0) : 0.5;
 }
 
+struct RootTarget {
+    std::array<float, kNnPolicy> policy{};
+    double value = 0.5;
+    double surprise = 0.0;
+    int top1 = -1;
+};
+
+RootTarget measureRoot(const Tree& tree) {
+    RootTarget out;
+    const int begin = tree.firstEdge[0];
+    const int end = begin + tree.edgeCount[0];
+    double total = 0.0;
+    for (int e = begin; e < end; ++e) total += tree.edges[e].visits;
+    if (total <= 0.0) return out;
+    out.value = meanRootValue(tree);
+    for (int e = begin; e < end; ++e) {
+        const Move move = tree.move[e];
+        if (isPass(move)) continue;
+        const int index = move.cell * kNumbers + move.number - 1;
+        const double target = tree.edges[e].visits / total;
+        out.policy[index] = static_cast<float>(target);
+        if (out.top1 < 0 || target > out.policy[out.top1]) out.top1 = index;
+        if (target > 0.0) {
+            const double prior = tree.edges[e].prior > 1e-9 ? tree.edges[e].prior : 1e-9;
+            out.surprise += target * std::log(target / prior);
+        }
+    }
+    out.surprise = std::max(0.0, out.surprise);
+    return out;
+}
+
+double policyKl(const std::array<float, kNnPolicy>& next,
+                const std::vector<float>& previous) {
+    if (previous.size() != next.size()) return 0.0;
+    double kl = 0.0;
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        const double p = next[i];
+        if (p <= 0.0) continue;
+        const double q = std::max(1e-9, static_cast<double>(previous[i]));
+        kl += p * std::log(p / q);
+    }
+    return std::max(0.0, kl);
+}
+
 double redWinRate(double moverValue, int mover) {
     return mover == 0 ? moverValue : 1.0 - moverValue;
 }
@@ -1609,7 +1662,8 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
     }
     if (bestEdge < 0 || total <= 0.0) return false;
 
-    const double rootValue = meanRootValue(tree);
+    const RootTarget target = measureRoot(tree);
+    const double rootValue = target.value;
     if (o.mode == "selfplay") trackDecided(g, o, redWinRate(rootValue, root.side));
 
     // A forced pass has no policy entry, so it is not a training position.
@@ -1621,23 +1675,14 @@ bool advance(Search& g, const Options& o, int moveNo, bool sample, bool temperat
         out.hand = root.rem;
         out.ply = root.ply;
         out.game = 0;
-        for (int e = begin; e < end; ++e) {
-            out.policy[tree.move[e].cell * kNumbers + (tree.move[e].number - 1)] =
-                static_cast<float>(tree.edges[e].visits / total);
-        }
+        out.policy = target.policy;
         out.rootValue = static_cast<float>(rootValue);
-        // KL(target || prior) over the root's expanded moves.  The prior already
-        // carries the Dirichlet noise, which is the quantity KataGo weights by.
-        double surprise = 0.0;
-        for (int e = begin; e < end; ++e) {
-            const double target = tree.edges[e].visits / total;
-            if (target <= 0.0) continue;
-            const double prior = tree.edges[e].prior > 1e-9 ? tree.edges[e].prior : 1e-9;
-            surprise += target * static_cast<double>(std::log(target / prior));
-        }
-        out.surprise = static_cast<float>(surprise < 0.0 ? 0.0 : surprise);
-        if (g.confirmedRebound) {
+        out.surprise = static_cast<float>(target.surprise);
+        if (g.reviewKind != ReviewKind::None) {
+            out.reviewKind = g.reviewKind;
             out.valueBeforeReview = g.valueBeforeReview;
+        }
+        if (g.confirmedRebound) {
             markReboundRow(g, out);
             markPreviousReboundRow(g, root.ply);
         }
@@ -1893,6 +1938,46 @@ struct ReboundStats {
     }
 };
 
+struct ReviewStats {
+    long long extraVisits = 0;
+    long long labeledReviews = 0;
+    long long changedTargets = 0;
+    long long top1Changes = 0;
+    double policyKl = 0.0;
+    double valueChange = 0.0;
+    double seconds = 0.0;
+
+    void add(const ReviewStats& other) {
+        extraVisits += other.extraVisits;
+        labeledReviews += other.labeledReviews;
+        changedTargets += other.changedTargets;
+        top1Changes += other.top1Changes;
+        policyKl += other.policyKl;
+        valueChange += other.valueChange;
+        seconds += other.seconds;
+    }
+};
+
+struct DivergenceStats {
+    long long candidates = 0;
+    long long reviews = 0;
+    long long missingSearchError = 0;
+    long long nonFiniteSearchError = 0;
+    long long chunks = 0;
+    double surpriseThresholdSum = 0.0;
+    double errorThresholdSum = 0.0;
+
+    void add(const DivergenceStats& other) {
+        candidates += other.candidates;
+        reviews += other.reviews;
+        missingSearchError += other.missingSearchError;
+        nonFiniteSearchError += other.nonFiniteSearchError;
+        chunks += other.chunks;
+        surpriseThresholdSum += other.surpriseThresholdSum;
+        errorThresholdSum += other.errorThresholdSum;
+    }
+};
+
 struct ChunkResult {
     std::vector<Sample> samples;
     std::vector<std::array<float, 4>> dbg;
@@ -1914,6 +1999,8 @@ struct ChunkResult {
     long long exactNodes = 0;
     double exactSeconds = 0.0;
     ReboundStats rebound;
+    ReviewStats review;
+    DivergenceStats divergence;
 };
 
 bool finishExactTail(Search& game, const Options& o, ChunkResult& stats) {
@@ -2021,29 +2108,163 @@ double rootVisits(const Search& s) {
     return sum;
 }
 
-void reviewRebounds(Evaluator& evaluator, std::vector<Search>& games, const std::vector<int>& active,
-                    std::vector<int>& pending, std::vector<int>& live, Scratch& scratch,
-                    const Options& o, ChunkResult& out) {
+constexpr int kMaxPaidReviews = 2;
+constexpr int kMaxDivergenceReviews = 8;
+
+std::vector<float> rootSearchErrors(Evaluator& evaluator, const std::vector<Search>& games,
+                                    const std::vector<int>& active, Scratch& scratch) {
+    const int n = static_cast<int>(active.size());
+    scratch.searchErrors.assign(n, -1.0f);
+    bool anyHead = false;
+    for (int net = 0; net < evaluator.count(); ++net) anyHead |= evaluator.hasSearchError(net);
+    if (!anyHead || n == 0) return scratch.searchErrors;
+    scratch.logits.assign(static_cast<std::size_t>(n) * kNnPolicy, 0.0f);
+    scratch.values.assign(n, 0.5f);
+    for (int net = 0; net < evaluator.count(); ++net) {
+        scratch.group.clear();
+        scratch.slot.clear();
+        for (int i = 0; i < n; ++i) {
+            const Search& game = games[active[i]];
+            if (game.net == net) {
+                scratch.group.push_back(game.tree.nodes[0]);
+                scratch.slot.push_back(i);
+            }
+        }
+        if (scratch.group.empty()) continue;
+        scratch.groupLogits.resize(scratch.group.size() * kNnPolicy);
+        scratch.groupValues.resize(scratch.group.size());
+        scratch.groupSearchErrors.assign(scratch.group.size(), -1.0f);
+        evaluator.eval(net, scratch.group.data(), static_cast<int>(scratch.group.size()),
+                       scratch.groupLogits.data(), scratch.groupValues.data(), nullptr,
+                       scratch.groupSearchErrors.data());
+        for (std::size_t k = 0; k < scratch.slot.size(); ++k) {
+            scratch.searchErrors[scratch.slot[k]] = scratch.groupSearchErrors[k];
+        }
+    }
+    return scratch.searchErrors;
+}
+
+struct DivergenceMetric {
+    int index = -1;
+    double surprise = 0.0;
+    double searchError = -1.0;
+    bool eligible = false;
+};
+
+std::vector<int> selectDivergenceReviews(const std::vector<DivergenceMetric>& metrics,
+                                         DivergenceStats& stats) {
+    std::vector<double> surprises;
+    std::vector<double> errors;
+    for (const DivergenceMetric& metric : metrics) {
+        if (!std::isfinite(metric.searchError)) {
+            ++stats.nonFiniteSearchError;
+        } else if (metric.searchError < 0.0) {
+            ++stats.missingSearchError;
+        } else {
+            surprises.push_back(metric.surprise);
+            errors.push_back(metric.searchError);
+        }
+    }
+    std::vector<int> selected;
+    if (errors.empty()) return selected;
+    std::sort(surprises.begin(), surprises.end());
+    std::sort(errors.begin(), errors.end());
+    const auto q90 = [](const std::vector<double>& values) {
+        return values[static_cast<std::size_t>(0.90 * (values.size() - 1))];
+    };
+    const double surpriseThreshold = q90(surprises);
+    const double errorThreshold = q90(errors);
+    ++stats.chunks;
+    stats.surpriseThresholdSum += surpriseThreshold;
+    stats.errorThresholdSum += errorThreshold;
+    std::vector<const DivergenceMetric*> candidates;
+    for (const DivergenceMetric& metric : metrics) {
+        if (metric.eligible && std::isfinite(metric.searchError) && metric.searchError >= 0.0 &&
+            metric.surprise >= surpriseThreshold && metric.searchError >= errorThreshold) {
+            candidates.push_back(&metric);
+        }
+    }
+    stats.candidates += static_cast<long long>(candidates.size());
+    std::sort(candidates.begin(), candidates.end(), [](const auto* a, const auto* b) {
+        const double sa = a->surprise * a->searchError;
+        const double sb = b->surprise * b->searchError;
+        return sa != sb ? sa > sb : a->index < b->index;
+    });
+    const int count = std::min<int>(kMaxDivergenceReviews, candidates.size());
+    selected.reserve(count);
+    for (int i = 0; i < count; ++i) selected.push_back(candidates[i]->index);
+    return selected;
+}
+
+bool prepareReview(Search& game, ReviewKind kind, int cap, int index, std::vector<int>& pending) {
+    const int have = static_cast<int>(rootVisits(game));
+    game.budget = std::max(0, cap - have);
+    if (game.budget > 0) {
+        if (game.paidReviews >= kMaxPaidReviews) return false;
+        ++game.paidReviews;
+    }
+    const RootTarget before = measureRoot(game.tree);
+    game.ticksDone = 0;
+    game.valueBeforeReview = static_cast<float>(before.value);
+    game.reviewKind = kind;
+    game.policyBeforeReview.assign(before.policy.begin(), before.policy.end());
+    game.top1BeforeReview = before.top1;
+    pending.push_back(index);
+    return true;
+}
+
+void reviewDifficultRoots(Evaluator& evaluator, std::vector<Search>& games,
+                          const std::vector<int>& active, std::vector<int>& pending,
+                          std::vector<int>& live, Scratch& scratch,
+                          const Options& o, ChunkResult& out) {
+    const auto started = std::chrono::steady_clock::now();
     pending.clear();
     const int cap = std::max({o.reboundVisits, o.visits, o.fullVisits});
-    constexpr int maxPaidReviews = 2;
+    std::vector<bool> selected(games.size(), false);
     for (int index : active) {
         Search& game = games[index];
         game.confirmedRebound = false;
+        game.reviewKind = ReviewKind::None;
+        game.valueBeforeReview = -1.0f;
+        game.policyBeforeReview.clear();
+        game.top1BeforeReview = -1;
         if (!game.decided) continue;
         const int have = static_cast<int>(rootVisits(game));
         if (have <= 0) continue;
         const double value = meanRootValue(game.tree);
         if (!reboundCandidate(game, redWinRate(value, game.tree.nodes[0].side))) continue;
         ++out.rebound.candidates;
-        game.budget = std::max(0, cap - have);
-        if (game.budget > 0 && game.paidReboundReviews >= maxPaidReviews) continue;
-        if (game.budget > 0) ++game.paidReboundReviews;
-        game.ticksDone = 0;
-        game.valueBeforeReview = static_cast<float>(value);
-        pending.push_back(index);
-        ++out.rebound.reviews;
+        if (prepareReview(game, ReviewKind::Rebound, cap, index, pending)) {
+            selected[index] = true;
+            ++out.rebound.reviews;
+        }
     }
+
+    const std::vector<float> errors = rootSearchErrors(evaluator, games, active, scratch);
+    std::vector<DivergenceMetric> metrics;
+    metrics.reserve(active.size());
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        const int index = active[i];
+        Search& game = games[index];
+        const Tree& tree = game.tree;
+        const int begin = tree.firstEdge[0];
+        const int end = begin + tree.edgeCount[0];
+        const bool passOnly = end - begin == 1 && isPass(tree.move[begin]);
+        const RootTarget target = measureRoot(tree);
+        if (target.top1 < 0 || passOnly) continue;
+        const int have = static_cast<int>(rootVisits(game));
+        const bool eligible = !selected[index] && game.budgetFull &&
+                              game.paidReviews < kMaxPaidReviews && have < cap;
+        metrics.push_back({index, target.surprise, errors[i], eligible});
+    }
+    for (int index : selectDivergenceReviews(metrics, out.divergence)) {
+        Search& game = games[index];
+        if (prepareReview(game, ReviewKind::Divergence, cap, index, pending)) {
+            selected[index] = true;
+            ++out.divergence.reviews;
+        }
+    }
+
     while (true) {
         live.clear();
         for (int index : pending) {
@@ -2051,16 +2272,31 @@ void reviewRebounds(Evaluator& evaluator, std::vector<Search>& games, const std:
         }
         if (live.empty()) break;
         tick(evaluator, games, live, scratch, o, o.stats ? &out.timing : nullptr);
-        out.rebound.extraVisits += static_cast<long long>(live.size());
-        for (int index : live) ++games[index].ticksDone;
+        out.review.extraVisits += static_cast<long long>(live.size());
+        for (int index : live) {
+            Search& game = games[index];
+            if (game.reviewKind == ReviewKind::Rebound) ++out.rebound.extraVisits;
+            ++game.ticksDone;
+        }
     }
     for (int index : pending) {
         Search& game = games[index];
-        if (confirmRebound(game, meanRootValue(game.tree))) {
+        const RootTarget after = measureRoot(game.tree);
+        const double kl = policyKl(after.policy, game.policyBeforeReview);
+        const double change = std::fabs(after.value - game.valueBeforeReview);
+        out.review.policyKl += kl;
+        out.review.valueChange += change;
+        if (after.top1 != game.top1BeforeReview) ++out.review.top1Changes;
+        if (kl >= 0.05 || change >= 0.05 || after.top1 != game.top1BeforeReview) {
+            ++out.review.changedTargets;
+        }
+        if (game.reviewKind == ReviewKind::Rebound && confirmRebound(game, after.value)) {
             game.budgetFull = true;
             ++out.rebound.confirmed;
         }
     }
+    out.review.seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
 }
 
 int runSearchCheck() {
@@ -2093,6 +2329,24 @@ int runSearchCheck() {
     }
     if (!rebound.samples.front().rebound || rebound.reboundRows != 4 ||
         rebound.samples.back().rebound) return 1;
+
+    DivergenceStats divergenceStats;
+    std::vector<DivergenceMetric> metrics;
+    for (int i = 0; i < 20; ++i) {
+        metrics.push_back({i, (i + 1) / 20.0, (i + 1) / 20.0, true});
+    }
+    const std::vector<int> divergence = selectDivergenceReviews(metrics, divergenceStats);
+    if (divergence.empty() || divergence.front() != 19 || divergence.size() > kMaxDivergenceReviews ||
+        divergenceStats.candidates != static_cast<long long>(divergence.size())) return 1;
+    metrics[0].surprise = 100.0;  // High surprise with low search error is not a candidate.
+    metrics[1].searchError = 100.0;  // High search error with low surprise is not one either.
+    const std::vector<int> crossed = selectDivergenceReviews(metrics, divergenceStats);
+    if (std::find(crossed.begin(), crossed.end(), 0) != crossed.end() ||
+        std::find(crossed.begin(), crossed.end(), 1) != crossed.end()) return 1;
+    for (DivergenceMetric& metric : metrics) metric.searchError = -1.0;
+    if (!selectDivergenceReviews(metrics, divergenceStats).empty() ||
+        divergenceStats.missingSearchError != 20) return 1;
+
     if (totalMarginFromMover(4.0, 0, 0.5) != 4.5 ||
         totalMarginFromMover(4.0, 1, 0.5) != 3.5 ||
         totalMarginFromMover(-4.0, 0, -0.5) != -4.5 ||
@@ -2106,6 +2360,13 @@ int runSearchCheck() {
     Search game;
     Node board;
     board.rem.fill(3);
+    Search budgeted;
+    budgeted.tree.reset(board);
+    std::vector<int> budgetPending;
+    if (!prepareReview(budgeted, ReviewKind::Rebound, 512, 0, budgetPending) ||
+        !prepareReview(budgeted, ReviewKind::Divergence, 512, 0, budgetPending) ||
+        prepareReview(budgeted, ReviewKind::Divergence, 512, 0, budgetPending) ||
+        budgeted.paidReviews != kMaxPaidReviews || budgetPending.size() != 2) return 1;
     game.tree.reset(board);
     const int child = game.tree.newNode(board);
     expand(game, o, child, logits.data());
@@ -2135,7 +2396,11 @@ int runSearchCheck() {
         }
     }
     if (!trackedEdge || std::abs(priorSum - 1.0) > 1e-6) return 1;
-    if (!advance(game, o, 0, true, false) || game.samples.size() != 1) return 1;
+    game.reviewKind = ReviewKind::Divergence;
+    game.valueBeforeReview = 0.25f;
+    if (!advance(game, o, 0, true, false) || game.samples.size() != 1 ||
+        game.samples.front().reviewKind != ReviewKind::Divergence ||
+        game.samples.front().valueBeforeReview != 0.25f) return 1;
     const auto& policy = game.samples.front().policy;
     if (std::abs(std::accumulate(policy.begin(), policy.end(), 0.0) - 1.0) > 1e-6) return 1;
     o.branchProb = 1.0;
@@ -2195,7 +2460,7 @@ int runSearchCheck() {
     if (!finishExactTail(exactRebound, o, stats) || stats.rebound.exactDisagreements != 1 ||
         !exactRebound.samples.front().rebound || !exactRebound.samples.back().exact ||
         exactRebound.samples.back().rebound) return 1;
-    std::puts("searchcheck: promotion, branch labels, rebound state and exact-tail targets passed");
+    std::puts("searchcheck: promotion, branch labels, shared reviews, divergence triggers and exact-tail targets passed");
     return 0;
 }
 
@@ -2268,7 +2533,9 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 for (int g : live) ++games[static_cast<std::size_t>(g)].ticksDone;
             }
         }
-        if (o.reboundVisits > 0) reviewRebounds(evaluator, games, active, reviews, live, scratch, o, out);
+        if (o.reboundVisits > 0) {
+            reviewDifficultRoots(evaluator, games, active, reviews, live, scratch, o, out);
+        }
         if (o.depthStats) {
             for (int g : active) {
                 accumulateDepth(games[static_cast<std::size_t>(g)].tree, out);
@@ -2309,7 +2576,10 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 out.samples.push_back(sample);
                 ++out.rebound.extraRows;
             }
-            if (sample.valueBeforeReview >= 0.0f) {
+            if (sample.reviewKind != ReviewKind::None) {
+                ++out.review.labeledReviews;
+            }
+            if (sample.reviewKind == ReviewKind::Rebound) {
                 ++out.rebound.labeledReviews;
                 out.rebound.beforeError += std::fabs(sample.valueBeforeReview - sample.value);
                 out.rebound.afterError += std::fabs(sample.rootValue - sample.value);
@@ -2340,7 +2610,7 @@ ChunkResult playSelfplayChunk(Evaluator& evaluator, const Options& o, int start,
                 const double share = sample.surprise / surpriseSum;
                 weight = (1.0 - o.surpriseWeight) + o.surpriseWeight * share * n;
             }
-            if (sample.rebound) weight = std::max(1.0, weight);
+            if (sample.rebound || sample.reviewKind != ReviewKind::None) weight = std::max(1.0, weight);
             if (weight > o.surpriseCap) weight = o.surpriseCap;
             const int whole = static_cast<int>(weight);
             for (int copy = 0; copy < whole; ++copy) out.samples.push_back(sample);
@@ -2378,6 +2648,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
     long long exactNodes = 0;
     double exactSeconds = 0.0;
     ReboundStats rebound;
+    ReviewStats review;
+    DivergenceStats divergence;
 
     // A "batch" is one CUDA call's worth of games.  `--groups` runs several of
     // them at once, each on its own thread with its own model instance and
@@ -2507,6 +2779,8 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
         exactNodes += r.exactNodes;
         exactSeconds += r.exactSeconds;
         rebound.add(r.rebound);
+        review.add(r.review);
+        divergence.add(r.divergence);
     }
 
     const double seconds =
@@ -2564,6 +2838,17 @@ int runSelfplay(Evaluator& evaluator, const Options& o) {
                     rebound.candidates, rebound.reviews, rebound.confirmed, rebound.extraVisits,
                     rebound.extraRows, rebound.exactDisagreements, rebound.labeledReviews,
                     rebound.beforeError, rebound.afterError);
+        std::printf("HARD_REVIEW extra_visits=%lld labeled_reviews=%lld changed_targets=%lld "
+                    "top1_changes=%lld policy_kl_sum=%.6f root_value_abs_change_sum=%.6f seconds=%.3f\n",
+                    review.extraVisits, review.labeledReviews, review.changedTargets,
+                    review.top1Changes, review.policyKl, review.valueChange, review.seconds);
+        std::printf("DIVERGENCE candidates=%lld reviews=%lld missing_search_error=%lld "
+                    "nonfinite_search_error=%lld chunks=%lld surprise_q90_mean=%.6f "
+                    "search_error_q90_mean=%.6f\n",
+                    divergence.candidates, divergence.reviews, divergence.missingSearchError,
+                    divergence.nonFiniteSearchError, divergence.chunks,
+                    divergence.chunks ? divergence.surpriseThresholdSum / divergence.chunks : 0.0,
+                    divergence.chunks ? divergence.errorThresholdSum / divergence.chunks : 0.0);
     }
     reportTargets(all, o.ruleset);
     // 诊断（`SHUYI_DBG_SAMPLES=1`）：语料行的目标里有多少访问是"继承来的"。

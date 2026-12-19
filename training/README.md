@@ -302,6 +302,14 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 > 模型名、吞吐、局数和排名会随训练变化，实时榜单看
 > [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
 
+### 2026-12-20 · 困难局面分歧复核与自动接管
+
+在原有回升复核入口上增加模型—搜索分歧复核，复用 `--rebound-visits`，不增加训练脚本参数或改变 `SYSELF7` 格式。每个自对弈分块分别计算 surprise 和根 search error 的 q90；两者都不低于各自 q90、可写训练行且仍能补 visits 的根成为候选，按 `surprise × search error` 排序，每块最多复核 8 个。没有 search error 头的旧模型不增加网络前向，只走原回升路径；精确求解成功的尾盘不进入分歧复核。
+
+回升与分歧共用每条主线或分支最多两次付费复核。复核保留原树，目标取复核预算、普通预算和满算预算的最大值，写出的 policy 和 `rootValue` 都在补搜完成后重新计算；主 value、终局 score 和 ownership 仍由真实终局或精确解标记。复核行沿用 surprise 写入上限，并保证至少写一次。`HARD_REVIEW` 和 `DIVERGENCE` 记录额外 visits、复核耗时、目标变化、top-1 变化、策略 KL、根值变化以及 search error 异常；`REBOUND` 原统计保留。
+
+Windows 验收使用 ASCII junction 构建树中的 MSVC + nvcc，实际编译 CUDA 引擎和 `shuyi_selfplay_gpu`，并运行 `searchcheck`、v5 CUDA parity 和相关引擎测试；MinGW CPU 测试只能补充。部署时在独立目录构建和检查，看守过程等待 gen_008 当前自对弈 PID 自然退出，再原子替换 `build/shuyi_selfplay_absolute_ownership`。后续代际的新进程因此自动启用分歧复核，不打断 gen_008 的语料生成、训练和评测。方案见[困难局面复核](../docs/plans/HARD_SAMPLE_REVIEW.zh-CN.md)。
+
 ### 2026-12-19 · 回升复核接入后的两代结果
 
 s1415051（gen_005）生成 gen_006 数据时接入针对尾盘“已分”误判的回升复核。gen_006 的日志显示 `continuation preserved=2048/6000`，续跑 3952 局启用；gen_007 的 6000 局全部启用。复核统计：gen_006 候选 1142、复核 1074、确认 815、额外样本 1545 条、精确求解反例 6 次；gen_007 对应 1817、1715、1270、2396 条、10 次。

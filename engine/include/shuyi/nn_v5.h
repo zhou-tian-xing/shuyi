@@ -207,6 +207,7 @@ public:
     bool ownership(const Position& position, double aValue,
                    std::array<float, kCells>& out) const;
     bool hasOwnership() const { return hasOwnership_; }
+    bool hasSearchError() const { return !searchErrorW_.empty(); }
 
 private:
     bool loadHeader(std::string* error);
