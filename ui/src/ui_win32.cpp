@@ -3515,14 +3515,24 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
     }
 
     if (g_ownership != OwnershipMode::Off && showsAnalysisNow()) {
-        const auto owned = g_position.absoluteOwnership();
+        Bitboard balanced;
+        const auto owned = g_position.absoluteOwnership(&balanced);
         const int inset = std::max(1, cell / 20);
         const int length = std::max(2, cell / 7);
         for (int square = 0; square < kCells; ++square) {
             const bool red = owned[0].test(square);
-            if (!red && !owned[1].test(square)) continue;
+            const bool neutral = balanced.test(square);
+            if (!red && !owned[1].test(square) && !neutral) continue;
             const int x = board.left + xOf(square) * cell;
             const int y = board.top + (8 - yOf(square)) * cell;
+            if (neutral) {
+                const int center = x + cell / 2;
+                const int top = y + inset + scale(2);
+                line(dc, center - length / 2, top, center + length / 2, top, kMuted, scale(1));
+                line(dc, center - length / 2, top + scale(3), center + length / 2, top + scale(3),
+                     kMuted, scale(1));
+                continue;
+            }
             const COLORREF ink = red ? kRed : kBlack;
             line(dc, x + inset, y + inset + length, x + inset + length, y + inset, ink, scale(2));
             line(dc, x + cell - inset - length, y + cell - inset,

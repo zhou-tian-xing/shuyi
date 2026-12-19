@@ -58,6 +58,7 @@ constexpr int kResInputPlanesV3 = 37;       // explicit hand-count planes
 constexpr int kControlInputPlanes = 40;     // cross maxima and current scoring control
 constexpr int kAbsoluteOwnershipInputPlanes = 41; // certified control
 constexpr int kLegacyAbsoluteOwnershipInputPlanes = 42; // plus broadcast count
+constexpr int kAbsoluteBalanceInputPlanes = 42; // with 25 globals, plane 41 is certified balance
 constexpr int kResChannels = 16;
 constexpr int kResBlocks = 2;
 constexpr int kResGlobalFeaturesV3 = 22;    // v3: hands, side, raw, ply, empty
@@ -96,7 +97,7 @@ struct NnOutput {
 //   `out` holds planes * kCells floats  (fixed layout, see buildFeaturePlanes)
 //   `out` holds globals floats          (22-wide ignores A; 24-wide reads it)
 float buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                         float* out, Ruleset ruleset = kDefaultRuleset);
+                         float* out, Ruleset ruleset = kDefaultRuleset, bool absoluteBalance = false);
 void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
                   int globals, float* out);
 void buildNbtftInputs(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,

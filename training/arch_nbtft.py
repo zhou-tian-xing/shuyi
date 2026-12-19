@@ -31,6 +31,7 @@ PLANES = 37
 CONTROL_PLANES = 40
 ABSOLUTE_OWNERSHIP_PLANES = 41
 LEGACY_ABSOLUTE_OWNERSHIP_PLANES = 42
+ABSOLUTE_BALANCE_PLANES = 42
 GLOBALS = 24
 ABSOLUTE_OWNERSHIP_GLOBALS = 25
 CELLS = 81
@@ -419,7 +420,8 @@ class NbtftNet(nn.Module):
         if self.nested_transformer and (self.trunk != ("nbt3tf",) * 8 or
                 (input_planes, globals_) not in ((CONTROL_PLANES, GLOBALS),
                                                  (LEGACY_ABSOLUTE_OWNERSHIP_PLANES, GLOBALS),
-                                                 (ABSOLUTE_OWNERSHIP_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS)) or
+                                                 (ABSOLUTE_OWNERSHIP_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS),
+                                                 (ABSOLUTE_BALANCE_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS)) or
                 (channels, mid, heads, ownership_classes) != (768, 256, 8, 3)
                 or not wide_heads):
             raise ValueError("invalid nested Transformer architecture")
@@ -581,7 +583,17 @@ FEATURE_VERSIONS = {CONTROL_PLANES: CONTROL_FEATURE_VERSION,
 def valid_global_width(planes, globals_):
     if planes == ABSOLUTE_OWNERSHIP_PLANES:
         return globals_ == ABSOLUTE_OWNERSHIP_GLOBALS
+    if has_absolute_balance(planes, globals_):
+        return True
     return globals_ in (22, GLOBALS)
+
+
+def has_absolute_balance(planes, globals_):
+    return (planes, globals_) == (ABSOLUTE_BALANCE_PLANES, ABSOLUTE_OWNERSHIP_GLOBALS)
+
+
+def feature_version(planes, globals_):
+    return 5 if has_absolute_balance(planes, globals_) else FEATURE_VERSIONS.get(planes, FEATURE_VERSION)
 
 
 def can_expand_globals(planes, globals_, new_planes, new_globals):
@@ -718,7 +730,7 @@ def save_v5(model, path, ruleset=2):
     if model.ownership_head.conv.out_channels == OWN_CLASSES:
         flags |= FLAG_TERRITORY
     planes = model.stem_conv.in_channels
-    features = FEATURE_VERSIONS.get(planes, FEATURE_VERSION)
+    features = feature_version(planes, model.stem_global.in_features)
     version = NESTED_TF_VERSION if model.nested_transformer else WIDE_VERSION if model.wide_heads else VERSION
     if getattr(model.value_head, "search_error_head", None) is not None:
         if not model.nested_transformer:
@@ -765,7 +777,7 @@ def load_v5(path, model=None):
                               LEGACY_ABSOLUTE_OWNERSHIP_PLANES)
             or not valid_global_width(planes, globals_)):
         raise ValueError(f"unsupported shape v{version} {planes} planes {globals_} globals")
-    if features != FEATURE_VERSIONS.get(planes, FEATURE_VERSION):
+    if features != feature_version(planes, globals_):
         raise ValueError(f"unsupported feature layout {features}")
     _KIND_NAMES = {KIND_NBT: "nbt", KIND_NBT_NESTED: "nbt2", KIND_ATTENTION: "tf", 3: "nbt3tf"}
     codes = [(kinds >> (2 * i)) & 0b11 for i in range(blocks)]
@@ -813,7 +825,9 @@ def load_v5(path, model=None):
             put(stem.weight)
         elif (planes, stem.in_channels) in ((PLANES, CONTROL_PLANES),
                                              (CONTROL_PLANES, LEGACY_ABSOLUTE_OWNERSHIP_PLANES),
-                                             (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)):
+                                             (CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES)) or (
+                planes == ABSOLUTE_OWNERSHIP_PLANES and
+                has_absolute_balance(stem.in_channels, model.stem_global.in_features)):
             stem.weight.zero_()
             put(stem.weight[:, :planes])
         elif expand_globals and planes == LEGACY_ABSOLUTE_OWNERSHIP_PLANES:

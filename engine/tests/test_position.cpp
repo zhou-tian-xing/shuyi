@@ -112,6 +112,20 @@ void testAbsoluteOwnership() {
     CHECK(board.absoluteOwnership()[0].test(index(1, 1)));
     CHECK(!board.absoluteOwnership()[0].test(index(2, 1))); // a 9 on d2 can tie c2
     CHECK(board.play({index(3, 1), 9}));
+    Bitboard balanced;
+    board.absoluteOwnership(&balanced);
+    CHECK(balanced.test(index(2, 1))); // Neither side can exceed 9.
+    CHECK(!balanced.test(index(1, 1))); // An outright red claim.
+    CHECK(!balanced.test(index(8, 8))); // Both players can still reach it.
+    std::array<float, kAbsoluteBalanceInputPlanes * kCells> spatial{};
+    std::array<float, kAbsoluteOwnershipGlobalFeatures> global{};
+    std::array<std::int8_t, kCells> stones{};
+    for (int cell = 0; cell < kCells; ++cell) stones[cell] = board.stoneAt(cell);
+    buildNbtftInputs(stones, board.ply(), board.rawScore(), 0.5,
+                     kAbsoluteBalanceInputPlanes, kAbsoluteOwnershipGlobalFeatures,
+                     spatial.data(), global.data(), board.ruleset());
+    CHECK(spatial[41 * kCells + index(2, 1)] == 1.0f);
+    CHECK(spatial[41 * kCells + index(1, 1)] == 0.0f);
     CHECK(!board.absoluteOwnership()[0].test(index(2, 1)));
     CHECK(!board.absoluteOwnership()[1].test(index(2, 1)));
     board.setRuleset(Ruleset::Classic);

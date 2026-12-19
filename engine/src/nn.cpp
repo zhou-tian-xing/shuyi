@@ -363,7 +363,7 @@ bool PolicyValueNet::load(const std::string& path, std::string* error) {
 }
 
 float buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, int planes,
-                         float* out, Ruleset ruleset) {
+                         float* out, Ruleset ruleset, bool absoluteBalance) {
     std::fill(out, out + static_cast<std::size_t>(planes) * kCells, 0.0f);
     std::array<std::array<int, 10>, 2> counts{};
     for (int cell = 0; cell < kCells; ++cell) {
@@ -424,16 +424,19 @@ float buildFeaturePlanes(const std::array<std::int8_t, kCells>& board, int ply, 
             while (n > 0 && counts[side][n] >= kPiecesPerNumber) --n;
             largest[side] = n;
         }
+        Bitboard balanced;
         const auto owned = absoluteOwnership(numbers, empty, largest,
-                                             (ply & 1) ? Player::Black : Player::Red, ruleset);
+                                             (ply & 1) ? Player::Black : Player::Red, ruleset,
+                                             absoluteBalance ? &balanced : nullptr);
         int difference = 0;
         for (int cell = 0; cell < kCells; ++cell) {
             const int control = static_cast<int>(owned[0].test(cell)) - owned[1].test(cell);
             out[40 * kCells + cell] = static_cast<float>(control);
+            if (absoluteBalance) out[41 * kCells + cell] = static_cast<float>(balanced.test(cell));
             difference += control;
         }
         const float normalized = static_cast<float>(difference) / kCells;
-        if (planes == kLegacyAbsoluteOwnershipInputPlanes) {
+        if (planes == kLegacyAbsoluteOwnershipInputPlanes && !absoluteBalance) {
             std::fill_n(out + 41 * kCells, kCells, normalized);
         }
         return normalized;
@@ -483,7 +486,9 @@ void buildGlobals(const std::array<std::int8_t, kCells>& board, int ply, int raw
 // shard writer drifted apart before.
 void buildNbtftInputs(const std::array<std::int8_t, kCells>& board, int ply, int raw, double aValue,
                       int planes, int globals, float* spatial, float* global, Ruleset ruleset) {
-    const float difference = buildFeaturePlanes(board, ply, planes, spatial, ruleset);
+    const bool absoluteBalance = planes == kAbsoluteBalanceInputPlanes &&
+                                 globals == kAbsoluteOwnershipGlobalFeatures;
+    const float difference = buildFeaturePlanes(board, ply, planes, spatial, ruleset, absoluteBalance);
     buildGlobals(board, ply, raw, aValue, globals, global);
     if (globals == kAbsoluteOwnershipGlobalFeatures) global[kResGlobalFeatures] = difference;
 }

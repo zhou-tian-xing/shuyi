@@ -61,7 +61,7 @@ using NumberMasks = std::array<std::array<Bitboard, 10>, 2>;
 // 0 for empty hands. Cells outside both masks have no certified owner.
 std::array<Bitboard, 2> absoluteOwnership(const NumberMasks& numbers, Bitboard empty,
                                         const std::array<int, 2>& largest, Player mover,
-                                        Ruleset ruleset);
+                                        Ruleset ruleset, Bitboard* balanced = nullptr);
 
 constexpr Player opponent(Player p) {
     return p == Player::Red ? Player::Black : Player::Red;
@@ -131,7 +131,7 @@ struct Position {
     int remaining(Player player, int number) const { return remaining_[static_cast<int>(player)][number]; }
     int remainingPieces(Player player) const;
     int scoreCell(int cell) const { return cellScore_[cell]; }
-    std::array<Bitboard, 2> absoluteOwnership() const;
+    std::array<Bitboard, 2> absoluteOwnership(Bitboard* balanced = nullptr) const;
 
     // Symmetry of the board.  Scoring reads a cell plus its four orthogonal
     // neighbours, and the blocking rule reads the same neighbourhood, so every

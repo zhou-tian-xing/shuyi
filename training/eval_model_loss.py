@@ -44,7 +44,7 @@ def score(net, x, g, policy, value, legal, device, batch=512):
     count = 0
     with torch.no_grad():
         for start in range(0, len(x), batch):
-            bx = input_batch(x[:, :net.stem_conv.in_channels], slice(start, start + batch), device)
+            bx = input_batch(x[:, :net.stem_conv.in_channels], slice(start, start + batch), device, g.shape[1])
             bg = g[start : start + batch].to(device)
             bp = policy[start : start + batch].to(device)
             bv = value[start : start + batch].to(device)

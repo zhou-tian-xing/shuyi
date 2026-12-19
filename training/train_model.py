@@ -413,11 +413,14 @@ def make_inputs(data, input_planes=INPUT_PLANES, a_values=None, globals_width=GL
         # Keep the transient masks small even for multi-generation replay.
         for start in range(0, n, 16384):
             rows = slice(start, start + 16384)
-            owned = absolute_ownership(board3[rows], hands[rows], sides[rows],
-                                       rmax[rows], bmax[rows], ruleset)
+            owned, balanced = absolute_ownership(board3[rows], hands[rows], sides[rows],
+                                                 rmax[rows], bmax[rows], ruleset)
             x[rows, 40] = owned
             difference = owned.sum(axis=(1, 2), dtype=np.int16)
-            if input_planes == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+            if arch_nbtft.has_absolute_balance(input_planes, globals_width):
+                x[rows, 41] = balanced
+                g[rows, 24] = difference / 81.0
+            elif input_planes == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
                 x[rows, 41] = (difference if packed else difference / 81.0)[:, None, None]
             else:
                 g[rows, 24] = difference / 81.0
@@ -455,10 +458,11 @@ def absolute_ownership(board, hands, sides, red, black, ruleset):
         black_placement &= ongoing
     red_upper = np.maximum(red, _max_neighbor5(red_placement) * red_hand)
     black_upper = np.maximum(black, _max_neighbor5(black_placement) * black_hand)
-    return (red > black_upper).astype(np.int8) - (black > red_upper)
+    balanced = (red == black) & (red == red_upper) & (black == black_upper)
+    return (red > black_upper).astype(np.int8) - (black > red_upper), balanced
 
 
-def input_batch(x, indices, device):
+def input_batch(x, indices, device, globals_width=GLOBAL):
     batch = x[indices].to(device, non_blocking=True)
     if batch.dtype == torch.int8:
         batch = batch.float()
@@ -466,7 +470,7 @@ def input_batch(x, indices, device):
             batch[:, 19:37].div_(3)
         if batch.shape[1] >= arch_nbtft.CONTROL_PLANES:
             batch[:, 37:39].div_(9)
-        if batch.shape[1] == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+        if batch.shape[1] == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES and globals_width == GLOBAL:
             batch[:, 41].div_(81)
     return batch
 
@@ -831,7 +835,8 @@ def keep_bn_folded(model):
 
 @torch.no_grad()
 def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_weight,
-             *, score=None, ownership=None, search_value=None, omit_plane=None, omit_global=None):
+             *, score=None, ownership=None, search_value=None, omit_plane=None, omit_global=None,
+             measure_omission=False):
     model.eval()
     total = 0.0
     val_policy = 0.0
@@ -840,20 +845,27 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
     top5 = 0
     mae = 0.0
     score_loss = score_error = ownership_loss = ownership_correct = search_error = search_error_loss = 0.0
+    winrate_delta = score_delta = top1_changes = 0.0
     for start in range(0, len(indices), batch):
         idx = indices[start : start + batch]
-        bx = input_batch(x, idx, device)
-        if omit_plane is not None:
-            bx[:, omit_plane].zero_()
+        bx = input_batch(x, idx, device, g.shape[1])
         bg = g[idx].to(device)
         if omit_global is not None:
             bg[:, omit_global].zero_()
         bp = policy[idx].to(device)
         bv = value[idx].to(device)
         bm = mask[idx].to(device)
+        if measure_omission:
+            full = model(bx, bg)
+        if omit_plane is not None:
+            bx[:, omit_plane].zero_()
         outputs = model(bx, bg)
         logits, pred_value = outputs[0], outputs[1]
         masked = logits.masked_fill(~bm, -1e4)
+        if measure_omission:
+            winrate_delta += float((full[1] - pred_value).abs().sum())
+            score_delta += float((full[2] - outputs[2]).abs().sum())
+            top1_changes += int((full[0].masked_fill(~bm, -1e4).argmax(1) != masked.argmax(1)).sum())
         logp = F.log_softmax(masked, dim=1)
         ploss = -(bp * logp).sum(dim=1).mean()
         vloss = F.mse_loss(pred_value, bv)
@@ -894,16 +906,20 @@ def evaluate(model, x, g, policy, value, mask, indices, device, batch, value_wei
         "top1": top1 / n,
         "top5": top5 / n,
         "mae": mae / n,
+        **({"winrate_change_pp": 100 * winrate_delta / n, "score_change_points": 30 * score_delta / n,
+            "policy_top1_changed_fraction": top1_changes / n} if measure_omission else {}),
     }
 
 
 def ownership_plane_weights(model):
     weights = model.stem_conv.weight.detach().float().square().mean(dim=(0, 2, 3)).sqrt()
     report = dict(zip(("current_control", "absolute_ownership"), weights[39:41].tolist()))
-    if model.stem_conv.in_channels == arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES:
+    if model.stem_global.in_features == GLOBAL:
         report["absolute_difference"] = weights[41].item()
     else:
         report["absolute_difference"] = model.stem_global.weight[:, 24].detach().float().square().mean().sqrt().item()
+    if arch_nbtft.has_absolute_balance(model.stem_conv.in_channels, model.stem_global.in_features):
+        report["absolute_balance"] = weights[41].item()
     return report
 
 
@@ -920,6 +936,9 @@ def resize_ownership_parameter(name, tensor, target):
 
 def ownership_layout_changes(old_planes, old_globals, planes, globals_width):
     return (arch_nbtft.can_expand_globals(old_planes, old_globals, planes, globals_width)
+            or (old_planes, old_globals) == (arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES,
+                                              arch_nbtft.ABSOLUTE_OWNERSHIP_GLOBALS)
+            and arch_nbtft.has_absolute_balance(planes, globals_width)
             or (old_planes, old_globals, planes, globals_width) ==
             (arch_nbtft.CONTROL_PLANES, GLOBAL, arch_nbtft.LEGACY_ABSOLUTE_OWNERSHIP_PLANES, GLOBAL))
 
@@ -934,6 +953,18 @@ def resize_ownership_state(model, state):
     return changed
 
 
+def absolute_balance_enabled(summary):
+    if not summary:
+        return False
+    generation = Path(summary).parent
+    marker = generation.parent / "absolute_balance_from"
+    if not marker.is_file():
+        return False
+    first = marker.read_text(encoding="utf-8").strip().removeprefix("gen_")
+    current = generation.name.removeprefix("gen_")
+    return generation.name.startswith("gen_") and first.isdecimal() and current.isdecimal() and int(current) >= int(first)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--data", nargs="+", default=[], help="dataset shards")
@@ -942,6 +973,8 @@ def main(argv=None):
                         help="write a freshly initialised model and exit (no training)")
     parser.add_argument("--checkpoint", default="", help="last checkpoint .pt")
     parser.add_argument("--summary", default="", help="final metrics .json")
+    parser.add_argument("--absolute-balance", action="store_true",
+                        help="append certified neutral cells to the 41-plane ownership layout")
     parser.add_argument("--log-csv", default="", help="per-epoch metrics .csv")
     parser.add_argument("--init-model", default="", help="warm start from .bin")
     # A folded v5 file stores BatchNorm as a single affine: weight holds
@@ -1046,6 +1079,12 @@ def main(argv=None):
                         help="export the checkpoint with the lowest val_loss; requires --checkpoint")
     parser.add_argument("--log-every", type=int, default=50)
     args = parser.parse_args(argv)
+    if args.absolute_balance and args.input_planes != arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES:
+        parser.error("--absolute-balance requires --input-planes 41")
+    absolute_balance = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES and (
+        args.absolute_balance or absolute_balance_enabled(args.summary))
+    if absolute_balance:
+        args.input_planes = arch_nbtft.ABSOLUTE_BALANCE_PLANES
     if args.batch < 1 or not 0 <= args.micro_batch <= args.batch:
         parser.error("--batch must be positive and --micro-batch must be in [0, batch]")
     if not math.isfinite(args.search_value_weight) or args.search_value_weight < 0:
@@ -1094,12 +1133,14 @@ def main(argv=None):
                     f"(A only matters between two integers)")
             seen[key] = value
 
-    global_ownership = args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
+    global_ownership = absolute_balance or args.input_planes == arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
     absolute_inputs = args.input_planes >= arch_nbtft.ABSOLUTE_OWNERSHIP_PLANES
     if global_ownership and not args.a_cond:
         parser.error("41 input planes require --a-cond")
     globals_width = (arch_nbtft.ABSOLUTE_OWNERSHIP_GLOBALS if global_ownership else
                      GLOBAL if args.a_cond else GLOBAL_V3)
+    if absolute_balance:
+        print("absolute balance enabled (42 planes, 25 globals)", flush=True)
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint is not None and absolute_inputs:
         args.seed = checkpoint.get("args", {}).get("seed", args.seed)
@@ -1370,7 +1411,7 @@ def main(argv=None):
             batch_loss = torch.zeros_like(total_loss)
             micro_batch = args.micro_batch or args.batch
             for idx in batch_indices.split(micro_batch):
-                bx = input_batch(x, idx, device)
+                bx = input_batch(x, idx, device, globals_width)
                 bg = g[idx].to(device, non_blocking=True)
                 bp = policy[idx].to(device, non_blocking=True)
                 bv = value[idx].to(device, non_blocking=True)
@@ -1589,18 +1630,26 @@ def main(argv=None):
             ablations = (("all", None, None), ("without_absolute_ownership", 40, None),
                          ("without_absolute_difference", None if global_ownership else 41,
                           24 if global_ownership else None))
+            if absolute_balance:
+                ablations += (("without_absolute_balance", 41, None),)
             for name, plane, global_index in ablations:
                 metrics_by_input[name] = evaluate(
                     model, x, g, policy, value, legal, sample, device,
                     args.micro_batch or args.batch, args.value_weight, score=score,
                     ownership=ownership, search_value=search_value, omit_plane=plane,
-                    omit_global=global_index)
+                    omit_global=global_index, measure_omission=name == "without_absolute_balance")
         summary["absolute_ownership_inputs"] = {
             "initial_weight_rms": initial_ownership_weights,
             "final_weight_rms": ownership_plane_weights(model),
             "validation_rows": len(sample),
             "validation_ablation": metrics_by_input,
         }
+        if absolute_balance and len(sample):
+            balance_counts = x[sample, 41].sum(dim=(1, 2))
+            summary["absolute_ownership_inputs"]["absolute_balance_coverage"] = {
+                "positions_with_balance": int((balance_counts > 0).sum()),
+                "mean_balanced_cells": float(balance_counts.float().mean()),
+            }
     if args.summary:
         Path(args.summary).parent.mkdir(parents=True, exist_ok=True)
         Path(args.summary).write_text(json.dumps(summary, indent=2), encoding="utf-8")

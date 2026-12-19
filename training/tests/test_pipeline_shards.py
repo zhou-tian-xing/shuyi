@@ -30,6 +30,26 @@ def test_current_versions_are_read(tmp_path):
         assert pipeline.shard_stats(path) == 1234
 
 
+def test_absolute_balance_is_distinct_from_unknown_control(tmp_path):
+    import numpy as np
+    import torch
+    import train_model as trainer
+
+    data = np.zeros(2, dtype=trainer.V7_DTYPE)
+    data["board"][:, [10, 12]] = [9, -9]
+    data["hand"][0] = 3
+    data["hand"][0, [8, 17]] = 2
+    x, g, _ = trainer.make_inputs(data, 42, [0.5, 0.5], 25, packed=True)
+    assert x[:, 41, 1, 2].tolist() == [1, 1]
+    assert x[:, 41, 8, 8].tolist() == [0, 1]
+    assert x[:, 41, 1, 1].tolist() == [0, 0]
+    assert torch.equal(trainer.input_batch(x, torch.arange(2), "cpu", g.shape[1])[:, 41],
+                       x[:, 41].float())
+    (tmp_path / "absolute_balance_from").write_text("gen_008\n")
+    assert trainer.absolute_balance_enabled(tmp_path / "gen_008" / "train_summary.json")
+    assert not trainer.absolute_balance_enabled(tmp_path / "gen_007" / "train_summary.json")
+
+
 def test_selfplay_continuation_keeps_batches_and_relabels_new_game_ids(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

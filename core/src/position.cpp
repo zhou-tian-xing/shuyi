@@ -62,7 +62,8 @@ constexpr Bitboard cross(Bitboard bits) {
 
 std::array<Bitboard, 2> absoluteOwnership(const NumberMasks& numbers, Bitboard empty,
                                         const std::array<int, 2>& largest, Player mover,
-                                        Ruleset ruleset) {
+                                        Ruleset ruleset, Bitboard* balanced) {
+    if (balanced) *balanced = {};
     std::array<Bitboard, 2> placement{};
     for (int side = 0; side < 2; ++side) {
         if (largest[side] == 0) continue;
@@ -86,19 +87,26 @@ std::array<Bitboard, 2> absoluteOwnership(const NumberMasks& numbers, Bitboard e
         // Equal top numbers are neutral; remove them from lower-number claims too.
         owned[0] |= red & ~black & (n > largest[1] ? ~Bitboard{} : ~reach[1]);
         owned[1] |= black & ~red & (n > largest[0] ? ~Bitboard{} : ~reach[0]);
+        if (balanced) {
+            *balanced |= red & black &
+                (n >= largest[0] ? ~Bitboard{} : ~reach[0]) &
+                (n >= largest[1] ? ~Bitboard{} : ~reach[1]);
+        }
         unscored &= ~(red | black);
     }
+    if (balanced) *balanced |= unscored & ~(reach[0] | reach[1]);
     return owned;
 }
 
-std::array<Bitboard, 2> Position::absoluteOwnership() const {
+std::array<Bitboard, 2> Position::absoluteOwnership(Bitboard* balanced) const {
     std::array<int, 2> largest{};
     for (int side = 0; side < 2; ++side) {
         int n = 9;
         while (n > 0 && remaining_[side][n] == 0) --n;
         largest[side] = n;
     }
-    return shuyi::absoluteOwnership(number_, empty_, largest, sideToMove(), ruleset_);
+    if (passes_ >= 2) largest.fill(0);
+    return shuyi::absoluteOwnership(number_, empty_, largest, sideToMove(), ruleset_, balanced);
 }
 
 const char* playerName(Player p) { return p == Player::Red ? "红" : "黑"; }

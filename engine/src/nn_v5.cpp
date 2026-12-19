@@ -228,7 +228,9 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
-    const int expectedFeatures = planes == kAbsoluteOwnershipInputPlanes ? 4 :
+    const bool absoluteBalance = planes == kAbsoluteBalanceInputPlanes &&
+                                 globals == kAbsoluteOwnershipGlobalFeatures;
+    const int expectedFeatures = absoluteBalance ? 5 : planes == kAbsoluteOwnershipInputPlanes ? 4 :
                                  planes == kLegacyAbsoluteOwnershipInputPlanes ? 3 :
                                  planes == kControlInputPlanes ? 2 : kFeatureVersion;
     if (features != expectedFeatures) {
@@ -240,7 +242,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         return false;
     }
     const bool nestedTf = version == kVersionNestedTransformer || version == kVersionSearchError;
-    const bool globalOwnership = planes == kAbsoluteOwnershipInputPlanes;
+    const bool globalOwnership = planes == kAbsoluteOwnershipInputPlanes || absoluteBalance;
     if (nestedTf && (channels != 768 || mid != 256 || heads != 8 ||
                      blocks != 8 || attention != 24 || kindBits != 0xffff ||
                      (planes < kControlInputPlanes || planes > kLegacyAbsoluteOwnershipInputPlanes) ||
