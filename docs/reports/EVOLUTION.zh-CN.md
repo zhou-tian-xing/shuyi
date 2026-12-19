@@ -451,3 +451,12 @@
   [`gen_006/arena_vs_parent.json`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_006/arena_vs_parent.json)、
   [`gen_007/arena_vs_parent.json`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_007/arena_vs_parent.json)、
   [`leaderboard.md`](../../runs/leaderboard/leaderboard.md)。
+
+- **绝对平衡平面**：已有的绝对拥有分布平面只给红/黑锁定格 `+1`/`−1`，保证一直平分的格没有单独进入模型。
+  现新增空间平面 41（零基索引），二值标出绝对平衡格（`1`），其余为 0；新增代价较小，
+  可能帮助模型。布局变为 42 平面 + 25 全局量，`SHUYINN5` 特征版本升到 5。
+  gen_008 自对弈即将启用新输入特征（训练目录以 `absolute_balance_from` 标记生效）；
+  从 41 平面父模型热启动时，新平面在 stem 的卷积核置零，其余权重直接复制。
+  新平面的敏感度（置零消融）结果还没出，要等一段时间。
+  证据：[`ABSOLUTE_OWNERSHIP.zh-CN.md`](../ABSOLUTE_OWNERSHIP.zh-CN.md)、提交 `fb72f52`、
+  [`training/arch_nbtft.py`](../../training/arch_nbtft.py)、[`training/train_model.py`](../../training/train_model.py)。
