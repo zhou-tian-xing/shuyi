@@ -45,6 +45,7 @@ void testDefaultsAreTheKataShape() {
     CHECK(options.winLossUtilityFactor > 0.0);
     CHECK(options.scoreUtilityFactor > 0.0);
     CHECK(options.scoreUtilityScale > 0.0);
+    CHECK(options.uncertaintyWeight);
     // The blocking adaptive prover is opt-in now; the default endgame solver is
     // the progressive one.  Enabling these passes stopped the info stream for
     // over a second on a carried root with 8 stones left.
@@ -61,6 +62,7 @@ void testFileAppliesEveryKey() {
         "utility.score_scale = 4.5\n"
         "search.cpuct        = 2.25\n"
         "search.score_cpuct  = 0.3\n"
+        "search.uncertainty_weight = false\n"
         "search.visits       = 1024\n"
         "search.root_children = 96\n"
         "search.prior_blend  = 0.65\n"
@@ -81,6 +83,7 @@ void testFileAppliesEveryKey() {
     CHECK(std::abs(options.scoreUtilityScale - 4.5) < 1e-9);
     CHECK(std::abs(options.mctsPuct - 2.25) < 1e-9);
     CHECK(std::abs(options.scorePuct - 0.3) < 1e-9);
+    CHECK(!options.uncertaintyWeight);
     CHECK(options.visits == 1024);
     CHECK(options.mctsRootChildren == 96);
     CHECK(std::abs(options.nnPriorBlend - 0.65) < 1e-9);

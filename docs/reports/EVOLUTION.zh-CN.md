@@ -460,3 +460,17 @@
   新平面的敏感度（置零消融）结果还没出，要等一段时间。
   证据：[`ABSOLUTE_OWNERSHIP.zh-CN.md`](../ABSOLUTE_OWNERSHIP.zh-CN.md)、提交 `fb72f52`、
   [`training/arch_nbtft.py`](../../training/arch_nbtft.py)、[`training/train_model.py`](../../training/train_model.py)。
+
+## 2026-12-20
+
+- **主引擎接入非强制首访与默认 uncertainty weighting**：NN 搜索的未访问边不再无条件抢下一次
+  模拟，而是以父节点当前已访问边的加权平均价值作为 Q，与已访问边共同参加 PUCT；纯随机 rollout
+  回退保留原首访逻辑。`EngineOptions` 和 `config/shuyi.cfg` 默认开启 uncertainty weighting，没有
+  search error 头的旧模型仍使用单位权重；主引擎 `cpuct=0.25` 不变。新增两次访问回归测试，高先验
+  低价值边与次先验未访问边的访问数必须为 2:0，旧强制首访会得到 1:1。`shuyi_tests`、v5 CPU 对拍、
+  v5 引擎、协议和 visit 预算测试均通过。证据：[`engine/src/mcts.cpp`](../../engine/src/mcts.cpp)、
+  [`engine/tests/test_engine.cpp`](../../engine/tests/test_engine.cpp)、
+  [`config/shuyi.cfg`](../../config/shuyi.cfg)。
+- **困难局面复核方案**：把困难样本方向落实为“触发—原树补搜—修正 policy/rootValue—有限写入”，
+  保留真实终局作为主 value 目标，不按终局误差重复加权，不恢复两档采样，也不要求为每个小参数做
+  大规模 A/B。方案见 [`plans/HARD_SAMPLE_REVIEW.zh-CN.md`](../plans/HARD_SAMPLE_REVIEW.zh-CN.md)。

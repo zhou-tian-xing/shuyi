@@ -78,11 +78,10 @@ struct EngineOptions {
     // on that growth, not the width itself.  Nothing expands a root move before a
     // visit lands on it.
     int mctsRootChildren = 64;
-    // Pins the root width instead of growing it: the root searches exactly this
-    // many moves, whatever the budget.  Every searchable child is expanded once
-    // before PUCT can rank anything, so this is also the length of that first pass
-    // -- a budget of 300 with the width at 32 spends a tenth of it on one visit
-    // per move.  0 keeps the progressive opening above.
+    // Pins the root width instead of growing it: PUCT chooses among exactly this
+    // many moves, whatever the budget.  Unvisited moves use the parent's current
+    // value and need not each receive a visit before another move can be revisited.
+    // 0 keeps the progressive opening above.
     int mctsRootWidth = 0;
     // With this many plies left the tree stops pruning its width: exact terminal
     // results are worth more than any network estimate, and a pruned tree may
@@ -136,7 +135,7 @@ struct EngineOptions {
     // (3.03 to 3.07) anywhere from 0.75 to 10.  cpuct here weights value
     // against prior; it does not buy depth, and no unit dictates its value.
     double mctsPuct = 0.25;
-    bool uncertaintyWeight = false;
+    bool uncertaintyWeight = true;
     bool dynamicCpuct = true;
     double uncertaintyReference = 0.15;
     double uncertaintyFloor = 0.05;

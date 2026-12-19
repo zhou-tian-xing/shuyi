@@ -781,10 +781,9 @@ public:
         }
 
         // The root starts narrow and widens with the visits it has actually spent:
-        // every root move costs one network forward, and before PUCT can rank
-        // anything each open move takes one visit.  Sizing that opening from the
-        // *requested* budget opened the whole board for a 10k analysis, so a
-        // paused-at-255-visit panel showed 80 moves at one visit each and no
+        // every searched root move costs one network forward.  Sizing that opening
+        // from the *requested* budget opened the whole board for a 10k analysis,
+        // so a paused-at-255-visit panel showed 80 moves at one visit each and no
         // search.  `spent / 16` keeps the opening at about 6% of the visits spent
         // at any point, which is the same rule for every command: a visit budget,
         // a clock, or `analyze ... 0` stopped by the front end.  Nothing here
@@ -1670,9 +1669,8 @@ private:
         return hasValue;
     }
 
-    // Open more root moves as the search spends visits on them.  Every opened move
-    // receives one visit before PUCT can rank it, so an opening that is sized for
-    // the requested budget rather than the visits spent turns a 10k analysis
+    // Open more root moves as the search spends visits on them.  An opening sized
+    // for the requested budget rather than the visits spent turns a 10k analysis
     // paused at 255 visits into 80 marks that all read "1" and no search at all.
     void widenRoot(int spent) {
         if (options_.mctsRootWidth > 0) return;  // the config pinned the width
@@ -1765,6 +1763,8 @@ private:
         // must go to a move that can still change or refine its answer.
         double unprovenVisits = 0.0;
         double provenVisits = 0.0;
+        double nodeValueSum = 0.0;
+        double nodeValueWeight = 0.0;
         for (int e = begin; e < end; ++e) {
             const Edge& edge = edges_[e];
             if (edge.child < 0) continue;
@@ -1772,8 +1772,11 @@ private:
                 provenVisits += static_cast<double>(edge.visits);
             } else {
                 unprovenVisits += static_cast<double>(edge.visits);
+                nodeValueSum += edge.valueSum;
+                nodeValueWeight += edge.valueWeight;
             }
         }
+        const double nodeQ = nodeValueWeight > 0.0 ? nodeValueSum / nodeValueWeight : 0.5;
         const double logVisits = std::log(unprovenVisits + 1.0);
         const bool scoreMode = options_.searchUtility == EngineOptions::SearchUtility::Score;
         double puct = scoreMode ? options_.scorePuct : options_.mctsPuct;
@@ -1795,14 +1798,20 @@ private:
         }
         for (int e = begin; e < end; ++e) {
             Edge& edge = edges_[e];
-            if (!edge.searchable || edge.child < 0 || edge.visits == 0) continue;
-            if (provenValue_[edge.child] >= 0.0) continue;  // finished: no more compute
-            const double mean = edgeUtility(edge);
+            if (!edge.searchable) continue;
+            if (edge.child >= 0 && provenValue_[edge.child] >= 0.0) continue;
+            const bool unvisited = edge.child < 0 || edge.visits == 0;
+            if (!useNn_ && unvisited) continue;
             double exploration;
+            double mean;
             if (useNn_) {
+                // An unvisited edge has the parent's current value, not an
+                // infinite bonus.  This is the self-play no-forced-first rule.
+                mean = unvisited ? nodeQ : edgeUtility(edge);
                 exploration = puct * edge.prior * std::sqrt(mass + 1.0) /
-                              (1.0 + edge.valueWeight);
+                              (unvisited ? 1.0 : 1.0 + edge.valueWeight);
             } else {
+                mean = edgeUtility(edge);
                 exploration = options_.mctsC * std::sqrt(logVisits / edge.visits);
             }
             const double score = mean + exploration;
@@ -1826,25 +1835,17 @@ private:
             // for itself only because of this line.
             if (provenValue_[node] >= 0.0) break;
             expand(node, position, nullptr);
-            const int untried = chooseUntried(node);
-            if (untried >= 0) {
-                Edge& edge = edges_[untried];
-                position.play(edge.move);
-                const int child = newNode(node, edge.move, position.gameOver());
-                edge.child = child;
-                path.push_back({node, untried, child});
-                node = child;
-                nodePath.push_back(child);
-                break;
-            }
-            const int chosen = chooseChild(node);
+            int chosen = useNn_ ? -1 : chooseUntried(node);
+            if (chosen < 0) chosen = chooseChild(node);
             if (chosen < 0) break;
             Edge& edge = edges_[chosen];
             position.play(edge.move);
+            const bool unvisited = edge.child < 0;
+            if (unvisited) edge.child = newNode(node, edge.move, position.gameOver());
             path.push_back({node, chosen, edge.child});
             node = edge.child;
             nodePath.push_back(node);
-            if (terminal_[node]) break;
+            if (unvisited || terminal_[node]) break;
         }
 
         // One network call per simulation: expanding the leaf already computes

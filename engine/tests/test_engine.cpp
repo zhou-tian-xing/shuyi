@@ -1570,6 +1570,52 @@ void testDirichletRoot() {
     CHECK(varies);
 }
 
+void testUnvisitedMovesUseParentValue() {
+    const Move preferred(0, 1);
+    const Move deferred(index(1, 1), 1);
+    auto hook = std::make_shared<NnOverride>();
+    hook->evaluate = [preferred, deferred](const Position&, double) {
+        NnOutput out;
+        out.policy.fill(-20.0f);
+        out.policy[preferred.cell * kNnPolicy / kCells + preferred.number - 1] = 2.0f;
+        out.policy[deferred.cell * kNnPolicy / kCells + deferred.number - 1] = 0.0f;
+        out.value = 1.0f;
+        return out;
+    };
+    hook->ruleset = [] { return Ruleset::Classic; };
+
+    EngineOptions options = optionsFor(97531);
+    options.nnOverride = hook;
+    options.nnPriorBlend = 1.0;
+    options.nnValueBlend = 1.0;
+    options.searchUtility = EngineOptions::SearchUtility::WinLoss;
+    options.dynamicCpuct = false;
+    options.mctsRootChildren = 2;
+    options.mctsRootWidth = 2;
+    options.mctsMaxChildren = 2;
+    auto engine = makeEngine(EngineKind::MctsNn, options);
+
+    SearchRequest request;
+    request.timeLimitMs = 0;
+    request.visits = 2;
+    const Analysis analysis = engine->search(classicStart(), request);
+    CHECK(analysis.valid);
+    CHECK(analysis.visits == 2);
+    int preferredVisits = -1;
+    int deferredVisits = -1;
+    for (const PolicyVisit& visit : engine->rootPolicy()) {
+        if (visit.move == preferred) preferredVisits = visit.visits;
+        if (visit.move == deferred) deferredVisits = visit.visits;
+    }
+    // The first move is winning for the child and therefore losing for the root.
+    // PUCT revisits it; forced-first would instead give the second move a visit.
+    if (preferredVisits != 2 || deferredVisits != 0) {
+        std::cerr << "PUCT visits: preferred=" << preferredVisits << " deferred=" << deferredVisits << "\n";
+    }
+    CHECK(preferredVisits == 2);
+    CHECK(deferredVisits == 0);
+}
+
 void testNnModel() {
     PolicyValueNet net;
     std::string error;
@@ -1827,6 +1873,7 @@ void testRootCeiling() {
 
 int runEngineTests() {    testEngineKinds();
     testDirichletRoot();
+    testUnvisitedMovesUseParentValue();
     testNnModel();
     testEndgameExactScore();
     testEndgameBounds();
