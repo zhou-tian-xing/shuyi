@@ -491,6 +491,14 @@
   v5 引擎、协议和 visit 预算测试均通过。证据：[`engine/src/mcts.cpp`](../../engine/src/mcts.cpp)、
   [`engine/tests/test_engine.cpp`](../../engine/tests/test_engine.cpp)、
   [`config/shuyi.cfg`](../../config/shuyi.cfg)。
+- **精确求解取消独立总限额并按 visits 及时落子**：移除 `EngineOptions::exactEndgameNodes` /
+  `exactEndgameTimeMs` 和 `shuyi.cfg` 的对应项；旧配置键只为兼容而校验并忽略。求解仍按
+  25k 节点／25 ms 分片、50 ms 间隔和约 1/5 占用比运行，由本次分析的 visits／时钟／`stop`
+  统一控制。指定 visits 的搜索达到预算后立即返回，不再运行 12-18 版加入的求解收尾；纯时间或
+  stop 驱动的分析在根提前证明后仍可用剩余分析时间完成精确目差。新增 16-visit 与重复预算
+  回归，长时渐进精确解、引擎单测、v5 对拍、v5 引擎、协议和 visit 预算测试通过；CUDA 引擎
+  由 MSVC 构建树实际编译链接。证据：[`engine/src/mcts.cpp`](../../engine/src/mcts.cpp)、
+  [`config/shuyi.cfg`](../../config/shuyi.cfg)、[`ENGINE_ARCHITECTURE.zh-CN.md`](../ENGINE_ARCHITECTURE.zh-CN.md) §3。
 - **困难局面复核方案**：把困难样本方向落实为“触发—原树补搜—修正 policy/rootValue—有限写入”，
   保留真实终局作为主 value 目标，不按终局误差重复加权，不恢复两档采样，也不要求为每个小参数做
   大规模 A/B。方案见 [`plans/HARD_SAMPLE_REVIEW.zh-CN.md`](../plans/HARD_SAMPLE_REVIEW.zh-CN.md)。

@@ -54,8 +54,6 @@ int main(int argc, char** argv) {
     options.aValue = 1.0;
     options.proofTopMoves = 0;
     options.proofEveryVisits = 0;
-    options.exactEndgameNodes = 4000000;
-    options.exactEndgameTimeMs = 2000;
     auto engine = makeEngine(EngineKind::Mcts, options);
 
     const auto start = Clock::now();

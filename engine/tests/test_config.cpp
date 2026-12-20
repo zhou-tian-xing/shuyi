@@ -70,9 +70,9 @@ void testFileAppliesEveryKey() {
         "noise.weight        = 0.2\n"
         "score.scale         = 12\n"
         "endgame.exact_plies = 5\n"
-        "endgame.time_ms = 1500\n"
+        "endgame.time_ms = 1500\n"       // retired totals: accepted, not applied
         "endgame.nodes = 2500000\n"
-        "endgame.after_plies = 7\n");   // retired, still accepted
+        "endgame.after_plies = 7\n");
     EngineOptions options;
     std::string error;
     CHECK(loadEngineConfig(path, options, &error));
@@ -91,8 +91,6 @@ void testFileAppliesEveryKey() {
     CHECK(std::abs(options.rootNoiseWeight - 0.2) < 1e-9);
     CHECK(std::abs(options.scoreScale - 12.0) < 1e-9);
     CHECK(options.exactEndgamePlies == 5);
-    CHECK(options.exactEndgameTimeMs == 1500);
-    CHECK(options.exactEndgameNodes == 2500000);
     std::remove(path.c_str());
 }
 

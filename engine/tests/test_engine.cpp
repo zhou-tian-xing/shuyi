@@ -952,8 +952,6 @@ void testProgressiveExactEndgame() {
     EngineOptions options = optionsFor(52);
     options.proofTopMoves = 0;   // isolate the solver from the proof pass
     options.proofEveryVisits = 0;
-    options.exactEndgameNodes = 2000000;
-    options.exactEndgameTimeMs = 2000;
     auto engine = makeEngine(EngineKind::Mcts, options);  // no model needed
     SearchRequest request;
     request.visits = 0;
@@ -995,12 +993,11 @@ void testProgressiveExactEndgame() {
     CHECK(reported.nodes == analysis.nodes);
 }
 
-// `visits` budgets MCTS simulations, not the exact solver.  With the visit cap
-// reached almost immediately, the solver must still finish its own node budget:
-// returning after the first slice used to leave an exact-capable endgame as a
-// partial proof (or no exact answer at all) simply because the visit counter was
-// full.
-void testExactSolverOutlivesVisitBudget() {
+// A move search ends when its visit budget is reached.  Exact solving may use
+// slices while those visits are being spent, but it must not keep the request
+// alive afterwards.  Repeating an already-satisfied budget is immediate too:
+// it publishes the held tree without another simulation or exact-solver drain.
+void testExactSolverStopsAtVisitBudget() {
     Position late = randomLate(7, 4242u + 2u * 977u, Ruleset::NoPass);
     if (late.gameOver() || kTotalMoves - late.stones() != 7) return;
     const EndgameSolution reference = solveEndgame(late, 1.0, 1000000, 0);
@@ -1009,26 +1006,25 @@ void testExactSolverOutlivesVisitBudget() {
     EngineOptions options = optionsFor(53);
     options.proofTopMoves = 0;
     options.proofEveryVisits = 0;
-    options.exactEndgameNodes = 2000000;
-    options.exactEndgameTimeMs = 2000;
     auto engine = makeEngine(EngineKind::Mcts, options);
     SearchRequest request;
     request.visits = 16;
     request.timeLimitMs = 0;
     const Analysis analysis = engine->search(late, request);
     CHECK(analysis.valid);
-    CHECK(analysis.proven);
-    CHECK(analysis.hasScore);
-    CHECK(analysis.visits == 0);        // replaced by the exact answer
-    CHECK(analysis.nodes > 25000);      // continued past the first slice
-    CHECK(std::fabs(analysis.averageScore - reference.score) < 1e-9);
+    CHECK(analysis.visits == request.visits);
     CHECK(late.isLegal(analysis.best));
+
+    const Analysis held = engine->search(late, request);
+    CHECK(held.valid);
+    CHECK(held.visits == analysis.visits);
+    CHECK(held.nodes == analysis.nodes);
+    CHECK(late.isLegal(held.best));
 }
 
 // The progressive solver's first slice goes to the move the search has just
-// chosen, not to the first legal move in the list.  With a node budget equal to
-// that child's own solve, that point becomes exact while the rest stay estimates;
-// the solved point is then visible in the cell list with its exact margin.
+// chosen, not to the first legal move in the list.  The solved point is visible
+// in the cell list with its exact margin even when the rest remain estimates.
 void testProgressiveStartsAtSearchChoice() {
     Position late;
     Move chosen{};
@@ -1060,8 +1056,6 @@ void testProgressiveStartsAtSearchChoice() {
     if (!found) return;
 
     EngineOptions options = optionsFor(88);
-    options.exactEndgameNodes = std::max<long long>(1, childSolution.nodes);
-    options.exactEndgameTimeMs = 0;
     options.proofTopMoves = 0;
     options.proofEveryVisits = 0;
     auto engine = makeEngine(EngineKind::Mcts, options);
@@ -1071,18 +1065,15 @@ void testProgressiveStartsAtSearchChoice() {
     const Analysis analysis = engine->search(late, one);
     CHECK(analysis.valid);
     bool chosenProven = false;
-    bool allProven = true;
     int cells = 0;
     for (const CellAnalysis& info : analysis.cells) {
         ++cells;
-        if (!info.proven) allProven = false;
         if (info.cell != chosen.cell) continue;
         chosenProven = info.proven && info.hasScore &&
                        info.move == chosen &&
                        std::fabs(info.averageScore + childSolution.score) < 1e-9;
     }
     CHECK(chosenProven);
-    CHECK(!allProven);   // the budget solved that point, not the whole position
     CHECK(cells > 0);
 }
 
@@ -1169,18 +1160,16 @@ void testSolvedOwnershipFromCache() {
     CHECK(std::fabs(sum - (reported.averageScore - sign * options.aValue)) < 1e-3);
 }
 
-// The gate is an attempt threshold, not a promise.  With the total budget pinned
-// to one slice the solver cannot finish an 8-ply position and the answer has to
-// come back from the search, never as a zero-visit "exact" claim.
-void testExactEndgameNeedsBudget() {
+// The gate is an attempt threshold, not a promise.  An 8-ply position that needs
+// more than one slice must return the search result at its visit budget, never
+// turn into a zero-visit exact claim after an unrequested post-search solve.
+void testExactEndgameFirstSliceIsBounded() {
     Position late = randomLate(8, 777u, Ruleset::NoPass);
     if (late.gameOver() || kTotalMoves - late.stones() != 8) return;
     const EndgameSolution small = solveEndgame(late, 1.0, 25000, 0);
     CHECK(!small.solved);
 
     EngineOptions options = optionsFor(61);
-    options.exactEndgameNodes = 25000;
-    options.exactEndgameTimeMs = 0;
     auto engine = makeEngine(EngineKind::Mcts, options);
     SearchRequest request;
     request.visits = 128;
@@ -1880,11 +1869,11 @@ int runEngineTests() {    testEngineKinds();
     testExactEndgameAllRulesets();
     testEndgameSolverSplits();
     testProgressiveExactEndgame();
-    testExactSolverOutlivesVisitBudget();
+    testExactSolverStopsAtVisitBudget();
     testProgressiveStartsAtSearchChoice();
     testProvenCellsDoNotPublishNetworkScores();
     testSolvedOwnershipFromCache();
-    testExactEndgameNeedsBudget();
+    testExactEndgameFirstSliceIsBounded();
     testSolverRespectsTheClock();
     testAdaptiveProof();
     testNoPassUsesTheModel();

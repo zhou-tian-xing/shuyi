@@ -216,14 +216,11 @@ bool loadEngineConfig(const std::string& path, EngineOptions& options, std::stri
             // loads; an unknown-key refusal would be worse than a no-op.
             if (!toInt(line.value, &count) || count < 0)
                 return fail(lineNumber, "endgame.after_plies needs an integer >= 0");
-        } else if (key == "endgame.time_ms") {
+        } else if (key == "endgame.time_ms" || key == "endgame.nodes") {
+            // Retired: progressive solving shares the analysis budget and has no
+            // independent request total.  Validate old files but ignore the value.
             if (!toInt(line.value, &count) || count < 0)
-                return fail(lineNumber, "endgame.time_ms needs an integer >= 0");
-            options.exactEndgameTimeMs = count;
-        } else if (key == "endgame.nodes") {
-            if (!toInt(line.value, &count) || count < 0)
-                return fail(lineNumber, "endgame.nodes needs an integer >= 0");
-            options.exactEndgameNodes = count;
+                return fail(lineNumber, key + " needs an integer >= 0");
         } else if (key == "endgame.full_width_plies") {
             if (!toInt(line.value, &count) || count < 0)
                 return fail(lineNumber, "endgame.full_width_plies needs an integer >= 0");

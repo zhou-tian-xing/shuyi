@@ -94,16 +94,10 @@ struct EngineOptions {
     // as soon as its subtree is solved, and continues with the current choice
     // among the remaining points until every legal root move is exact.  A table
     // carries the work between slices, so the gate is an attempt threshold, not a
-    // promise: the per-request totals below decide how long it may keep trying.
+    // promise.  The analysis visit/clock/stop budget owns the whole request; the
+    // solver has no independent total and never extends a finished move search.
     // 0 disables.
     int exactEndgamePlies = 10;
-    // Totals for that progressive solve in one `search()` request.  Each slice is
-    // small (a few tens of milliseconds, paced at about a fifth of the analysis
-    // time); these are the ceilings for the whole request.  0 means no cap for
-    // that dimension.  Budgets spent on one root move's slice also count toward
-    // the request, and a move solved early stays published if the budget runs out.
-    long long exactEndgameNodes = 4000000;
-    int exactEndgameTimeMs = 2000;
     // Legacy adaptive proving of the moves the search likes.  These passes call
     // solveEndgame synchronously, inside search(), outside the progressive root
     // solver's slices and its time/node budget.  Off by default: the old config's

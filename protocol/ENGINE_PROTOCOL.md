@@ -101,7 +101,9 @@ simulation — a front end that walks a record asks for 1000 at every point and
 gets 1000 at every point. `visits 0` means “no budget”: for an analysis the
 search runs until `stop`, for a move the clock applies instead (a move must come
 back eventually). There is no tree-size cap and no hidden stopping rule: a search
-ends on its budget, its clock, or `stop`.
+ends on its budget, its clock, or `stop`. Progressive exact solving shares that
+same request lifetime; in particular, `genmove` returns immediately when its
+visit budget is reached and never drains a separate endgame allowance first.
 
 ### Streaming
 
