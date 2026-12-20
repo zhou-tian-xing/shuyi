@@ -99,6 +99,7 @@ input_planes=37
 wide_args=()
 init_args=(--init-model "$MODEL" --freeze-bn)
 wide_prefix=
+cold_start=0
 if [[ -s "$RUN/nested_tf_from" ]]; then
     read -r wide_from < "$RUN/nested_tf_from"
     if [[ "$GEN" =~ ^gen_[0-9]+$ && "$wide_from" =~ ^gen_[0-9]+$ ]] &&
@@ -108,6 +109,7 @@ if [[ -s "$RUN/nested_tf_from" ]]; then
         micro_batch="${NESTED_TF_MICRO_BATCH:-128}"
         if (( 10#${GEN#gen_} == 10#${wide_from#gen_} )); then
             init_args=()
+            cold_start=1
             LR="${WIDE_COLD_LR:-1e-3}"
             MIN_LR="${WIDE_COLD_MIN_LR:-1e-5}"
         fi
@@ -122,6 +124,7 @@ elif [[ -s "$RUN/wide_arch_from" ]]; then
         if (( 10#${GEN#gen_} == 10#${wide_from#gen_} )); then
             # Reuse the b12c336 cold-start schedule on teacher-generated data.
             init_args=()
+            cold_start=1
             LR="${WIDE_COLD_LR:-1e-3}"
             MIN_LR="${WIDE_COLD_MIN_LR:-1e-5}"
         fi
@@ -201,8 +204,16 @@ if [[ "$selected_model" != "$MODEL" ]]; then
 fi
 selfplay_binary=./build/shuyi_selfplay_gpu
 if [[ "$(basename "$MODEL")" == *-uncertainty-* ]]; then
-    init_args=(--init-model "$MODEL" --freeze-bn --search-value-weight 0.25 --search-error-weight 0.25)
-    wide_prefix=b8c768nbt3tf-uncertainty
+    if [[ "$cold_start" == 0 ]]; then
+        init_args=(--init-model "$MODEL" --freeze-bn --search-value-weight 0.25 --search-error-weight 0.25)
+    else
+        init_args=(--search-value-weight 0.25 --search-error-weight 0.25)
+    fi
+    if [[ -z "$wide_prefix" || "$wide_prefix" == b8c768nbt3tf ]]; then
+        wide_prefix=b8c768nbt3tf-uncertainty
+    elif [[ "$wide_prefix" == tf3-b15c512nbt2 ]]; then
+        wide_prefix=tf3-b15c512nbt2-uncertainty
+    fi
     selfplay_binary=./build/shuyi_selfplay_search_value
     selfplay_args+=(--uncertainty-weight)
     arena_args+=(--uncertainty-weight --uncertainty-weight-b)
@@ -249,7 +260,7 @@ own=$(own_shards | tr '\n' ' ')
 [ -n "$own" ] || { log "$GEN no self-play data"; exit 1; }
 rows=0
 for f in $own; do
-    rows=$(( rows + ($(stat -c %s "$f") - 20) / 3112 ))
+    rows=$(( rows + ($(stat -Lc %s "$f") - 20) / 3112 ))
 done
 if [ -s "$DIR/selfplay/shard_000.bin" ]; then
     log "$GEN self-play done: $rows positions"
@@ -260,7 +271,7 @@ fi
 SHARDS="$PREV_SHARDS $own"
 total_rows=0
 for f in $SHARDS; do
-    total_rows=$(( total_rows + ($(stat -c %s "$f") - 20) / 3112 ))
+    total_rows=$(( total_rows + ($(stat -Lc %s "$f") - 20) / 3112 ))
 done
 published_model() {
     find "$DIR/models" -maxdepth 1 -type f -name '*-s*-d*.bin' -print | sort | head -1

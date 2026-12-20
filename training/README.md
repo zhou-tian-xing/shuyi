@@ -302,6 +302,14 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 > 模型名、吞吐、局数和排名会随训练变化，实时榜单看
 > [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
 
+### 2026-12-20 · 方案 A 以当前输入和双搜索头冷启动
+
+B 方案 `b8c768nbt3tf` 在 gen_009 后暂停，gen_010 已生成的部分自对弈分块保留但暂不训练。新 run `tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220` 的 gen_000 直接复用 B gen_009 的完整 `shard_000.bin`（符号链接，524,237 个局面），不重新生成教师语料，也不加载不兼容的 B 权重。计划先跑冷启动 gen_000 和后续 gen_001～gen_003，共四代。
+
+方案 A 使用 `wide_arch_from=gen_000`，保持当前 42 平面 + 25 全局量输入，训练 512 通道、12 个 NBT2 + 3 个 Transformer 的宽头网络。双搜索头不再借用只表示 B 主干的 v9：带 searchValue/searchError 的 A 导出为 `SHUYINN5` v10，B 继续使用 v9，无搜索头 A 继续使用 v7。训练器、Python 保存/加载和 CPU/CUDA 引擎均支持 v10；后续自对弈继续使用 uncertainty weighting、回升复核和分歧复核。
+
+冷启动 gen_000 为 16 epochs、LR `1e-3`、micro-batch 128，searchValue/searchError 权重均为 0.25。`oneway_step.sh` 对语料符号链接使用 `stat -L`，避免把链接自身长度误记成零行；`training/check_server.py` 默认指向新 A run。随机模型 CUDA/CPU 对拍、真实 gen_009 语料两步短训练、架构与训练测试以及 MSVC + nvcc 构建均已通过；这些只证明实现和标签链路正确，不预先声称棋力收益。
+
 ### 2026-12-20 · 困难局面分歧复核与自动接管
 
 在原有回升复核入口上增加模型—搜索分歧复核，复用 `--rebound-visits`，不增加训练脚本参数或改变 `SYSELF7` 格式。每个自对弈分块分别计算 surprise 和根 search error 的 q90；两者都不低于各自 q90、可写训练行且仍能补 visits 的根成为候选，按 `surprise × search error` 排序，每块最多复核 8 个。没有 search error 头的旧模型不增加网络前向，只走原回升路径；精确求解成功的尾盘不进入分歧复核。

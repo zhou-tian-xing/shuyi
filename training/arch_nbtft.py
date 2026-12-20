@@ -562,6 +562,7 @@ VERSION = 6
 WIDE_VERSION = 7
 NESTED_TF_VERSION = 8
 SEARCH_ERROR_VERSION = 9
+WIDE_SEARCH_ERROR_VERSION = 10
 NESTED_TF_TRUNK = ("nbt3tf",) * 8
 KIND_NBT = 0
 # Nested bottleneck: same four convolution tensors as KIND_NBT (so the file
@@ -733,9 +734,7 @@ def save_v5(model, path, ruleset=2):
     features = feature_version(planes, model.stem_global.in_features)
     version = NESTED_TF_VERSION if model.nested_transformer else WIDE_VERSION if model.wide_heads else VERSION
     if getattr(model.value_head, "search_error_head", None) is not None:
-        if not model.nested_transformer:
-            raise ValueError("search error export requires a nested Transformer")
-        version = SEARCH_ERROR_VERSION
+        version = SEARCH_ERROR_VERSION if model.nested_transformer else WIDE_SEARCH_ERROR_VERSION
     header = b"SHUYINN5" + struct.pack(
         "<IIIIIIII", version, planes, model.stem_global.in_features, model.channels, model.mid,
         blocks, attention, kinds)
@@ -750,7 +749,7 @@ def save_v5(model, path, ruleset=2):
         handle.write(header)
         for _, tensor in v5_tensors(model):
             handle.write(tensor.numpy().astype("<f4").tobytes())
-        if version == SEARCH_ERROR_VERSION:
+        if version in (SEARCH_ERROR_VERSION, WIDE_SEARCH_ERROR_VERSION):
             for head in (model.value_head.search_value_head, model.value_head.search_error_head):
                 for parameter in (head.weight, head.bias):
                     handle.write(_flat(parameter).numpy().astype("<f4").tobytes())
@@ -772,7 +771,8 @@ def load_v5(path, model=None):
     flags, = struct.unpack_from("<I", raw, 40)
     _, features, heads = struct.unpack_from("<BBH", raw, 44)
     classes = OWN_CLASSES if flags & FLAG_TERRITORY else LEGACY_OWN_CLASSES
-    if (version not in (SEARCH_ERROR_VERSION, NESTED_TF_VERSION, WIDE_VERSION, VERSION, 5)
+    if (version not in (SEARCH_ERROR_VERSION, WIDE_SEARCH_ERROR_VERSION, NESTED_TF_VERSION,
+                        WIDE_VERSION, VERSION, 5)
             or planes not in (19, PLANES, CONTROL_PLANES, ABSOLUTE_OWNERSHIP_PLANES,
                               LEGACY_ABSOLUTE_OWNERSHIP_PLANES)
             or not valid_global_width(planes, globals_)):
@@ -785,13 +785,13 @@ def load_v5(path, model=None):
     if model is None:
         model = NbtftNet(channels=channels, mid=mid, trunk=kinds_list, heads=heads,
                         input_planes=planes, globals_=globals_, ownership_classes=classes,
-                        wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION))
+                        wide_heads=version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION, WIDE_SEARCH_ERROR_VERSION))
     expand_globals = can_expand_globals(planes, globals_, model.stem_conv.in_channels,
                                        model.stem_global.in_features)
     if ((model.channels, model.mid, model.heads, model.trunk) != (channels, mid, heads, tuple(kinds_list))
             or (model.stem_global.in_features != globals_ and not expand_globals)):
         raise ValueError("model and warm-start trunk or global features differ")
-    if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION)):
+    if model.wide_heads != (version in (WIDE_VERSION, NESTED_TF_VERSION, SEARCH_ERROR_VERSION, WIDE_SEARCH_ERROR_VERSION)):
         raise ValueError("model and warm-start head layouts differ")
     offset = [HEADER_SIZE]
 
@@ -922,9 +922,7 @@ def load_v5(path, model=None):
                 offset[0] += (LEGACY_OWN_CLASSES - classes) * 4
             else:
                 offset[0] += (2 * channels + LEGACY_OWN_CLASSES * (channels + 1)) * 4
-        if version == SEARCH_ERROR_VERSION:
-            if not model.nested_transformer:
-                raise ValueError("invalid search error model architecture")
+        if version in (SEARCH_ERROR_VERSION, WIDE_SEARCH_ERROR_VERSION):
             if model.value_head.search_error_head is None:
                 rng_state = torch.random.get_rng_state()
                 model.value_head.enable_search_value(with_error=True)

@@ -525,3 +525,12 @@
   | 策略首选改变 | 5 局面 | 3 局面 |
 
   证据：[`gen008-gen009-balance-impact.json`](../../runs/analysis/gen008-gen009-balance-impact.json)。
+- **B 暂停于 gen_009，方案 A 以当前输入冷启动**：B 的 gen_010 部分自对弈分块原样保留但不进入本轮训练；
+  新 A run 的 gen_000 复用 B gen_009 的完整 524,237 局面语料，不加载 B 权重，先跑 gen_000～gen_003 四代。
+  A 恢复为 512 通道、12 个 NBT2 + 3 个 Transformer 的宽头结构，输入与当前 B 相同（42 平面 + 25 全局量），
+  并同时训练 searchValue/searchError。带双搜索头的 A 使用 `SHUYINN5` v10，避免改变旧 v9 同时表示 B 主干的语义；
+  训练导出、Python 加载、CPU/CUDA 推理和后续 uncertainty/分歧复核链路均已接通。
+  gen_000 正式参数为 16 epochs、LR 1e-3、micro-batch 128，双搜索头权重各 0.25；服务已确认进入训练。
+  随机模型 CUDA/CPU 对拍、真实语料两步短训练、26 项架构与训练测试、MSVC + nvcc 构建和引擎测试通过，
+  尚无新一代对局结果，不声称棋力收益。证据：[`WIDE_NBTFT_ARCHITECTURE.zh-CN.md`](WIDE_NBTFT_ARCHITECTURE.zh-CN.md)、
+  [`training/oneway_step.sh`](../../training/oneway_step.sh)、[`training/arch_nbtft.py`](../../training/arch_nbtft.py)。

@@ -8,7 +8,7 @@ import sys
 import ssh
 
 
-DEFAULT_RUN = "/root/shuyi/runs/training/b8c768nbt3tf-nopass-20261215"
+DEFAULT_RUN = "/root/shuyi/runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220"
 STATUS = r"""
 set -eu
 cd /root/shuyi_v6

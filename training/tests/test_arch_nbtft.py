@@ -92,6 +92,26 @@ def test_wide_heads_round_trip_and_warm_start(tmp_path):
                 torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
 
 
+def test_wide_search_heads_round_trip_with_absolute_balance(tmp_path):
+    net = arch.NbtftNet(channels=32, mid=16, trunk=("nbt2", "tf", "nbt2"), heads=4,
+                        input_planes=42, globals_=25, wide_heads=True).eval()
+    net.value_head.enable_search_value(with_error=True)
+    x, g = torch.randn(2, 42, 9, 9), torch.randn(2, 25)
+    with torch.no_grad():
+        expected = net(x, g)
+    assert len(expected) == 6
+    path = tmp_path / "wide-search.bin"
+    arch.save_v5(net, path)
+    assert int.from_bytes(path.read_bytes()[8:12], "little") == arch.WIDE_SEARCH_ERROR_VERSION
+    loaded = arch.load_v5(path)
+    assert not loaded.nested_transformer
+    assert loaded.value_head.search_value_head is not None
+    assert loaded.value_head.search_error_head is not None
+    with torch.no_grad():
+        for actual, target in zip(loaded(x, g), expected):
+            torch.testing.assert_close(actual, target, atol=1e-5, rtol=1e-5)
+
+
 def test_production_shape_costs_what_was_budgeted():
     net = arch.NbtftNet()
     params = sum(p.numel() for p in net.parameters())

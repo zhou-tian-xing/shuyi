@@ -1089,8 +1089,8 @@ def main(argv=None):
         parser.error("--batch must be positive and --micro-batch must be in [0, batch]")
     if not math.isfinite(args.search_value_weight) or args.search_value_weight < 0:
         parser.error("--search-value-weight must be finite and nonnegative")
-    if args.search_value_weight and (not args.nested_tf or args.arch != "nbtft" or not args.a_cond):
-        parser.error("--search-value-weight requires --nested-tf --arch nbtft --a-cond")
+    if args.search_value_weight and (not (args.nested_tf or args.wide_heads) or args.arch != "nbtft" or not args.a_cond):
+        parser.error("--search-value-weight requires --nested-tf or --wide-heads with --arch nbtft --a-cond")
     if not math.isfinite(args.search_error_weight) or args.search_error_weight < 0:
         parser.error("--search-error-weight must be finite and nonnegative")
     if args.search_error_weight and not args.search_value_weight:
@@ -1152,6 +1152,8 @@ def main(argv=None):
 
     if args.init_only:
         model = build_model(args, globals_width)
+        if args.search_value_weight:
+            model.value_head.enable_search_value(with_error=bool(args.search_error_weight))
         save_model(model, args)
         print(f"wrote initial model {args.out}", flush=True)
         return 0

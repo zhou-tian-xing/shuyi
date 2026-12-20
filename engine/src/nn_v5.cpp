@@ -29,6 +29,7 @@ constexpr std::uint32_t kVersionMeanPool = 6;
 constexpr std::uint32_t kVersionWideHeads = 7;
 constexpr std::uint32_t kVersionNestedTransformer = 8;
 constexpr std::uint32_t kVersionSearchError = 9;
+constexpr std::uint32_t kVersionWideSearchError = 10;
 constexpr std::uint32_t kVersionFivePool = 5;
 // Pools in the five-pool head: mean, max, min, std, policy-weighted mean.
 constexpr int kValuePoolsFive = 5;
@@ -223,8 +224,9 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         if (error) *error = "truncated header: " + path;
         return false;
     }
-    if (version != kVersionSearchError && version != kVersionNestedTransformer && version != kVersionWideHeads && version != kVersionMeanPool &&
-        version != kVersionFivePool) {
+    if (version != kVersionSearchError && version != kVersionWideSearchError &&
+        version != kVersionNestedTransformer && version != kVersionWideHeads &&
+        version != kVersionMeanPool && version != kVersionFivePool) {
         if (error) *error = "unsupported v5 file version " + std::to_string(version);
         return false;
     }
@@ -270,7 +272,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
 
     clear();
     valuePools_ = version == kVersionFivePool ? kValuePoolsFive : 1;
-    wideHeads_ = version == kVersionWideHeads || nestedTf;
+    wideHeads_ = version == kVersionWideHeads || version == kVersionWideSearchError || nestedTf;
     scoreFc1W_.clear();
     scoreFc1B_.clear();
     channels_ = static_cast<int>(channels);
@@ -423,7 +425,7 @@ bool NbtftNet::load(const std::string& path, std::string* error) {
         readFloats(ownW_, static_cast<std::size_t>(kOwnFileRows) * C);
         readFloats(ownB_, kOwnFileRows);
     }
-    if (version == kVersionSearchError) {
+    if (version == kVersionSearchError || version == kVersionWideSearchError) {
         std::vector<float> searchValue;
         readFloats(searchValue, H + 1);
         readFloats(searchErrorW_, H);
