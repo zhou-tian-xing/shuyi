@@ -566,3 +566,61 @@
   平均变化 0.84 个百分点；整批样本上的胜率误差收益仍不明确。
 - **解释与边界**：冷启动可能导致参数权重重新分布，新参数的敏感度较高；热启动只是缓慢调整新参数
   的权重，新参数敏感度缓慢上升。但也不排除是模型架构的差异。
+
+- **A 路线整代比 B 快得多**：
+
+  | 路线 | 自对弈 6,000 局 | 训练 16 epoch | 400 局评测 | 整代 |
+  | --- | ---: | ---: | ---: | ---: |
+  | A：tf3-b15c512nbt2 gen001 | 6 小时 15 分 | 1 小时 12 分 | 1 小时 05 分 | 8 小时 32 分 |
+  | B：最近 gen006–gen009 | 约 9 小时 05–17 分 | 约 2 小时 18–21 分 | 约 1 小时 31–33 分 | 约 13 小时 |
+
+  按实际代码实现的 MAC，A 约 1.99G（gen001 1,991,742,433）、B 约 2.08G（gen007 2,080,834,785），
+  只差约 4.5%（MAC 口径不含归一化、激活、softmax 和数据搬运）。两者的绝对计算量十分接近，时间差距
+  巨大是因为模型结构不同。可能原因：B 的
+  attention 子层数是 A 的 8 倍（24 对 3），每一小层存在严格依赖链；81 个 token 让 attention
+  矩阵很小，相比计算，kernel 启动、同步依赖及中间张量读写占比更大，吞吐量下降。A 的大量
+  计算集中在卷积（前向和后向都是），卷积把相近的运算量组织成不同形状的矩阵乘法，能获得更高
+  的 GPU 执行效率。还没有用相同输入、相同 batch 的逐算子 GPU profile 定量分摊这些原因。
+  证据：[`WIDE_NBTFT_ARCHITECTURE.zh-CN.md`](WIDE_NBTFT_ARCHITECTURE.zh-CN.md) §6.4、提交 `d0854ad`、
+  [`gen_001/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/selfplay.log)、
+  [`gen_001/train.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/train.log)、
+  [`gen_001/arena_vs_parent.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/arena_vs_parent.log)、
+  [`b8c768nbt3tf run`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/)。
+- **A gen001 与 B gen009 的数值拟合／复核对照**：以下为各自训练记录中的验证对照；A 是早期、
+  B 是后期，应看趋势，后续可能补充更多数据。
+
+  | 指标 | B gen009 | A gen001 | 解读 |
+  | --- | ---: | ---: | --- |
+  | 胜率标签 MSE | 0.1040 | 0.1218 | B 误差低约 15% |
+  | 胜率 MAE | 0.2075 | 0.2335 | B 更贴近终局胜负标签 |
+  | 分差 MAE | 0.747 点 | 0.736 点 | A 略好，差距约 0.011 点 |
+  | 对搜索胜率目标的 MSE | 0.0111 | 0.0184 | B 误差低约 40% |
+
+  “对搜索胜率目标的 MSE”是模型的 `search_value` 头对语料中 MCTS 根节点胜率标签的平方误差，
+  反映对搜索目标的拟合程度。复核日志里 B gen009 的 `root_value_abs_change_sum` 为 137.59，
+  A gen001 为 250.78；按 `DIVERGENCE` 的复核数（B 5,862、A 6,549）粗略归一，A 每次复核的
+  根值绝对变化约 0.0383、B 约 0.0235，A 高约 63%。这说明 A 当前语料中被复核搜索推翻或明显
+  修正的根值更多，和它较高的 `search_value` 验证误差方向一致。两者 `surprise_q90_mean` 接近
+  （B gen009 0.398、A gen001 0.392），当前差别更像是搜索值误差尾部更重，而不是策略 surprise
+  阈值整体变高。
+  证据：[`gen_001/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/train_summary.json)、
+  [`gen_009/train_summary.json`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_009/train_summary.json)、
+  [`gen_001/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/selfplay.log)、
+  [`gen_009/selfplay.log`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/gen_009/selfplay.log)。
+- **A gen002 补齐后的趋势**：A gen002 的数值指标已经明显接近 B 后期水平。
+
+  | 指标 | A gen000 → gen001 → gen002 | B gen004 → gen009 |
+  | --- | ---: | ---: |
+  | 胜率 MSE | 0.1258 → 0.1218 → 0.1042 | 0.1124 → 0.1040，中间波动 |
+  | 对搜索胜率的 MSE | 0.0226 → 0.0184 → 0.0115 | 0.0112 → 0.0111，大致稳定 |
+  | 分差 MAE | 0.800 → 0.736 → 0.717 点 | 0.781 → 0.747 点，整体改善 |
+
+  A gen002 的分差拟合略好于 B gen009；胜率和搜索胜率拟合已基本达到 B 后期量级，A 的搜索
+  目标误差从 gen001 到 gen002 明显下降。复核日志里 A 的根节点值累计修正从 gen001 的 250.78
+  降到 gen002 的 171.52；按 `HARD_REVIEW` 标记的复核数（A gen001 10,163、gen002 7,875；
+  B gen009 7,597）折算，约从每次 0.0247 降到 0.0218（B gen009 约 0.0181），A 在改善。
+  证据：[`gen_000/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_000/train_summary.json)、
+  [`gen_001/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/train_summary.json)、
+  [`gen_002/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/train_summary.json)、
+  [`gen_002/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/selfplay.log)、
+  [`gen_004`–`gen_009`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/)。
