@@ -508,7 +508,7 @@ def layer_count(model):
 
 
 def macs_per_eval(model):
-    """Multiply-accumulates for one position, counted from the module shapes."""
+    """Count convolution, linear and attention matrix MACs per position."""
     total = [0]
 
     def hook(module, inputs, output):
@@ -529,7 +529,21 @@ def macs_per_eval(model):
     finally:
         for handle in handles:
             handle.remove()
-    return total[0] // 2
+    macs = total[0] // 2
+    for module in model.modules():
+        if isinstance(module, NestedTransformer):
+            # The two pointwise projections are applied via F.linear.
+            macs += 2 * CELLS * module.down.in_channels * module.down.out_channels
+        if isinstance(module, AttentionBlock):
+            channels = module.heads * module.unit
+            macs += 2 * CELLS * CELLS * channels  # QK^T and AV
+            if isinstance(module, BottleneckAttention):
+                # F.linear fuses Q/K/V and FFN up/gate. The output and down
+                # projections still call their modules and are counted above.
+                macs += CELLS * (
+                    module.q.weight.numel() + module.k.weight.numel() + module.v.weight.numel()
+                    + module.ff1.weight.numel() + module.gate.weight.numel())
+    return macs
 
 
 # --------------------------------------------------------------------- format --

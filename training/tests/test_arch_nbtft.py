@@ -124,6 +124,18 @@ def test_production_shape_costs_what_was_budgeted():
     assert 200e6 < macs < 280e6, f"{macs} MAC per evaluation"
 
 
+def test_wide_a_and_nested_b_mac_estimates_include_fused_attention():
+    a = arch.NbtftNet(channels=512, mid=256, trunk=arch.WIDE_TRUNK, heads=8,
+                      input_planes=42, globals_=25, wide_heads=True).eval()
+    b = arch.NbtftNet(channels=768, mid=256, trunk=arch.NESTED_TF_TRUNK, heads=8,
+                      input_planes=41, globals_=25, wide_heads=True).eval()
+    a_macs = arch.macs_per_eval(a)
+    b_macs = arch.macs_per_eval(b)
+    assert 1.98e9 < a_macs < 2.01e9, a_macs
+    assert 2.07e9 < b_macs < 2.10e9, b_macs
+    assert b_macs > a_macs
+
+
 def test_forward_matches_the_trainer_contract():
     net = small().eval()
     with torch.no_grad():
