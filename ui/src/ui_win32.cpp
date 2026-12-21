@@ -372,9 +372,14 @@ std::array<float, kCells> g_hoverOwnership{};
 bool g_hoverOwnershipValid = false;
 std::uint64_t g_hoverOwnershipKey = 0;
 int g_hoverOwnershipCell = -1;
+std::vector<CellAnalysisView> g_hoverMoves;
+bool g_hoverMovesValid = false;
+std::uint64_t g_hoverMovesKey = 0;
+int g_hoverMovesCell = -1;
 // The move the engine has been told about (`set_hover`), so a reply for a cell the
 // pointer has left is not sent again and a move that has not changed is not either.
 Move g_hoverAsked{};
+std::uint64_t g_hoverAskedKey = 0;
 // An idle engine publishes nothing by itself: after `set_hover` the window asks for
 // one `report`, whose answer carries the map.  A running search needs neither.
 std::string g_hoverReportId;
@@ -2173,9 +2178,13 @@ bool startEngineProcess() {
     // candidate's map was computed by the model that just went away, and the new
     // engine has not been told which move the pointer is on.
     g_hoverOwnershipValid = false;
+    g_hoverMovesValid = false;
+    g_hoverMoves.clear();
     g_hoverReportId.clear();
     g_hoverAsked = Move{};
+    g_hoverAskedKey = 0;
     g_hoverOwnershipCell = -1;
+    g_hoverMovesCell = -1;
     if (g_engineOwnership && g_ownership == OwnershipMode::Predicted) {
         std::string reply;
         if (!g_engineClient.command("set_ownership 1", &reply, 3000) || reply.rfind("=", 0) != 0) {
@@ -3243,10 +3252,8 @@ COLORREF verdictColour(const MoveVerdict& verdict) {
     return mixColor(kMarkRed, kMarkPurple, cost - 1.0);
 }
 
-// Which moves the board actually marks: six always, the ones close to the best
-// and really searched, and every proven point regardless of rate or visits.  It
-// is also the set a hover can answer for -- a point that is not on the board
-// cannot be pointed at.
+// Every visited result stays on the board; a proof remains visible even at zero
+// visits.  This is also the set the ordinary hover can answer for.
 std::vector<int> visibleMarks(const EngineAnalysisView& analysis,
                               const std::vector<int>& rankedCells) {
     return visibleAnalysisMarks(analysis, rankedCells);
@@ -3304,6 +3311,94 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
         }
         drawTextAt(dc, scoreText, cx - radius, y, radius * 2, rowHeight, g_fontSmall,
                    RGB(28, 32, 38));
+        if (info.provenCount > 0 && info.provenCount < info.moveCount) {
+            const int badgeWidth = std::max(scale(24), dot * 2);
+            const int badgeHeight = std::max(scale(13), dot + scale(3));
+            const RECT badge{cx + radius - badgeWidth, cy + radius - badgeHeight,
+                             cx + radius, cy + radius};
+            roundRect(dc, badge, scale(4), kGold, RGB(255, 224, 138), std::max(1, scale(1)));
+            drawTextAt(dc, L"证" + std::to_wstring(info.provenCount), badge.left, badge.top,
+                       badgeWidth, badgeHeight, g_fontTiny, RGB(42, 34, 22));
+        }
+    }
+}
+
+void drawHoverMoveDetails(HDC dc, const RECT& client) {
+    if ((GetKeyState(VK_CONTROL) & 0x8000) == 0 || g_hoverCell < 0 || searchDisplay() ||
+        g_position.stoneAt(g_hoverCell) != 0) {
+        return;
+    }
+    const bool ready = g_hoverMovesValid && g_hoverMovesKey == g_position.key() &&
+                       g_hoverMovesCell == g_hoverCell;
+    const int width = scale(330);
+    const int rowHeight = scale(25);
+    const int headerHeight = scale(55);
+    const int rows = std::max(1, static_cast<int>(g_hoverMoves.size()));
+    const int height = ready ? headerHeight + rowHeight * rows + scale(12) : scale(76);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    ScreenToClient(g_hwnd, &cursor);
+    int left = cursor.x + scale(18);
+    int top = cursor.y + scale(18);
+    if (left + width > client.right - scale(8)) left = cursor.x - width - scale(18);
+    if (top + height > client.bottom - scale(8)) top = cursor.y - height - scale(18);
+    const int minLeft = static_cast<int>(client.left) + scale(8);
+    const int minTop = static_cast<int>(client.top) + scale(8);
+    const int maxLeft = std::max(minLeft, static_cast<int>(client.right) - width - scale(8));
+    const int maxTop = std::max(minTop, static_cast<int>(client.bottom) - height - scale(8));
+    left = std::clamp(left, minLeft, maxLeft);
+    top = std::clamp(top, minTop, maxTop);
+
+    const RECT panel{left, top, left + width, top + height};
+    roundRect(dc, panel, scale(8), kPanelDeep, kGold, std::max(1, scale(1)));
+    const std::wstring title = widen(squareName(g_hoverCell)) + L" · 数字明细";
+    drawTextAt(dc, title, left + scale(12), top + scale(6), width - scale(24), scale(22),
+               g_fontUi, kText);
+    if (!ready) {
+        drawTextAt(dc, L"正在读取该格的全部合法数字…", left + scale(12), top + scale(35),
+                   width - scale(24), scale(25), g_fontSmall, kMuted);
+        return;
+    }
+
+    int proven = 0;
+    for (const CellAnalysisView& detail : g_hoverMoves) {
+        if (detail.proven) ++proven;
+    }
+    const std::wstring summary = g_hoverMoves.empty()
+                                     ? L"该格没有合法数字"
+                                     : (proven > 0 ? L"已证明 " + std::to_wstring(proven) + L"/" +
+                                                         std::to_wstring(g_hoverMoves.size())
+                                                   : L"尚无证明 · 显示全部合法数字的 MCTS 状态");
+    drawTextAt(dc, summary, left + scale(12), top + scale(28), width - scale(24), scale(20),
+               g_fontSmall, proven > 0 ? kGold : kMuted);
+    if (g_hoverMoves.empty()) return;
+
+    const int y0 = top + headerHeight;
+    const int columns[] = {scale(12), scale(52), scale(112), scale(184), scale(252)};
+    const int widths[] = {scale(36), scale(55), scale(65), scale(62), scale(66)};
+    for (std::size_t i = 0; i < g_hoverMoves.size(); ++i) {
+        const CellAnalysisView& detail = g_hoverMoves[i];
+        const int y = y0 + static_cast<int>(i) * rowHeight;
+        if (detail.proven) {
+            const RECT row{left + scale(6), y, left + width - scale(6), y + rowHeight - scale(2)};
+            roundRect(dc, row, scale(4), mixColor(kPanelDeep, kGold, 0.16));
+        }
+        drawTextAt(dc, std::to_wstring(detail.move.number), left + columns[0], y, widths[0],
+                   rowHeight, g_fontUi, detail.proven ? kGold : kText);
+        drawTextAt(dc, detail.proven ? L"已证明" : (detail.hasData ? L"估算" : L"未搜索"),
+                   left + columns[1], y, widths[1], rowHeight, g_fontSmall,
+                   detail.proven ? kGold : (detail.hasData ? kCyan : kMuted));
+        drawTextAt(dc, detail.hasData ? formatWinRate(detail.winrate) : L"--",
+                   left + columns[2], y, widths[2], rowHeight, g_fontSmall, kText);
+        drawTextAt(dc, detail.visits > 0 ? formatVisits(detail.visits) : L"--",
+                   left + columns[3], y, widths[3], rowHeight, g_fontSmall, kMuted);
+        std::wstring score = L"--";
+        if (detail.hasData && detail.hasScore) {
+            score = detail.proven ? formatPoints(detail.averageScore)
+                                  : formatAverageScore(detail.averageScore);
+        }
+        drawTextAt(dc, score, left + columns[4], y, widths[4], rowHeight, g_fontSmall,
+                   detail.proven ? kGold : kText);
     }
 }
 
@@ -4504,6 +4599,7 @@ void paintAll(HDC dc, const RECT& client) {
     if (layout.analysisPanel) drawLeftPanel(dc, layout, rankedCells);
     drawRecordTree(dc, layout);
     drawBottomBar(dc, layout, chrome);
+    drawHoverMoveDetails(dc, client);
 }
 
 void refresh(bool immediate) {
@@ -4532,6 +4628,11 @@ void resetGame() {
     g_treeScroll = 0;
     g_selected = 1;
     g_hoverCell = -1;
+    g_hoverOwnershipValid = false;
+    g_hoverMovesValid = false;
+    g_hoverMoves.clear();
+    g_hoverAsked = Move{};
+    g_hoverAskedKey = 0;
     g_thinking = false;
     g_enginePending = false;
     rebuildPosition();
@@ -4608,6 +4709,7 @@ void setOwnershipMode(OwnershipMode mode) {
         // tells the engine to stop answering for it; switching on re-asks on the
         // next pointer move.
         g_hoverAsked = Move{};
+    g_hoverAskedKey = 0;
         g_hoverOwnershipValid = false;
         g_hoverReportId.clear();
         KillTimer(g_hwnd, kHoverTimer);
@@ -4644,16 +4746,23 @@ void syncOwnershipMenu() {
 // engine publishes it next to the position's own map whenever it knows which move
 // the pointer is on, so both the stream and a one-off `report` land here.
 void noteHoverOwnership(const EngineAnalysisView& view) {
-    if (g_ownership != OwnershipMode::Predicted) return;
-    if (!view.hasHoverOwnership || !view.hoverMove.valid()) return;
-    // The pointer may have moved on while this analysis was being produced: a map
-    // for another cell would be a prediction of a move nobody is pointing at.
-    if (view.hoverMove.cell != g_hoverCell) return;
-    g_hoverOwnership = view.hoverOwnership;
-    g_hoverOwnershipKey = g_position.key();
-    g_hoverOwnershipCell = view.hoverMove.cell;
-    g_hoverOwnershipValid = true;
-    refresh();
+    if (!view.hoverMove.valid() || view.hoverMove.cell != g_hoverCell) return;
+    bool updated = false;
+    if (g_ownership == OwnershipMode::Predicted && view.hasHoverOwnership) {
+        g_hoverOwnership = view.hoverOwnership;
+        g_hoverOwnershipKey = g_position.key();
+        g_hoverOwnershipCell = view.hoverMove.cell;
+        g_hoverOwnershipValid = true;
+        updated = true;
+    }
+    if (view.hasHoverMoves) {
+        g_hoverMoves = view.hoverMoves;
+        g_hoverMovesKey = g_position.key();
+        g_hoverMovesCell = view.hoverMove.cell;
+        g_hoverMovesValid = true;
+        updated = true;
+    }
+    if (updated) refresh();
 }
 
 // Tells the engine which move the pointer is on.  Nothing is computed here: the map
@@ -4662,17 +4771,34 @@ void noteHoverOwnership(const EngineAnalysisView& view) {
 // nothing by itself.  That is why a hover works during an analysis instead of
 // having to stop one.
 void pumpHoverOwnership() {
-    if (g_ownership != OwnershipMode::Predicted) return;
+    const bool wantsOwnership = g_ownership == OwnershipMode::Predicted;
+    const bool wantsDetails = (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                              !searchDisplay() && g_hoverCell >= 0 &&
+                              g_position.stoneAt(g_hoverCell) == 0 && !g_position.gameOver();
+    if (!wantsOwnership && !wantsDetails && !g_hoverAsked.valid()) return;
     if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
     const CellAnalysisView* mark = hoveredMark();
-    const Move move = (mark && mark->move.valid()) ? mark->move : Move{};
-    if (move == g_hoverAsked) return;
+    Move move = (mark && mark->move.valid()) ? mark->move : Move{};
+    if (!wantsOwnership && !wantsDetails) move = Move{};
+    if (!move.valid() && wantsDetails) {
+        for (const Move& legal : g_position.legalMoves()) {
+            if (legal.cell == g_hoverCell) {
+                move = legal;
+                break;
+            }
+        }
+    }
+    if (move == g_hoverAsked && g_hoverAskedKey == g_position.key()) return;
     // Another cell, another position, or off the marks: the cached map is not about
     // it, and the engine has to be told before its next analysis can answer.
     g_hoverAsked = move;
+    g_hoverAskedKey = g_position.key();
     g_hoverOwnershipValid = false;
     g_hoverOwnershipKey = g_position.key();
     g_hoverOwnershipCell = move.valid() ? move.cell : -1;
+    g_hoverMovesValid = false;
+    g_hoverMovesKey = g_position.key();
+    g_hoverMovesCell = move.valid() ? move.cell : -1;
     sendEngine(move.valid() ? "set_hover " + squareName(move.cell) + " " +
                                   std::to_string(static_cast<int>(move.number))
                             : std::string("set_hover none"));
@@ -6256,10 +6382,13 @@ void showGuide() {
     text += L"· 终局时棋盘上不盖任何东西：左侧第一行是灰色的“终局”，下面写“谁胜”和最终分值，"
             L"胜率横条整条是赢家的颜色。\n";
     text += L"· 棋盘上每个分析标记（传统引擎只画最优点）：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
-            L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。\n";
+            L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。所有有访问的格子都显示，不再只保留前六名；"
+            L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用金色“证N”标出已证明的数字数。\n";
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
             L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
-            L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。\n";
+            L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。"
+            L"按住 Ctrl 再悬停空格，会在鼠标附近列出该格全部合法数字：已证明的精确结果、MCTS 估算和未搜索数字"
+            L"（无数据显示 --）；普通悬停的主变含义不变。\n";
     text += L"· 最后一步是深色圆角圈、外面一圈浅色，红子黑子都看得清；分析模式下棋盘还会用同色同形的"
             L"轮廓线标出棋谱接下来走的那一手（粗线），这一局面其他的变着用细线。\n";
     text += L"· 走势图钉在面板底部，最宽和面板一样、最高不超过宽，是一块方的或扁的图；上面有几行内容"
@@ -6525,11 +6654,19 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             // The pointer is off the board: drop the map and tell the engine that
             // nothing is hovered, so its next analysis carries no stale one.
             g_hoverOwnershipValid = false;
+            g_hoverMovesValid = false;
+            g_hoverMoves.clear();
             KillTimer(hwnd, kHoverTimer);
             g_hoverReportId.clear();
             pumpHoverOwnership();
             refresh();
         }
+        return 0;
+
+    case WM_KEYUP:
+        if (wParam != VK_CONTROL) break;
+        pumpHoverOwnership();
+        refresh();
         return 0;
 
     case WM_MOUSEWHEEL: {
@@ -6557,6 +6694,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN: {
         switch (wParam) {
+        case VK_CONTROL:
+            pumpHoverOwnership();
+            refresh();
+            return 0;
         case VK_SPACE:
             toggleAnalysis();
             return 0;

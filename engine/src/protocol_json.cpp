@@ -122,9 +122,27 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
     // published with every analysis so the board can paint "and if I play this"
     // without asking a question that would have to stop the search.  `hover` names
     // the move, so a front end that moved the pointer meanwhile can tell.
-    if (analysis.hasHoverOwnership && analysis.hoverMove.valid()) {
+    if (analysis.hoverMove.valid() &&
+        (analysis.hasHoverOwnership || !analysis.hoverMoves.empty())) {
         out << ",\"hover\":" << quoted(moveText(analysis.hoverMove));
+    }
+    if (analysis.hasHoverOwnership && analysis.hoverMove.valid()) {
         out << ",\"hover_ownership\":" << ownershipJson(analysis.hoverOwnership);
+    }
+    if (!analysis.hoverMoves.empty() && analysis.hoverMove.valid()) {
+        out << ",\"hover_moves\":[";
+        for (std::size_t i = 0; i < analysis.hoverMoves.size(); ++i) {
+            const CellAnalysis& detail = analysis.hoverMoves[i];
+            if (i) out << ',';
+            out << "{\"number\":" << static_cast<int>(detail.move.number)
+                << ",\"has_data\":" << (detail.hasData ? "true" : "false")
+                << ",\"winrate\":" << number(detail.winrate, 4)
+                << ",\"visits\":" << detail.visits
+                << ",\"score\":" << number(detail.averageScore, 3)
+                << ",\"has_score\":" << (detail.hasScore ? "true" : "false")
+                << ",\"proven\":" << (detail.proven ? "true" : "false") << '}';
+        }
+        out << ']';
     }
 
     out << ",\"moves\":[";
@@ -150,7 +168,9 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
             << ",\"visits\":" << cell.visits
             << ",\"score\":" << number(cell.averageScore, 3)
             << ",\"has_score\":" << (cell.hasScore ? "true" : "false")
-            << ",\"proven\":" << (cell.proven ? "true" : "false");
+            << ",\"proven\":" << (cell.proven ? "true" : "false")
+            << ",\"move_count\":" << cell.moveCount
+            << ",\"proven_count\":" << cell.provenCount;
         if (!cell.pv.empty()) out << ",\"pv\":" << pvArray(cell.pv);
         out << '}';
     }

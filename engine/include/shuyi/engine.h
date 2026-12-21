@@ -169,6 +169,10 @@ struct CellAnalysis {
     int visits = 0;
     double averageScore = 0.0;
     bool hasData = false;
+    // All legal numbers at this cell and how many have an exact result.  The
+    // recommended move above is still the mixed exact/estimated choice.
+    int moveCount = 0;
+    int provenCount = 0;
     // The line the search expects after this move, in this cell's own frame and
     // starting with the move itself: "e5:3,d4:1".  A front end hovers a mark to
     // preview it.  Empty when the move was never searched.
@@ -231,6 +235,10 @@ struct Analysis {
     // for, so a front end that has since moved the pointer can tell.  Empty when
     // nothing is hovered or nothing can be said about that move.
     Move hoverMove{};
+    // Every legal number at hoverMove.cell, including legal moves the search has
+    // not visited (hasData=false).  This is the Ctrl-hover detail view; the cell's
+    // single recommendation and its ordinary hover PV are unchanged.
+    std::vector<CellAnalysis> hoverMoves;
     std::array<float, kCells> hoverOwnership{};
     bool hasHoverOwnership = false;
 };

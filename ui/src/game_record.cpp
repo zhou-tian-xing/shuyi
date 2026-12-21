@@ -247,7 +247,7 @@ void GameRecord::writeLineText(std::string& out, int node) const {
 //   #black tf2-b4c128nbt-s721707-d12131068.bin
 //   moves a4:2 b2:5 (c3:1 ) d4:7
 //   #node <path> wr <f> winrate_se <f> visits <i> proven <0|1> nodes <i> ms <i> best <move|-> score <f|->
-//   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|-> [<line>]
+//   #cell <path> <move> <wr> <visits> <proven> <has_score> <score|-> [<line>] [move_count <n> proven_count <n>]
 //   #cand <path> <move> <wr> <visits> <score>
 //
 // `#red` and `#black` are optional: who played each side, as the window knew it
@@ -366,6 +366,13 @@ void GameRecord::writeAnalysis(std::string& out, int node, const std::string& pa
                     if (i) out += ',';
                     out += moveProtocolText(info.line[i]);
                 }
+            }
+            if (info.moveCount > 0) {
+                if (info.line.size() <= 1) out += " -";
+                out += " move_count ";
+                out += std::to_string(info.moveCount);
+                out += " proven_count ";
+                out += std::to_string(info.provenCount);
             }
             out += '\n';
         }
@@ -575,6 +582,14 @@ bool GameRecord::loadAnalysisLine(const std::string& line, std::string* error) {
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
+        }
+        for (std::size_t i = 9; i + 1 < word.size(); i += 2) {
+            long long count = 0;
+            if (!parseInteger(word[i + 1], &count) || count < 0 || count > 9) {
+                return fail("bad cell proof count: " + word[i + 1]);
+            }
+            if (word[i] == "move_count") info.moveCount = static_cast<int>(count);
+            else if (word[i] == "proven_count") info.provenCount = static_cast<int>(count);
         }
         view.cells[move.cell] = info;
         view.hasCell[move.cell] = true;

@@ -119,32 +119,11 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
 
 std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
                                       const std::vector<int>& rankedCells) {
-    // The ordinary mark budget stays small so a converged opening is not a wall
-    // of numbers.  A proof is exempt from both the win-rate window and the visit
-    // floor: an already proven loss may be far behind and have zero visits, and
-    // it still has to be on the board to be read or hovered.
-    constexpr double kWinRateWindow = 0.10;
-    constexpr double kVisitFloor = 0.20;
-    constexpr int kAlwaysShow = 6;
     std::vector<int> visible;
-    if (rankedCells.empty()) return visible;
-    double bestRate = 0.0;
-    int mostVisits = 0;
-    for (int index : rankedCells) {
-        bestRate = std::max(bestRate, view.cells[index].winrate);
-        mostVisits = std::max(mostVisits, view.cells[index].visits);
-    }
-    for (std::size_t rank = 0; rank < rankedCells.size(); ++rank) {
-        const int index = rankedCells[rank];
+    visible.reserve(rankedCells.size());
+    for (const int index : rankedCells) {
         const CellAnalysisView& info = view.cells[index];
-        if (info.proven) {
-            visible.push_back(index);
-            continue;
-        }
-        const bool topMark = rank < kAlwaysShow;
-        if (!topMark && info.winrate - bestRate < -kWinRateWindow) continue;
-        if (!topMark && info.visits < static_cast<int>(mostVisits * kVisitFloor)) continue;
-        visible.push_back(index);
+        if (info.visits > 0 || info.proven) visible.push_back(index);
     }
     return visible;
 }
@@ -275,13 +254,26 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
     // array is a broken engine, not a board, so it is dropped rather than
     // half-painted.  The hovered move's map is read by exactly the same rule.
     if (readMap(root.find("ownership"), view.ownership)) view.hasOwnership = true;
+    view.hoverMove = parseMoveToken(stringOf(root, "hover"));
     if (readMap(root.find("hover_ownership"), view.hoverOwnership)) {
-        view.hasHoverOwnership = true;
-        view.hoverMove = parseMoveToken(stringOf(root, "hover"));
-        if (!view.hoverMove.valid()) {
-            // A map with no move named is a board nobody can place: drop both
-            // rather than paint a prediction of an unknown move.
-            view.hasHoverOwnership = false;
+        view.hasHoverOwnership = view.hoverMove.valid();
+    }
+    const JsonValue* hoverMoves = root.find("hover_moves");
+    if (hoverMoves && hoverMoves->isArray() && view.hoverMove.valid()) {
+        view.hasHoverMoves = true;
+        for (const JsonValue& item : hoverMoves->items) {
+            if (!item.isObject()) continue;
+            const int number = intOf(item, "number");
+            if (number < 1 || number > 9) continue;
+            CellAnalysisView detail;
+            detail.move = Move(view.hoverMove.cell, number);
+            detail.hasData = boolOf(item, "has_data");
+            detail.winrate = doubleOf(item, "winrate", 0.5);
+            detail.visits = intOf(item, "visits");
+            detail.averageScore = doubleOf(item, "score");
+            detail.hasScore = boolOf(item, "has_score");
+            detail.proven = boolOf(item, "proven");
+            view.hoverMoves.push_back(detail);
         }
     }
 
@@ -318,6 +310,8 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
             // that required visits > 0 threw every solved cell away -- the board
             // went blank exactly in the phase where the numbers are certain.
             info.hasData = true;
+            info.moveCount = intOf(item, "move_count");
+            info.provenCount = intOf(item, "proven_count");
             info.proven = boolOf(item, "proven");
             // Per cell, not per position: a solved move has an exact margin even
             // when the network has no score head, and an unsolved one may have no

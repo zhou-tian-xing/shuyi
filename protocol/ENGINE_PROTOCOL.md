@@ -80,7 +80,7 @@ can pipeline: replies that arrive out of order stay attributable. A late
 | `set_time <ms>` | `ms` | clock budget, used only when no visit budget applies |
 | `set_a <value>` | the value | score offset added to Red's raw score. With a v4 model it is also an input to the network: the *value* head is trained against a sampled A, so its win rate answers for this A. The *score* head is trained on the raw margin and cannot see the difference, so the search adds this offset to its prediction before publishing `score` |
 | `set_ownership <0\|1>` | `on` / `off` | publish per-cell ownership with every analysis object (see `ownership`). A display switch, not a search setting: it changes what an analysis says, never how a move is chosen, so the tree is kept |
-| `set_hover <a1..i9> <1..9>` or `set_hover none` | the move, or `none` | the move the pointer is on. Every analysis published afterwards carries that move's map (`hover`, `hover_ownership`), so a front end paints "who owns what if I play this" from the analysis it already receives. Not a read: the engine records the move and keeps searching, which is what lets a hover work during an analysis |
+| `set_hover <a1..i9> <1..9>` or `set_hover none` | the move, or `none` | the move the pointer is on. Every later analysis can carry its map (`hover`, `hover_ownership`) and every legal number at that cell (`hover_moves`). The number list is independent of `set_ownership`. Not a read: the engine records the move and keeps searching, which is what lets a hover work during an analysis |
 | `bench [visits]` | `visits=… time_ms=… visits_per_second=…` | throughput probe |
 | `selfplay <games> [visits]` | `games=… red=… black=… draw=…` | sanity check of a model |
 | `quit` | empty, then exit | |
@@ -158,9 +158,19 @@ cannot be read); a front end must keep whatever numbers it already had.
   ],
   "cells": [
     {"cell": "e5", "number": 3, "winrate": 0.5312, "visits": 210, "score": 1.234,
-     "has_score": true, "proven": false, "pv": ["e5:3", "d4:1"]},
+     "has_score": true, "proven": false, "move_count": 3, "proven_count": 1,
+     "pv": ["e5:3", "d4:1"]},
     {"cell": "a1", "number": 1, "winrate": 0.0, "visits": 7, "score": -12.0,
-     "has_score": true, "proven": true}
+     "has_score": true, "proven": true, "move_count": 1, "proven_count": 1}
+  ],
+  "hover": "e5:3",
+  "hover_moves": [
+    {"number": 1, "has_data": true, "proven": true, "winrate": 0.0, "visits": 0,
+     "score": -4.0, "has_score": true},
+    {"number": 3, "has_data": true, "proven": false, "winrate": 0.5312, "visits": 210,
+     "score": 1.234, "has_score": true},
+    {"number": 7, "has_data": false, "proven": false, "winrate": 0.5, "visits": 0,
+     "score": 0.0, "has_score": false}
   ]
 }
 ```
@@ -184,10 +194,12 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `moves` | candidate moves, best first |
 | `cells` | one entry per board cell with data; the UI draws these |
 | `cells[].proven` | this move's subtree result is solved: `winrate` is exact; when `has_score` is true, `score` is the exact minimax margin. A proven win/loss without a final margin carries `has_score: false`, never a sampled network score |
+| `cells[].move_count`, `cells[].proven_count` | number of legal numbers at this cell and how many are exact. `0 < proven_count < move_count` is a partially solved cell; equality means its displayed recommendation is the best exact number. Zero/absent means an older engine did not publish counts |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
-| `hover` | the move `hover_ownership` answers for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
+| `hover` | the move `hover_ownership` and `hover_moves` answer for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
 | `hover_ownership` | the same 81 numbers for the position **after** `hover` (see below) |
+| `hover_moves` | every legal number at `hover`'s cell, not only the single recommendation in `cells`. Each entry has `number`, `has_data`, `proven`, `winrate`, `visits`, `score` and `has_score`. `has_data: false` is a legal but unvisited number: display `--`, not the placeholder numeric fields. Exact entries use the same proof/score rules as `cells` |
 | `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score of the position, before the A term -- from the side to move, and over the moves the search kept rather than along the single line `score` reports |
 
 ### Search-only engines
@@ -282,6 +294,13 @@ a front end that wants the map of a mark right now sends `set_hover` and then
 the next update. That is the whole reason the command exists: the alternative --
 asking for one map -- has to stop a search to read its tree.
 
+`hover_moves` rides on the same stream or idle `report`, but does not require
+`set_ownership`. It supports the window's Ctrl-hover number table: solved numbers
+show their exact result, visited unsolved numbers their current MCTS estimate, and
+unvisited legal numbers remain present with `has_data: false`. It is transient
+pointer state and is not saved in a game record. Ordinary hover still uses the
+single `cells` recommendation and its `pv`; neither field changes move ranking.
+
 `cells[].pv` is what a front end shows when the user points at a mark: each step
 follows the move the engine ranks first, and that ranking is one rule for the
 move list, the line and `best` alike. A proof is a value, not a rank: a solved
@@ -318,7 +337,9 @@ carrying `proven: true` and an exact `score`. A front end that reads "no visits"
 as "no data" throws the solved position away and leaves the board blank in exactly
 the phase where the numbers are certain; the window did that until it was fixed.
 Rank and draw a cell by `proven`/`has_score`, and treat a *missing* cell — not a
-zero visit count — as "not analysed". A proven cell without `has_score` is a
+zero visit count — as "not analysed". The window draws every cell with at least one
+visit, without a top-N, win-rate-window or relative-visit filter; ranking affects
+order and colour only. A proven cell without `has_score` is a
 win/loss whose exact margin is not solved yet; a front end must not substitute a
 sampled network score for it.
 

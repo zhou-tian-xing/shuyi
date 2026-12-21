@@ -426,19 +426,65 @@ public:
         return 0;
     }
 
-    // Publish that map with an analysis.  A stale answer is always cleared first:
-    // an analysis that names a move the pointer has left is worse than one that
-    // names nothing.
-    void attachHoveredOwnership(Analysis& analysis, const Position& position,
-                                bool allowCostly) const {
+    // Publish everything tied to the pointer.  The number list is independent of
+    // ownership: Ctrl-hover must also work with the ownership overlay switched off.
+    void attachHovered(Analysis& analysis, const Position& position,
+                       bool allowCostly) const {
         analysis.hoverMove = Move{};
+        analysis.hoverMoves.clear();
         analysis.hasHoverOwnership = false;
-        if (!reportOwnership_) return;
         const Move hover = hoveredMove();
         if (!hover.valid()) return;
+        analysis.hoverMove = hover;
+
+        for (const Move& move : position.legalMoves()) {
+            if (move.cell != hover.cell) continue;
+            CellAnalysis detail;
+            detail.cell = move.cell;
+            detail.move = move;
+            analysis.hoverMoves.push_back(detail);
+        }
+        if (rootValid_ && rootKey_ == position.key()) {
+            if (rootMovesPrepared_) {
+                const std::vector<RootPoint> points = rootPointInfos();
+                for (const RootPoint& point : points) {
+                    if (point.move.cell != hover.cell || !point.hasData) continue;
+                    for (CellAnalysis& detail : analysis.hoverMoves) {
+                        if (detail.move.number != point.move.number) continue;
+                        detail.hasData = true;
+                        detail.proven = point.exact;
+                        detail.visits = point.visits;
+                        detail.winrate = point.winrate;
+                        detail.averageScore = point.score;
+                        detail.hasScore = point.hasScore;
+                        break;
+                    }
+                }
+            } else {
+                for (CellAnalysis& detail : analysis.hoverMoves) {
+                    const int chosen = rootEdgeForMove(detail.move);
+                    if (chosen < 0) continue;
+                    const Edge& edge = edges_[edges_[chosen].representative];
+                    detail.visits = static_cast<int>(edge.visits);
+                    if (edge.child >= 0 && provenValue_[edge.child] >= 0.0) {
+                        detail.hasData = true;
+                        detail.proven = true;
+                        detail.winrate = 1.0 - provenValue_[edge.child];
+                        detail.hasScore = scoreExact_[edge.child] != 0;
+                        detail.averageScore = detail.hasScore ? -provenScore_[edge.child] : 0.0;
+                    } else if (edge.visits > 0) {
+                        detail.hasData = true;
+                        detail.winrate = edgeValue(edge);
+                        detail.hasScore = edgeHasScore(edge);
+                        detail.averageScore = detail.hasScore ? edgeScore(edge) : 0.0;
+                    }
+                }
+            }
+        }
+
+        if (!reportOwnership_) return;
         std::array<float, kCells> map{};
         if (!hoverMap(position, hover, allowCostly, map)) return;
-        analysis.hoverMove = hover;
         analysis.hoverOwnership = map;
         analysis.hasHoverOwnership = true;
     }
@@ -566,14 +612,7 @@ public:
             // can answer, so a hover report keeps working there.
             Analysis hovered;
             hovered.kind = kind();
-            if (!reportOwnership_) return hovered;
-            const Move hover = hoveredMove();
-            if (!hover.valid()) return hovered;
-            std::array<float, kCells> map{};
-            if (!hoverMap(position, hover, true, map)) return hovered;
-            hovered.hoverMove = hover;
-            hovered.hoverOwnership = map;
-            hovered.hasHoverOwnership = true;
+            attachHovered(hovered, position, true);
             return hovered;
         }
         ensureOwnership(position);
@@ -720,7 +759,7 @@ public:
             Analysis held = snapshot(position);
             ensureOwnership(position);
             attachOwnership(held, position.key());
-            attachHoveredOwnership(held, position, false);
+            attachHovered(held, position, false);
             if (request.onUpdate) request.onUpdate(held);
             return held;
         }
@@ -2186,10 +2225,12 @@ private:
         // One entry per cell: the best number for that cell and its exact margin.
         std::array<double, kCells> cellBest{};
         std::array<int, kCells> cellNumber{};
+        std::array<int, kCells> cellMoveCount{};
         cellBest.fill(-std::numeric_limits<double>::infinity());
         for (const EndgameMove& candidate : solved.moves) {
             const int cell = candidate.move.cell;
             if (cell < 0 || cell >= kCells) continue;
+            ++cellMoveCount[static_cast<std::size_t>(cell)];
             if (candidate.score > cellBest[cell]) {
                 cellBest[cell] = candidate.score;
                 cellNumber[cell] = static_cast<int>(candidate.move.number);
@@ -2205,6 +2246,8 @@ private:
             info.hasScore = true;
             info.hasData = true;
             info.proven = true;
+            info.moveCount = cellMoveCount[static_cast<std::size_t>(cell)];
+            info.provenCount = info.moveCount;
             analysis.cells.push_back(info);
 
             AnalysisCandidate candidate;
@@ -2325,14 +2368,17 @@ private:
         Analysis analysis = exactCached_;
         ensureSolvedOwnership(analysis, position);
         attachOwnership(analysis, position.key());
-        attachHoveredOwnership(analysis, position, true);
+        attachHovered(analysis, position, true);
         return analysis;
     }
 
     Analysis snapshot(const Position& position, bool allowCostlyHover = false) const {
         Analysis analysis;
         analysis.kind = kind();
-        if (nodesEmpty() || edgeCount_[root_] == 0) return analysis;
+        if (nodesEmpty() || edgeCount_[root_] == 0) {
+            attachHovered(analysis, position, allowCostlyHover);
+            return analysis;
+        }
 
         const bool exactMap =
             rootMovesPrepared_ && exactRootValid_ && exactRootKey_ == position.key();
@@ -2474,19 +2520,23 @@ private:
         // the move under its pointer so the board can paint what that move leads
         // to without asking a question of its own.
         attachOwnership(analysis, rootKey_);
-        attachHoveredOwnership(analysis, position, allowCostlyHover);
+        attachHovered(analysis, position, allowCostlyHover);
 
         if (exactMap) {
             // One recommendation per cell: the highest-ranked point on that cell.
             // Solved points are in the same order as the estimates, so they appear
             // where their win rate puts them instead of in a separate block.
             std::array<int, kCells> chosenPoint{};
+            std::array<int, kCells> moveCounts{};
+            std::array<int, kCells> provenCounts{};
             chosenPoint.fill(-1);
             for (int index : pointOrder) {
                 const RootPoint& point = points[static_cast<std::size_t>(index)];
-                if (!point.hasData) continue;
                 const int cell = point.move.cell;
                 if (cell < 0 || cell >= kCells) continue;
+                ++moveCounts[static_cast<std::size_t>(cell)];
+                if (point.exact) ++provenCounts[static_cast<std::size_t>(cell)];
+                if (!point.hasData) continue;
                 if (chosenPoint[static_cast<std::size_t>(cell)] < 0) {
                     chosenPoint[static_cast<std::size_t>(cell)] = index;
                 }
@@ -2506,6 +2556,8 @@ private:
                 cellInfo.winrate = point.winrate;
                 cellInfo.averageScore = point.score;
                 cellInfo.hasScore = point.hasScore;
+                cellInfo.moveCount = moveCounts[static_cast<std::size_t>(cell)];
+                cellInfo.provenCount = provenCounts[static_cast<std::size_t>(cell)];
                 analysis.cells.push_back(cellInfo);
             }
         } else {

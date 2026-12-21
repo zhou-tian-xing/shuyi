@@ -94,6 +94,22 @@ def main(argv):
         check(reply.infos[-1]["visits"] == first_visits + 64,
               f"budget is a total: {reply.infos[-1]['visits']} instead of {first_visits + 64}")
 
+        best_cell, best_number = reply.infos[-1]["best"].split(":")
+        check(engine.command(f"set_hover {best_cell} {best_number}").ok, "set_hover")
+        hovered = engine.command("report")
+        check(hovered.ok and hovered.infos, f"hover report: {hovered}")
+        hover = hovered.infos[-1]
+        check(hover.get("hover") == f"{best_cell}:{best_number}", hover.get("hover"))
+        details = hover.get("hover_moves")
+        check(isinstance(details, list) and len(details) == 9,
+              f"the initial cell must list all nine legal numbers: {details}")
+        check(sum(1 for detail in details if detail["has_data"]) >= 1,
+              "the hovered best number must retain its MCTS data")
+        check(all(1 <= detail["number"] <= 9 for detail in details), details)
+        check("hover_ownership" not in hover,
+              "number details must not depend on the ownership display switch")
+        check(engine.command("set_hover none").ok, "clear hover")
+
         # `report` publishes the tree that exists and spends nothing: the numbers
         # come back once, and asking again does not search for them.
         reported = engine.command("report")

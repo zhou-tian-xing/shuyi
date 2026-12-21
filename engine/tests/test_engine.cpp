@@ -1043,6 +1043,11 @@ void testProgressiveStartsAtSearchChoice() {
         one.timeLimitMs = 0;
         const Analysis first = baseEngine->search(candidate, one);
         if (!first.valid || !first.best.valid()) continue;
+        int numbersAtChoice = 0;
+        for (const Move& move : candidate.legalMoves()) {
+            if (move.cell == first.best.cell) ++numbersAtChoice;
+        }
+        if (numbersAtChoice < 2) continue;
         Position child = candidate;
         if (!child.play(first.best)) continue;
         const EndgameSolution solved = solveEndgame(child, base.aValue, 1000000, 0);
@@ -1058,7 +1063,9 @@ void testProgressiveStartsAtSearchChoice() {
     EngineOptions options = optionsFor(88);
     options.proofTopMoves = 0;
     options.proofEveryVisits = 0;
+    options.mctsFullWidthPlies = 0;
     auto engine = makeEngine(EngineKind::Mcts, options);
+    engine->setHoveredMove(chosen);
     SearchRequest one;
     one.visits = 64;
     one.timeLimitMs = 0;
@@ -1075,6 +1082,69 @@ void testProgressiveStartsAtSearchChoice() {
     }
     CHECK(chosenProven);
     CHECK(cells > 0);
+
+    int legalAtCell = 0;
+    for (const Move& move : late.legalMoves()) {
+        if (move.cell == chosen.cell) ++legalAtCell;
+    }
+    CHECK(static_cast<int>(analysis.hoverMoves.size()) == legalAtCell);
+    CHECK(analysis.hoverMove == chosen);
+    CHECK(!analysis.hasHoverOwnership);
+    bool hoveredChosenProven = false;
+    for (const CellAnalysis& detail : analysis.hoverMoves) {
+        CHECK(detail.cell == chosen.cell);
+        CHECK(late.isLegal(detail.move));
+        if (detail.move != chosen) continue;
+        hoveredChosenProven = detail.hasData && detail.proven && detail.hasScore &&
+                              std::fabs(detail.averageScore + childSolution.score) < 1e-9;
+    }
+    CHECK(hoveredChosenProven);
+    for (const CellAnalysis& info : analysis.cells) {
+        if (info.cell != chosen.cell) continue;
+        CHECK(info.moveCount == legalAtCell);
+        CHECK(info.provenCount >= 1);
+        CHECK(info.provenCount <= info.moveCount);
+        if (!(analysis.proven && analysis.visits == 0)) {
+            CHECK(info.provenCount < info.moveCount);
+        }
+    }
+}
+
+void testHoverMovesWithoutExactSolver() {
+    Position position;
+    const Move hover(40, 1);
+    EngineOptions options = optionsFor(89);
+    options.exactEndgamePlies = 0;
+    options.proofTopMoves = 0;
+    auto engine = makeEngine(EngineKind::Mcts, options);
+    engine->setHoveredMove(hover);
+    SearchRequest request;
+    request.visits = 64;
+    request.timeLimitMs = 0;
+    const Analysis analysis = engine->search(position, request);
+    CHECK(analysis.valid);
+    CHECK(analysis.hoverMove == hover);
+
+    int legalAtCell = 0;
+    for (const Move& move : position.legalMoves()) {
+        if (move.cell == hover.cell) ++legalAtCell;
+    }
+    CHECK(static_cast<int>(analysis.hoverMoves.size()) == legalAtCell);
+    int withData = 0;
+    for (const CellAnalysis& detail : analysis.hoverMoves) {
+        CHECK(detail.cell == hover.cell);
+        CHECK(position.isLegal(detail.move));
+        if (detail.hasData) {
+            ++withData;
+            CHECK(detail.visits > 0 || detail.proven);
+        } else {
+            CHECK(detail.visits == 0);
+            CHECK(!detail.proven);
+            CHECK(!detail.hasScore);
+        }
+    }
+    CHECK(withData > 0);
+    CHECK(withData < legalAtCell);
 }
 
 // A proven win/loss whose margin is not final has no solved value to show.  It
@@ -1871,6 +1941,7 @@ int runEngineTests() {    testEngineKinds();
     testProgressiveExactEndgame();
     testExactSolverStopsAtVisitBudget();
     testProgressiveStartsAtSearchChoice();
+    testHoverMovesWithoutExactSolver();
     testProvenCellsDoNotPublishNetworkScores();
     testSolvedOwnershipFromCache();
     testExactEndgameFirstSliceIsBounded();

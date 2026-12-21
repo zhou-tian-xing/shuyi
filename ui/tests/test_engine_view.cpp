@@ -357,6 +357,40 @@ void testHoverOwnership() {
     check(!plain.hasHoverOwnership, "and carries no map");
 }
 
+void testHoverMoveDetails() {
+    const char* payload =
+        R"({"engine":"mcts","best":"e5:3","hover":"e5:3",)"
+        R"("cells":[{"cell":"e5","number":3,"winrate":0.62,"visits":80,)"
+        R"("score":1.5,"has_score":true,"proven":false,"move_count":3,"proven_count":1}],)"
+        R"("hover_moves":[)"
+        R"({"number":1,"has_data":true,"proven":true,"winrate":0.0,"visits":0,"score":-4.0,"has_score":true},)"
+        R"({"number":3,"has_data":true,"proven":false,"winrate":0.62,"visits":80,"score":1.5,"has_score":true},)"
+        R"({"number":7,"has_data":false,"proven":false,"winrate":0.5,"visits":0,"score":0.0,"has_score":false}]})";
+    EngineAnalysisView view;
+    check(parseAnalysis(payload, view, nullptr), "hover move details parse");
+    check(view.cells[sq("e5")].moveCount == 3 &&
+              view.cells[sq("e5")].provenCount == 1,
+          "the main mark carries the cell's proof counts");
+    check(view.hasHoverMoves && !view.hasHoverOwnership,
+          "number details do not depend on ownership");
+    check(view.hoverMove == Move(sq("e5"), 3) && view.hoverMoves.size() == 3,
+          "details retain the cell identity");
+    check(view.hoverMoves[0].proven && view.hoverMoves[0].averageScore == -4.0,
+          "a solved number keeps its exact result");
+    check(!view.hoverMoves[1].proven && view.hoverMoves[1].visits == 80,
+          "an estimated number keeps its MCTS result");
+    check(!view.hoverMoves[2].hasData && !view.hoverMoves[2].hasScore &&
+              view.hoverMoves[2].move.number == 7,
+          "an unvisited legal number is present without invented data");
+
+    EngineAnalysisView unidentified;
+    check(parseAnalysis(R"({"engine":"mcts","hover_moves":[{"number":1,"has_data":false}]})",
+                        unidentified, nullptr),
+          "details without a hover identity still parse");
+    check(!unidentified.hasHoverMoves && unidentified.hoverMoves.empty(),
+          "details without a cell identity are not used");
+}
+
 void testSearchOnlyAnalysis() {
     // A traditional alpha-beta search publishes best/PV/nodes/depth/score and
     // nothing else.  The parser must keep those fields and must not turn the
@@ -429,8 +463,9 @@ void testEveryProvenMarkIsVisible() {
         cell.visits = 1000 - i * 10;
         cell.winrate = 0.95 - i * 0.01;
     }
-    // A proven loss: last by win rate, zero visits, far outside the ordinary
-    // 10-point window.  It is a fact and must still be drawn and hoverable.
+    view.cells[sq("h1")].visits = 1;
+    view.cells[sq("h1")].winrate = 0.01;
+    // A proven loss also remains visible at zero visits.
     view.hasCell[sq("i9")] = true;
     CellAnalysisView& loss = view.cells[sq("i9")];
     loss.move = Move(sq("i9"), 1);
@@ -445,6 +480,9 @@ void testEveryProvenMarkIsVisible() {
     const auto visible = visibleAnalysisMarks(view, ranked);
     check(std::find(visible.begin(), visible.end(), sq("i9")) != visible.end(),
           "every proven cell is visible regardless of win rate, visits or rank");
+    check(std::find(visible.begin(), visible.end(), sq("h1")) != visible.end(),
+          "even one visit keeps a low-winrate result visible");
+    check(visible.size() == 8, "no visited or proven mark is hidden by a display budget");
 }
 
 } // namespace
@@ -459,6 +497,7 @@ int main() {
     testAnalysisReplaces();
     testOwnership();
     testHoverOwnership();
+    testHoverMoveDetails();
     testSearchOnlyAnalysis();
     testFinishedPosition();
     testBrokenInput();

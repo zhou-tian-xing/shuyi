@@ -135,6 +135,8 @@ void testSaveLoad() {
     cell.averageScore = 1.5;
     cell.hasData = true;
     cell.hasScore = true;
+    cell.moveCount = 4;
+    cell.provenCount = 1;
     cell.line = {moveAt("b2-5"), moveAt("c3-4")};
     view.cells[cell.move.cell] = cell;
     view.hasCell[cell.move.cell] = true;
@@ -145,6 +147,8 @@ void testSaveLoad() {
     solved.hasData = true;
     solved.hasScore = true;
     solved.averageScore = 7.0;
+    solved.moveCount = 3;
+    solved.provenCount = 3;
     view.cells[solved.move.cell] = solved;
     view.hasCell[solved.move.cell] = true;
     AnalysisCandidateView candidate;
@@ -205,9 +209,16 @@ void testSaveLoad() {
     check(back.cells[cell.move.cell].line.size() == 2 &&
               back.cells[cell.move.cell].line[1] == moveAt("c3-4"),
           "the line after a move survives, so a saved game can still preview it");
+    check(back.cells[cell.move.cell].moveCount == 4 &&
+              back.cells[cell.move.cell].provenCount == 1,
+          "a cell's partial proof badge survives");
     check(back.hasCell[solved.move.cell] && back.cells[solved.move.cell].proven &&
               std::fabs(back.cells[solved.move.cell].averageScore - 7.0) < 1e-9,
           "a solved cell keeps its exact margin");
+    check(back.cells[solved.move.cell].moveCount == 3 &&
+              back.cells[solved.move.cell].provenCount == 3 &&
+              back.cells[solved.move.cell].line.empty(),
+          "proof counts survive without inventing a hover line");
     check(back.candidates.size() == 1 && back.candidates.front().move == moveAt("b2-5"),
           "candidates survive");
     check(loaded.node(trunk).analysis.valid, "the other analysed node came back too");

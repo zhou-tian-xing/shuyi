@@ -27,6 +27,8 @@ struct CellAnalysisView {
     int visits = 0;
     double averageScore = 0.0;
     bool hasData = false;
+    int moveCount = 0;
+    int provenCount = 0;
     // The moves the engine expects after this one, this move first.  The board
     // draws them, faded, while the mark is under the cursor; empty when the engine
     // did not publish a line, and then there is nothing to preview.
@@ -81,14 +83,15 @@ struct EngineAnalysisView {
     // for on its own.  `hoverMove` names the move it answers for -- the pointer may
     // have moved on since -- and no map means the engine had nothing to say.
     Move hoverMove{};
+    std::vector<CellAnalysisView> hoverMoves;
+    bool hasHoverMoves = false;
     std::array<float, kCells> hoverOwnership{};
     bool hasHoverOwnership = false;
 };
 
 std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Position& position);
-// The cells the board draws: its six leading candidates plus nearby, well
-// searched estimates -- and every proven point, whatever its win rate, visit
-// count or rank.  A proof is a fact, not a candidate that can be hidden.
+// Every visited cell, plus every proven point even when the exact solver used no
+// visits.  Ranking controls their order and colour, never whether a result is hidden.
 std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
                                       const std::vector<int>& rankedCells);
 // The same ranking with symmetric equivalents collapsed to their best
