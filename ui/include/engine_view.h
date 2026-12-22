@@ -117,8 +117,10 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
 // is gone once the board is rebuilt, so the next run begins again from zero.  A
 // snapshot that searched less is therefore stale only when it comes from the same
 // run; across runs the newer numbers are the ones the search actually has.  A
-// complete exact answer is different: it carries no visits, because the solver did
-// not simulate, and it must replace any partial proof the same run already showed.
+// complete exact answer is different: it is proven, carries its exact score, and
+// has no visits because the solver did not simulate.  It replaces any partial
+// proof the same run showed, and once cached it is never replaced by a non-complete
+// snapshot (whose smaller visit count would otherwise make it look stale).
 bool analysisIsExact(const EngineAnalysisView& view);
 bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
                       const EngineAnalysisView& cached, int cachedRun);

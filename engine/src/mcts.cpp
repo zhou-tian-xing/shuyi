@@ -1128,11 +1128,12 @@ private:
         for (int index : order) {
             const RootPoint& point = points[static_cast<std::size_t>(index)];
             const int state = point.state;
-            // A proof from the full-width tree (win/loss/draw without a final
-            // margin) is already a proven point.  It gets no more exact-solver
-            // slices either: only points with no proof at all are unfinished.
-            if (state >= 0 && !rootMoves_[static_cast<std::size_t>(state)].solved &&
-                !point.exact) {
+            // A tree proof settles win/loss, not the margin.  A proven point whose
+            // exact score is still missing remains a target: allRootMovesSolved()
+            // needs state.solved, which only the exact solver sets here.  Skipping
+            // proven points left cells with every number proven but their margins
+            // permanently "--".
+            if (state >= 0 && !rootMoves_[static_cast<std::size_t>(state)].solved) {
                 return state;
             }
         }

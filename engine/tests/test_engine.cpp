@@ -1002,6 +1002,15 @@ void testProgressiveExactEndgame() {
         CHECK(info.hasScore);
         CHECK(std::isfinite(cellBest[info.cell]));
         CHECK(std::fabs(info.averageScore - cellBest[info.cell]) < 1e-9);
+        // A complete exact answer has no "proven but no margin" numbers: every
+        // legal number the Ctrl-hover card lists carries both its proof and its
+        // exact score.  Otherwise a fully proven cell would still show "--".
+        for (const CellAnalysis& detail : info.numbers) {
+            CHECK(detail.hasData);
+            CHECK(detail.proven);
+            CHECK(detail.hasScore);
+            CHECK(std::isfinite(detail.averageScore));
+        }
     }
 
     // The exact answer belongs to the position: the next request publishes it

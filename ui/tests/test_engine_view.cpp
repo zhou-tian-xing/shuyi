@@ -273,6 +273,26 @@ void testAnalysisReplaces() {
     check(analysisIsExact(exact), "the complete solver answer has no visits");
     check(analysisReplaces(exact, 7, provedCached, 7),
           "the complete exact answer replaces a larger partial proof");
+
+    // The complete answer is final even though its visits count is zero.  An older
+    // partial proof used to win the visits comparison against that zero and replace
+    // it, turning solved margins back into "--".  No non-complete snapshot may do so;
+    // only another complete answer may repeat it.
+    EngineAnalysisView stale = provedCached;
+    stale.visits = 4096;
+    check(!analysisReplaces(stale, 7, exact, 7),
+          "a stale partial proof does not replace the complete answer");
+    stale.hasScore = false;
+    check(!analysisReplaces(stale, 8, exact, 7),
+          "a non-complete snapshot does not replace the complete answer, even from a new run");
+    check(analysisReplaces(exact, 8, exact, 7),
+          "the complete answer may repeat across runs");
+    EngineAnalysisView noMargin = exact;
+    noMargin.hasScore = false;
+    check(!analysisIsExact(noMargin),
+          "a proven win/loss without its exact margin is not completely exact");
+    check(!analysisReplaces(noMargin, 7, exact, 7),
+          "a scoreless proof does not replace the complete answer");
 }
 
 // The ownership array is 81 numbers in the engine's own cell order, and a board

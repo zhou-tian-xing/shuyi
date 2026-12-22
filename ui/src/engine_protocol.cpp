@@ -360,6 +360,12 @@ bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
                       const EngineAnalysisView& cached, int cachedRun) {
     if (!fresh.valid) return false;
     if (!cached.valid) return true;
+    // A complete answer is final.  It simulated nothing, so its visits count is
+    // zero -- the smaller number that would otherwise make it look stale next to
+    // a partial proof.  Letting that proof replace it turns solved margins back
+    // into "--", so keep the complete answer over every non-complete snapshot,
+    // even one carrying a newer analysis run's number.
+    if (analysisIsExact(cached)) return analysisIsExact(fresh);
     // Another run: the search tree behind the cached numbers was rebuilt, so the
     // two are not comparable and the newer ones are the truth.
     if (freshRun != cachedRun) return true;
@@ -375,7 +381,9 @@ bool analysisReplaces(const EngineAnalysisView& fresh, int freshRun,
 }
 
 bool analysisIsExact(const EngineAnalysisView& view) {
-    return view.valid && view.proven && view.visits == 0;
+    // A proof without its exact margin (hasScore false) is not a complete exact
+    // answer: the UI must keep showing that the margins are unfinished.
+    return view.valid && view.proven && view.hasScore && view.visits == 0;
 }
 
 } // namespace shuyi

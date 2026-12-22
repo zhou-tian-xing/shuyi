@@ -3326,13 +3326,15 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
         drawTextAt(dc, scoreText, cx - radius, y, radius * 2, rowHeight, g_fontSmall,
                    RGB(28, 32, 38));
         if (info.provenCount > 0 && info.provenCount < info.moveCount) {
-            const int badgeWidth = std::max(scale(24), dot * 2);
-            const int badgeHeight = std::max(scale(13), dot + scale(3));
-            const RECT badge{cx + radius - badgeWidth, cy + radius - badgeHeight,
-                             cx + radius, cy + radius};
-            roundRect(dc, badge, scale(4), kGold, RGB(255, 224, 138), std::max(1, scale(1)));
-            drawTextAt(dc, L"证" + std::to_wstring(info.provenCount), badge.left, badge.top,
-                       badgeWidth, badgeHeight, g_fontTiny, RGB(42, 34, 22));
+            // Only that the proof is partial matters on the board; the exact
+            // number of proven moves lives in the Ctrl-hover card.  A small gold
+            // square says it without covering the score under the mark.
+            const int side = std::max(scale(7), dot - scale(2));
+            const int inset = scale(2);
+            const RECT badge{cx + radius - side - inset, cy + radius - side - inset,
+                             cx + radius - inset, cy + radius - inset};
+            roundRect(dc, badge, std::max(1, scale(1)), kGold, RGB(255, 224, 138),
+                      std::max(1, scale(1)));
         }
     }
 }
@@ -3392,17 +3394,29 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
 
     // One line above the rows: the cell, then what the proof covers.  Every legal
     // number counts, including those the engine has not looked at: one proven
-    // number out of six is not a completely solved cell.
+    // number out of six is not a completely solved cell.  A proven win/loss
+    // without its exact margin is not completely exact either -- that row still
+    // prints "--", so the header must not call the cell completely solved.
     int proven = 0;
+    int provenScored = 0;
     if (numbers) {
         for (const CellAnalysisView& detail : *numbers) {
-            if (detail.proven) ++proven;
+            if (!detail.proven) continue;
+            ++proven;
+            if (detail.hasData && detail.hasScore) ++provenScored;
         }
     }
     std::wstring head = widen(squareName(g_hoverCell)) + L" ";
     if (legalCount == 0) head += L"无合法走法";
     else if (!numbers || rows.empty()) head += L"无分析";
-    else if (proven == static_cast<int>(numbers->size())) head += L"完全精确求解";
+    else if (proven == static_cast<int>(numbers->size())) {
+        // "完全精确求解" promises every margin is an exact value.  A win/loss
+        // proof can arrive before the exact solver finishes that cell's margins;
+        // name that state rather than letting a few "--" rows contradict a
+        // "completely solved" title.
+        head += provenScored == proven ? L"完全精确求解"
+                                       : L"胜负全部已证明 · 目差未全解";
+    }
     else if (proven > 0) head += L"不完全精确求解";
     else head += L"没有精确求解";
 
@@ -6433,14 +6447,16 @@ void showGuide() {
             L"胜率横条整条是赢家的颜色。\n";
     text += L"· 棋盘上每个分析标记（传统引擎只画最优点）：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
             L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。所有有访问的格子都显示，不再只保留前六名；"
-            L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用金色“证N”标出已证明的数字数。\n";
+            L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用一个小金色方块标出（不写数量）。\n";
     text += L"· 标记底色以全局一选（选点列表第一行）为基准：一选是亮蓝，其余按各自胜率与一选胜率之差走绿→红"
             L"（持平为绿，低 10 个百分点为红）；不是和场上最高胜率比。\n";
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
             L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
             L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。"
             L"按住 Ctrl 悬停任意一格，会在鼠标附近列出这一格的数字（规则不允许的格子写「坐标 无合法走法」）："
-            L"表头一行写坐标和「完全精确求解 / 不完全精确求解 / 没有精确求解」，没有数据时只写「坐标 无分析」；"
+            L"表头一行写坐标和「完全精确求解 / 胜负全部已证明 · 目差未全解 / 不完全精确求解 / 没有精确求解」；"
+            L"「完全精确求解」要求每个数字的胜负和精确目差都已解出，只有胜负全证时写「胜负全部已证明 · 目差未全解」，"
+            L"没有数据时只写「坐标 无分析」；"
             L"行按访问数、胜率、目差依次排序；左侧色块沿用棋盘标记的配色：全局一选（选点列表第一行）那一手亮蓝，"
             L"其余按与一选胜率的差红→绿（持平为绿，低 10 个百分点为红），不是按本格内的次序上色；"
             L"没有数据的数字不列。表直接读窗口缓存的当前分析（每次 info 的 cells 都带整格的数字清单），"
