@@ -299,6 +299,48 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def pe_has_symbol_table(path: Path) -> bool:
+    """Whether a PE image carries a COFF symbol table (MinGW without -s does)."""
+    try:
+        with path.open("rb") as handle:
+            dos = handle.read(0x40)
+            if len(dos) < 0x40 or dos[:2] != b"MZ":
+                return False
+            pe = int.from_bytes(dos[0x3C:0x40], "little")
+            handle.seek(pe)
+            header = handle.read(24)
+    except OSError:
+        return False
+    if len(header) < 24 or header[:4] != b"PE\0\0":
+        return False
+    # COFF header: Machine(2) Sections(2) TimeDateStamp(4) SymbolTable(4) Symbols(4) ...
+    pointer = int.from_bytes(header[12:16], "little")
+    count = int.from_bytes(header[16:20], "little")
+    return pointer != 0 and count != 0
+
+
+def strip_staged_binaries(stage_dir: Path) -> None:
+    """Strip only the copies that go into the release package.
+
+    This is the release-time counterpart of the linker's -s.  The MinGW UI and CPU
+    engine otherwise keep a COFF symbol/string table (~1.9 MB in shuyi.exe) that a
+    debugger can use.  The build tree must keep it -- only the staged copies are
+    stripped, before BUILD.txt records their hashes.  MSVC binaries have no COFF
+    symbol table (their PDB stays beside the build), so they are left alone.
+    """
+    strip = shutil.which("strip")
+    for path in sorted(stage_dir.rglob("*.exe")):
+        if not pe_has_symbol_table(path):
+            continue
+        if strip is None:
+            raise SystemExit(f"{path.name}: has a MinGW symbol table but strip was not found; "
+                             "install binutils or pass a -s build")
+        subprocess.run([strip, "--strip-all", str(path)], check=True)
+        if pe_has_symbol_table(path):
+            raise SystemExit(f"{path.name}: strip ran but the COFF symbol table is still there")
+        print(f"stripped {path.name}: {path.stat().st_size} bytes")
+
+
 def find_cuda_engine() -> Path | None:
     """Where the CUDA engine is, or None.
 
@@ -390,6 +432,10 @@ def stage(stage_dir: Path, ui: Path | None, engine: Path | None, onnx: bool,
         shutil.copy2(REPO / "LICENSE", stage_dir / "LICENSE")
         (stage_dir / "README.txt").write_text(
             UI_README.format(version=version, model_note=model_note), encoding="utf-8")
+
+    # The release is the only place -s is wanted: developer builds keep their
+    # symbols for debuggers and crash dumps.  The hashes below cover what ships.
+    strip_staged_binaries(stage_dir)
 
     lines = [f"数弈 {version} build",
              f"version  {version}",

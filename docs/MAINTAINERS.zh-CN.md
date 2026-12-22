@@ -167,6 +167,11 @@ python release/build_packages.py --version <version> --tag <tag> \
     --engine-onnx <onnx exe> --engine-prob <prob exe> --model <权重.bin>
 ```
 
+`build_packages.py` 只对**拷进发布目录的副本**执行 `strip --strip-all`（等价于链接器的 `-s`）：
+发布用的 MinGW `shuyi.exe` / CPU 引擎会去掉 COFF 符号表（几 MB 的符号/字符串表），而 `build/`
+里的开发产物保留符号，崩溃转储和调试器还能用。`BUILD.txt` 的 SHA-256 在 strip 之后计算；MSVC
+产物没有 COFF 符号表（符号在旁边的 PDB），打包脚本不动它们。
+
 `release/make_alpha.py` 与 `release/build_release.py` 是 1.0 之前那两代打包脚本，已被
 `build_packages.py` 取代；留着只是因为历史运行日志里引用了它们的命令行。
 

@@ -119,6 +119,7 @@ python release/build_packages.py --version <version> --tag <tag> \
 ```
 
 `--model` 把这份权重放进界面包的 `models/`，引擎包从不带权重。
+打包脚本只对发布目录里的副本执行 `strip --strip-all`（等价于链接器的 `-s`）：MinGW 的界面和 CPU 引擎会去掉符号表，`build/` 里的开发产物保留符号。
 
 ONNX 引擎（`numerith_onnx/`）单独构建、单独打包，包内不含模型和 ONNX Runtime：
 
