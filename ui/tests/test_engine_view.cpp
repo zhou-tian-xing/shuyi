@@ -389,6 +389,32 @@ void testHoverMoveDetails() {
           "details without a hover identity still parse");
     check(!unidentified.hasHoverMoves && unidentified.hoverMoves.empty(),
           "details without a cell identity are not used");
+
+    // The snapshot carries every published cell's number list.  This is what the
+    // Ctrl-hover card reads out of the window's cache -- no hover needed.
+    EngineAnalysisView snapshot;
+    check(parseAnalysis(
+              R"({"engine":"mcts","best":"e5:3","turn":"red","visits":80,)"
+              R"("cells":[{"cell":"e5","number":3,"winrate":0.62,"visits":80,"score":1.5,)"
+              R"("has_score":true,"proven":false,"move_count":3,"proven_count":1,)"
+              R"("numbers":[)"
+              R"({"number":1,"has_data":true,"proven":true,"winrate":0.0,"visits":0,"score":-4.0,"has_score":true},)"
+              R"({"number":3,"has_data":true,"proven":false,"winrate":0.62,"visits":80,"score":1.5,"has_score":true},)"
+              R"({"number":7,"has_data":false,"proven":false,"winrate":0.5,"visits":0,"score":0.0,"has_score":false}]}]})",
+              snapshot, nullptr),
+          "a snapshot's cell numbers parse without any hover");
+    check(!snapshot.hasCell[sq("i1")], "cells the engine did not publish stay absent");
+    const auto& nums = snapshot.cells[sq("e5")].numbers;
+    check(nums.size() == 3, "all three legal numbers are kept");
+    check(nums[0].move == Move(sq("e5"), 1) && nums[0].proven && nums[0].hasScore &&
+              nums[0].averageScore == -4.0,
+          "a solved number keeps its exact result in the cached list");
+    check(nums[1].move == Move(sq("e5"), 3) && !nums[1].proven && nums[1].visits == 80,
+          "an estimated number keeps its MCTS result");
+    check(nums[2].move == Move(sq("e5"), 7) && !nums[2].hasData && !nums[2].hasScore,
+          "a legal but unvisited number is present with hasData=false");
+    check(view.cells[sq("e5")].numbers.empty(),
+          "hover_moves alone does not invent a cached number list");
 }
 
 void testSearchOnlyAnalysis() {

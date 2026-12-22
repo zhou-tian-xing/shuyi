@@ -188,6 +188,12 @@ struct CellAnalysis {
     // win/loss whose margin is not final yet has hasScore false, never a sampled
     // network value.  The UI trusts proven cells even with a low visit count.
     bool proven = false;
+    // Every legal number at this cell -- including the ones the search never
+    // visited (hasData=false) -- with whatever the analysis knows about it: exact
+    // when proven, otherwise its MCTS estimate.  This is the Ctrl-hover card's
+    // source.  Every snapshot carries the list for each cell it publishes, so the
+    // window reads the cached analysis and never has to ask about one cell.
+    std::vector<CellAnalysis> numbers;
 };
 
 struct PolicyVisit {

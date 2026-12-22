@@ -72,6 +72,26 @@ std::string pvArray(const std::string& pv) {
     return out;
 }
 
+// The per-number detail list shared by a cell's numbers field and by the
+// pointer's hover_moves: one entry per legal number, whether or not it has data.
+std::string numberDetailsJson(const std::vector<CellAnalysis>& details) {
+    std::ostringstream out;
+    out << '[';
+    for (std::size_t i = 0; i < details.size(); ++i) {
+        const CellAnalysis& detail = details[i];
+        if (i) out << ',';
+        out << "{\"number\":" << static_cast<int>(detail.move.number)
+            << ",\"has_data\":" << (detail.hasData ? "true" : "false")
+            << ",\"winrate\":" << number(detail.winrate, 4)
+            << ",\"visits\":" << detail.visits
+            << ",\"score\":" << number(detail.averageScore, 3)
+            << ",\"has_score\":" << (detail.hasScore ? "true" : "false")
+            << ",\"proven\":" << (detail.proven ? "true" : "false") << '}';
+    }
+    out << ']';
+    return out.str();
+}
+
 } // namespace
 
 std::string ownershipJson(const std::array<float, kCells>& cells) {
@@ -130,19 +150,7 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
         out << ",\"hover_ownership\":" << ownershipJson(analysis.hoverOwnership);
     }
     if (!analysis.hoverMoves.empty() && analysis.hoverMove.valid()) {
-        out << ",\"hover_moves\":[";
-        for (std::size_t i = 0; i < analysis.hoverMoves.size(); ++i) {
-            const CellAnalysis& detail = analysis.hoverMoves[i];
-            if (i) out << ',';
-            out << "{\"number\":" << static_cast<int>(detail.move.number)
-                << ",\"has_data\":" << (detail.hasData ? "true" : "false")
-                << ",\"winrate\":" << number(detail.winrate, 4)
-                << ",\"visits\":" << detail.visits
-                << ",\"score\":" << number(detail.averageScore, 3)
-                << ",\"has_score\":" << (detail.hasScore ? "true" : "false")
-                << ",\"proven\":" << (detail.proven ? "true" : "false") << '}';
-        }
-        out << ']';
+        out << ",\"hover_moves\":" << numberDetailsJson(analysis.hoverMoves);
     }
 
     out << ",\"moves\":[";
@@ -171,6 +179,10 @@ std::string analysisJson(const Analysis& analysis, const std::string& backend,
             << ",\"proven\":" << (cell.proven ? "true" : "false")
             << ",\"move_count\":" << cell.moveCount
             << ",\"proven_count\":" << cell.provenCount;
+        // Every legal number at this cell, whether the search visited it or not.
+        // A front end draws Ctrl-hover from this list, straight out of the cached
+        // analysis -- no per-hover report is needed for it.
+        if (!cell.numbers.empty()) out << ",\"numbers\":" << numberDetailsJson(cell.numbers);
         if (!cell.pv.empty()) out << ",\"pv\":" << pvArray(cell.pv);
         out << '}';
     }

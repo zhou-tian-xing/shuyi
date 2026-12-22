@@ -159,7 +159,15 @@ cannot be read); a front end must keep whatever numbers it already had.
   "cells": [
     {"cell": "e5", "number": 3, "winrate": 0.5312, "visits": 210, "score": 1.234,
      "has_score": true, "proven": false, "move_count": 3, "proven_count": 1,
-     "pv": ["e5:3", "d4:1"]},
+     "pv": ["e5:3", "d4:1"],
+     "numbers": [
+       {"number": 1, "has_data": true, "proven": true, "winrate": 0.0, "visits": 0,
+        "score": -4.0, "has_score": true},
+       {"number": 3, "has_data": true, "proven": false, "winrate": 0.5312, "visits": 210,
+        "score": 1.234, "has_score": true},
+       {"number": 7, "has_data": false, "proven": false, "winrate": 0.5, "visits": 0,
+        "score": 0.0, "has_score": false}
+     ]},
     {"cell": "a1", "number": 1, "winrate": 0.0, "visits": 7, "score": -12.0,
      "has_score": true, "proven": true, "move_count": 1, "proven_count": 1}
   ],
@@ -197,9 +205,10 @@ cannot be read); a front end must keep whatever numbers it already had.
 | `cells[].move_count`, `cells[].proven_count` | number of legal numbers at this cell and how many are exact. `0 < proven_count < move_count` is a partially solved cell; equality means its displayed recommendation is the best exact number. Zero/absent means an older engine did not publish counts |
 | `cells[].has_score` | this cell's `score` is real. For a solved cell it is the **exact margin**; for an estimate it is an average over the visits that carried a score. `false` means "no score for this cell", which a front end must render as `--`, never as `0` |
 | `cells[].pv` | the line this move leads to, this move first, in this cell's own coordinates. Empty when the move was never searched. A solved position has no tree but still carries one: the solver's own optimal play after that move |
+| `cells[].numbers` | every legal number at this cell, whether or not the search visited it: one entry per number, the same fields as a `hover_moves` entry. Present on every published cell of every snapshot (stream and `report`, solved positions included). A front end draws its Ctrl-hover number table from this list in the analysis it already caches; it needs no per-hover question. `has_data: false` is a legal but unvisited number; display `--`, never its placeholder fields |
 | `hover` | the move `hover_ownership` and `hover_moves` answer for, in `cell:number` form (`none` is never sent: the field is absent when nothing is hovered) |
 | `hover_ownership` | the same 81 numbers for the position **after** `hover` (see below) |
-| `hover_moves` | every legal number at `hover`'s cell, not only the single recommendation in `cells`. Each entry has `number`, `has_data`, `proven`, `winrate`, `visits`, `score` and `has_score`. `has_data: false` is a legal but unvisited number: display `--`, not the placeholder numeric fields. Exact entries use the same proof/score rules as `cells` |
+| `hover_moves` | every legal number at `hover`'s cell, not only the single recommendation in `cells`. Each entry has `number`, `has_data`, `proven`, `winrate`, `visits`, `score` and `has_score`. `has_data: false` is a legal but unvisited number: display `--`, not the placeholder numeric fields. Exact entries use the same proof/score rules as `cells`. It is the same list that cell's `numbers` entry carries, kept for a front end that only caches the hovered cell |
 | `ownership` | per-cell ownership: exactly 81 numbers in the engine's own cell order (index = 9 · (rank − 1) + file − 1, so entry 0 is `a1`; the cell of entry *i* is the one `cells[].cell` names). Each is the expected final score of that cell from the side to move: **+1** the side to move controls it, **−1** the opponent does, **0** neutral. The 81 values sum to the expected final score of the position, before the A term -- from the side to move, and over the moves the search kept rather than along the single line `score` reports |
 
 ### Search-only engines

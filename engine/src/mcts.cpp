@@ -426,6 +426,62 @@ public:
         return 0;
     }
 
+    // Every legal number at `cell`, with whatever this analysis knows about it:
+    // exact when proven, otherwise the MCTS estimate.  Legal numbers the search
+    // never looked at stay in the list with hasData=false so a front end can still
+    // tell "no data for this number" from "this move is not legal".
+    //
+    // This is the one place the per-number answer comes from.  It is attached to
+    // every published cell, so Ctrl-hover reads it out of the cached analysis and
+    // never asks a question of its own.
+    std::vector<CellAnalysis> numberDetails(const Position& position, int cell) const {
+        std::vector<CellAnalysis> details;
+        for (const Move& move : position.legalMoves()) {
+            if (move.cell != cell) continue;
+            CellAnalysis detail;
+            detail.cell = cell;
+            detail.move = move;
+            details.push_back(detail);
+        }
+        if (!rootValid_ || rootKey_ != position.key()) return details;
+        if (rootMovesPrepared_) {
+            const std::vector<RootPoint> points = rootPointInfos();
+            for (const RootPoint& point : points) {
+                if (point.move.cell != cell || !point.hasData) continue;
+                for (CellAnalysis& detail : details) {
+                    if (detail.move.number != point.move.number) continue;
+                    detail.hasData = true;
+                    detail.proven = point.exact;
+                    detail.visits = point.visits;
+                    detail.winrate = point.winrate;
+                    detail.averageScore = point.score;
+                    detail.hasScore = point.hasScore;
+                    break;
+                }
+            }
+            return details;
+        }
+        for (CellAnalysis& detail : details) {
+            const int chosen = rootEdgeForMove(detail.move);
+            if (chosen < 0) continue;
+            const Edge& edge = edges_[edges_[chosen].representative];
+            detail.visits = static_cast<int>(edge.visits);
+            if (edge.child >= 0 && provenValue_[edge.child] >= 0.0) {
+                detail.hasData = true;
+                detail.proven = true;
+                detail.winrate = 1.0 - provenValue_[edge.child];
+                detail.hasScore = scoreExact_[edge.child] != 0;
+                detail.averageScore = detail.hasScore ? -provenScore_[edge.child] : 0.0;
+            } else if (edge.visits > 0) {
+                detail.hasData = true;
+                detail.winrate = edgeValue(edge);
+                detail.hasScore = edgeHasScore(edge);
+                detail.averageScore = detail.hasScore ? edgeScore(edge) : 0.0;
+            }
+        }
+        return details;
+    }
+
     // Publish everything tied to the pointer.  The number list is independent of
     // ownership: Ctrl-hover must also work with the ownership overlay switched off.
     void attachHovered(Analysis& analysis, const Position& position,
@@ -436,51 +492,7 @@ public:
         const Move hover = hoveredMove();
         if (!hover.valid()) return;
         analysis.hoverMove = hover;
-
-        for (const Move& move : position.legalMoves()) {
-            if (move.cell != hover.cell) continue;
-            CellAnalysis detail;
-            detail.cell = move.cell;
-            detail.move = move;
-            analysis.hoverMoves.push_back(detail);
-        }
-        if (rootValid_ && rootKey_ == position.key()) {
-            if (rootMovesPrepared_) {
-                const std::vector<RootPoint> points = rootPointInfos();
-                for (const RootPoint& point : points) {
-                    if (point.move.cell != hover.cell || !point.hasData) continue;
-                    for (CellAnalysis& detail : analysis.hoverMoves) {
-                        if (detail.move.number != point.move.number) continue;
-                        detail.hasData = true;
-                        detail.proven = point.exact;
-                        detail.visits = point.visits;
-                        detail.winrate = point.winrate;
-                        detail.averageScore = point.score;
-                        detail.hasScore = point.hasScore;
-                        break;
-                    }
-                }
-            } else {
-                for (CellAnalysis& detail : analysis.hoverMoves) {
-                    const int chosen = rootEdgeForMove(detail.move);
-                    if (chosen < 0) continue;
-                    const Edge& edge = edges_[edges_[chosen].representative];
-                    detail.visits = static_cast<int>(edge.visits);
-                    if (edge.child >= 0 && provenValue_[edge.child] >= 0.0) {
-                        detail.hasData = true;
-                        detail.proven = true;
-                        detail.winrate = 1.0 - provenValue_[edge.child];
-                        detail.hasScore = scoreExact_[edge.child] != 0;
-                        detail.averageScore = detail.hasScore ? -provenScore_[edge.child] : 0.0;
-                    } else if (edge.visits > 0) {
-                        detail.hasData = true;
-                        detail.winrate = edgeValue(edge);
-                        detail.hasScore = edgeHasScore(edge);
-                        detail.averageScore = detail.hasScore ? edgeScore(edge) : 0.0;
-                    }
-                }
-            }
-        }
+        analysis.hoverMoves = numberDetails(position, hover.cell);
 
         if (!reportOwnership_) return;
         std::array<float, kCells> map{};
@@ -2263,6 +2275,31 @@ private:
                          });
         if (analysis.candidates.size() > 8) analysis.candidates.resize(8);
 
+        // The solved answer already holds every legal number's exact result.  Put
+        // the whole list into its cell so Ctrl-hover reads it from the snapshot
+        // (the same rule the streamed tree snapshots follow).
+        std::array<int, kCells> cellAt{};
+        cellAt.fill(-1);
+        for (int i = 0; i < static_cast<int>(analysis.cells.size()); ++i) {
+            cellAt[static_cast<std::size_t>(analysis.cells[static_cast<std::size_t>(i)].cell)] = i;
+        }
+        for (const EndgameMove& candidate : solved.moves) {
+            const int cell = candidate.move.cell;
+            if (cell < 0 || cell >= kCells) continue;
+            const int at = cellAt[static_cast<std::size_t>(cell)];
+            if (at < 0) continue;
+            CellAnalysis detail;
+            detail.cell = cell;
+            detail.move = candidate.move;
+            detail.winrate =
+                candidate.score > 0.0 ? 1.0 : (candidate.score < 0.0 ? 0.0 : 0.5);
+            detail.averageScore = candidate.score;
+            detail.hasScore = true;
+            detail.hasData = true;
+            detail.proven = true;
+            analysis.cells[static_cast<std::size_t>(at)].numbers.push_back(detail);
+        }
+
         // The hover preview.  The network path publishes one line per cell, so a
         // solved position has to as well -- the board would otherwise go quiet in
         // exactly the phase where the answer is exact.  There is no tree to read it
@@ -2625,6 +2662,14 @@ private:
                 }
                 analysis.cells.push_back(cellInfo);
             }
+        }
+
+        // Every cell the snapshot publishes carries its complete number list.  That
+        // makes the Ctrl-hover card a lookup in the analysis the window already
+        // holds: the engine's stream updates it, and pointing at a cell never has
+        // to travel to the engine and back.
+        for (CellAnalysis& cellInfo : analysis.cells) {
+            cellInfo.numbers = numberDetails(position, cellInfo.cell);
         }
 
         // The candidate list is the same order as the panel: solved points by

@@ -80,6 +80,19 @@ def main(argv):
         check(len(last["cells"]) > 1, "analysis should mark more than one cell")
         check(0.0 <= last["winrate"] <= 1.0, last["winrate"])
 
+        # Every published cell carries the whole list of legal numbers, exact or
+        # estimated or not yet visited.  A front end's Ctrl-hover card reads this
+        # straight from the cached analysis instead of asking about the cell.
+        for cell_info in last["cells"]:
+            numbers = cell_info.get("numbers")
+            check(isinstance(numbers, list) and numbers,
+                  f"cell has no number list: {cell_info.get('cell')}")
+            check(all(isinstance(n.get("number"), int) and 1 <= n["number"] <= 9 for n in numbers),
+                  f"bad number in {cell_info.get('cell')}: {numbers}")
+            check(all("has_data" in n and "proven" in n for n in numbers), numbers)
+            check(any(n["number"] == cell_info["number"] and n["has_data"] for n in numbers),
+                  f"the recommendation is missing from its cell's numbers: {cell_info}")
+
         # The tree is inherited, and a budget is the total the position should
         # hold: a budget the tree has already spent answers without a simulation,
         # and a larger one runs only the difference.
@@ -103,6 +116,9 @@ def main(argv):
         details = hover.get("hover_moves")
         check(isinstance(details, list) and len(details) == 9,
               f"the initial cell must list all nine legal numbers: {details}")
+        reported_cell = next((c for c in hover.get("cells", []) if c["cell"] == best_cell), None)
+        check(reported_cell is not None and details == reported_cell.get("numbers"),
+              "hover_moves must be the same list as the hovered cell's numbers")
         check(sum(1 for detail in details if detail["has_data"]) >= 1,
               "the hovered best number must retain its MCTS data")
         check(all(1 <= detail["number"] <= 9 for detail in details), details)

@@ -40,6 +40,11 @@ struct CellAnalysisView {
     // average that some visit measured.  Without it the cell shows "--"; 0.0
     // from "no score source" is not "the game is even".
     bool hasScore = false;
+    // Every legal number at this cell as the engine last published it: all of them,
+    // with hasData=false for the ones it has not looked at.  This is the Ctrl-hover
+    // card's only source.  It rides in the analysis snapshot the window already
+    // caches, so showing the card never asks the engine anything.
+    std::vector<CellAnalysisView> numbers;
 };
 
 struct EngineAnalysisView {

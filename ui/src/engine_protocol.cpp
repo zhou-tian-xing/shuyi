@@ -327,6 +327,26 @@ bool parseAnalysis(const std::string& json, EngineAnalysisView& out, std::string
                     if (move.valid()) info.line.push_back(move);
                 }
             }
+            // Every legal number at the cell, whether the search visited it or
+            // not.  The Ctrl-hover card reads this straight from the cached
+            // analysis; no per-hover report is involved.
+            const JsonValue* numbers = item.find("numbers");
+            if (numbers && numbers->isArray()) {
+                for (const JsonValue& entry : numbers->items) {
+                    if (!entry.isObject()) continue;
+                    const int count = intOf(entry, "number");
+                    if (count < 1 || count > 9) continue;
+                    CellAnalysisView detail;
+                    detail.move = Move(index, static_cast<std::uint8_t>(count));
+                    detail.hasData = boolOf(entry, "has_data");
+                    detail.winrate = doubleOf(entry, "winrate", 0.5);
+                    detail.visits = intOf(entry, "visits");
+                    detail.averageScore = doubleOf(entry, "score");
+                    detail.hasScore = boolOf(entry, "has_score");
+                    detail.proven = boolOf(entry, "proven");
+                    info.numbers.push_back(detail);
+                }
+            }
             view.cells[index] = info;
             view.hasCell[index] = true;
         }

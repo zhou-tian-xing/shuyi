@@ -808,6 +808,32 @@ void testSolvedLinePreview() {
         ++checked;
     }
     CHECK(checked > 0);
+
+    // The solved answer also carries every legal number of each published cell,
+    // all exact.  Ctrl-hover reads that list from the cached analysis; it never
+    // needs a hover report to see the other numbers of a solved cell.
+    int multiSolved = 0;
+    for (const CellAnalysis& info : analysis.cells) {
+        int legal = 0;
+        for (const Move& move : late.legalMoves()) {
+            if (move.cell == info.cell) ++legal;
+        }
+        CHECK(legal > 0);
+        CHECK(static_cast<int>(info.numbers.size()) == legal);
+        if (legal > 1) ++multiSolved;
+        bool recommendation = false;
+        for (const CellAnalysis& detail : info.numbers) {
+            CHECK(detail.cell == info.cell);
+            CHECK(late.isLegal(detail.move));
+            CHECK(detail.hasData && detail.proven && detail.hasScore);
+            if (detail.move == info.move) {
+                recommendation = true;
+                CHECK(std::fabs(detail.averageScore - info.averageScore) < 1e-9);
+            }
+        }
+        CHECK(recommendation);
+    }
+    CHECK(multiSolved > 0);
 }
 
 // The engine publishes those exact numbers: no visits, every cell solved, and the
@@ -1145,6 +1171,77 @@ void testHoverMovesWithoutExactSolver() {
     }
     CHECK(withData > 0);
     CHECK(withData < legalAtCell);
+}
+
+// Every published cell carries the whole list of legal numbers, so the Ctrl-hover
+// card is a lookup in the cached snapshot rather than a question to the engine.
+void testCellNumberDetails() {
+    Position position;
+    EngineOptions options = optionsFor(90);
+    options.exactEndgamePlies = 0;
+    auto engine = makeEngine(EngineKind::Mcts, options);
+    SearchRequest request;
+    request.visits = 512;
+    request.timeLimitMs = 0;
+    const Analysis analysis = engine->search(position, request);
+    CHECK(analysis.valid);
+    CHECK(!analysis.cells.empty());
+    int multi = 0;
+    for (const CellAnalysis& cell : analysis.cells) {
+        int legal = 0;
+        for (const Move& move : position.legalMoves()) {
+            if (move.cell == cell.cell) ++legal;
+        }
+        CHECK(legal > 0);
+        CHECK(static_cast<int>(cell.numbers.size()) == legal);
+        bool recommendation = false;
+        bool anyData = false;
+        for (const CellAnalysis& detail : cell.numbers) {
+            CHECK(detail.cell == cell.cell);
+            CHECK(position.isLegal(detail.move));
+            if (detail.hasData) {
+                anyData = true;
+                CHECK(detail.visits > 0 || detail.proven);
+            } else {
+                CHECK(detail.visits == 0);
+                CHECK(!detail.proven);
+                CHECK(!detail.hasScore);
+            }
+            if (detail.move == cell.move) recommendation = detail.hasData;
+        }
+        CHECK(recommendation);
+        CHECK(anyData);
+        if (legal > 1) ++multi;
+    }
+    CHECK(multi > 0);
+
+    // The hovered cell's hover_moves is the same list, not a second set of numbers.
+    engine->setHoveredMove(analysis.best);
+    SearchRequest more = request;
+    more.visits = 1024;
+    const Analysis extended = engine->search(position, more);
+    CHECK(extended.hoverMove == analysis.best);
+    CHECK(!extended.hoverMoves.empty());
+    const CellAnalysis* hoveredCell = nullptr;
+    for (const CellAnalysis& cell : extended.cells) {
+        if (cell.cell == analysis.best.cell) hoveredCell = &cell;
+    }
+    CHECK(hoveredCell != nullptr);
+    if (hoveredCell != nullptr) {
+        CHECK(hoveredCell->numbers.size() == extended.hoverMoves.size());
+        for (std::size_t i = 0; i < extended.hoverMoves.size() && i < hoveredCell->numbers.size();
+             ++i) {
+            const CellAnalysis& a = extended.hoverMoves[i];
+            const CellAnalysis& b = hoveredCell->numbers[i];
+            CHECK(a.move == b.move);
+            CHECK(a.hasData == b.hasData);
+            CHECK(a.proven == b.proven);
+            CHECK(a.visits == b.visits);
+            CHECK(std::fabs(a.winrate - b.winrate) < 1e-12);
+            CHECK(a.hasScore == b.hasScore);
+            CHECK(std::fabs(a.averageScore - b.averageScore) < 1e-12);
+        }
+    }
 }
 
 // A proven win/loss whose margin is not final has no solved value to show.  It
@@ -1942,6 +2039,7 @@ int runEngineTests() {    testEngineKinds();
     testExactSolverStopsAtVisitBudget();
     testProgressiveStartsAtSearchChoice();
     testHoverMovesWithoutExactSolver();
+    testCellNumberDetails();
     testProvenCellsDoNotPublishNetworkScores();
     testSolvedOwnershipFromCache();
     testExactEndgameFirstSliceIsBounded();
