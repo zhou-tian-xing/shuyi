@@ -468,6 +468,7 @@ void autoAnalysisStep();
 void autoAnalysisAdvance();
 void stopAutoAnalysis();
 bool searchDisplay();
+int textWidth(HDC dc, const std::wstring& text, HFONT font);
 const char* probModeName(ProbMode mode);
 
 void endGame(GameEnd reason, bool notify = true);
@@ -3323,6 +3324,15 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     }
 }
 
+// The Ctrl-hover detail card: one row per legal number of this cell the engine
+// knows something about, and nothing for the numbers it has not looked at.
+// Its width is taken from the measured text -- a win rate is at most "100%", a
+// visit count at most "999k", a margin has one decimal -- so the columns have a
+// known widest case and the card hugs its content instead of padding a wide
+// table.  Rows are read the way the 选点 list is read: most visits first, then
+// the higher win rate, then the bigger margin.  Each row carries that list's
+// colour in a solid square left of the text: bright cyan for the first row, the
+// list's dim blue for the rest.
 void drawHoverMoveDetails(HDC dc, const RECT& client) {
     if ((GetKeyState(VK_CONTROL) & 0x8000) == 0 || g_hoverCell < 0 || searchDisplay() ||
         g_position.stoneAt(g_hoverCell) != 0) {
@@ -3330,11 +3340,78 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
     }
     const bool ready = g_hoverMovesValid && g_hoverMovesKey == g_position.key() &&
                        g_hoverMovesCell == g_hoverCell;
-    const int width = scale(330);
-    const int rowHeight = scale(25);
-    const int headerHeight = scale(55);
-    const int rows = std::max(1, static_cast<int>(g_hoverMoves.size()));
-    const int height = ready ? headerHeight + rowHeight * rows + scale(12) : scale(76);
+
+    std::vector<const CellAnalysisView*> rows;
+    if (ready) {
+        for (const CellAnalysisView& detail : g_hoverMoves) {
+            if (detail.hasData) rows.push_back(&detail);
+        }
+        std::stable_sort(rows.begin(), rows.end(),
+                         [](const CellAnalysisView* a, const CellAnalysisView* b) {
+                             if (a->visits != b->visits) return a->visits > b->visits;
+                             if (a->winrate != b->winrate) return a->winrate > b->winrate;
+                             return a->averageScore > b->averageScore;
+                         });
+    }
+
+    // One line above the rows: the cell, then what the proof covers.  Every legal
+    // number counts, including those the engine has not looked at: one proven
+    // number out of six is not a completely solved cell.
+    int proven = 0;
+    for (const CellAnalysisView& detail : g_hoverMoves) {
+        if (detail.proven) ++proven;
+    }
+    std::wstring head = widen(squareName(g_hoverCell)) + L" ";
+    if (!ready) head += L"正在读取…";
+    else if (rows.empty()) head += L"无分析";
+    else if (proven == static_cast<int>(g_hoverMoves.size())) head += L"完全精确求解";
+    else if (proven > 0) head += L"不完全精确求解";
+    else head += L"没有精确求解";
+
+    const auto scoreText = [](const CellAnalysisView& detail) {
+        if (detail.hasData && detail.hasScore) {
+            return detail.proven ? formatPoints(detail.averageScore)
+                                 : formatAverageScore(detail.averageScore);
+        }
+        return std::wstring(L"--");
+    };
+
+    const int padX = scale(10);
+    const int padY = scale(5);
+    const int lineHeight = scale(22);
+    const int rowHeight = scale(22);
+    const int swatch = scale(9);
+    const int swatchGap = scale(6);
+    const int gap = scale(10);
+    const int flags = DT_VCENTER | DT_SINGLELINE;
+    int numberW = 0, statusW = 0, rateW = 0, visitsW = 0, scoreW = 0;
+    for (const CellAnalysisView* detail : rows) {
+        const std::wstring number = std::to_wstring(detail->move.number);
+        const std::wstring status = detail->proven ? L"已证明" : L"估算";
+        numberW = std::max(numberW, textWidth(dc, number, g_fontUi));
+        statusW = std::max(statusW, textWidth(dc, status, g_fontSmall));
+        rateW = std::max(rateW, textWidth(dc, formatWinRate(detail->winrate), g_fontSmall));
+        visitsW = std::max(visitsW,
+                            textWidth(dc, detail->visits > 0 ? formatVisits(detail->visits) : L"--",
+                                      g_fontSmall));
+        scoreW = std::max(scoreW, textWidth(dc, scoreText(*detail), g_fontSmall));
+    }
+    if (!rows.empty()) {
+        numberW += scale(2);
+        statusW += scale(2);
+        rateW += scale(2);
+        visitsW += scale(2);
+        scoreW += scale(2);
+    }
+    int contentW = textWidth(dc, head, g_fontUi);
+    if (!rows.empty()) {
+        contentW = std::max(contentW, swatch + swatchGap + numberW + gap + statusW + gap + rateW +
+                                           gap + visitsW + gap + scoreW);
+    }
+    const int width = std::max(scale(96), contentW + padX * 2);
+    const int height = padY + lineHeight +
+                       (rows.empty() ? 0 : scale(2) + rowHeight * static_cast<int>(rows.size())) +
+                       padY;
     POINT cursor{};
     GetCursorPos(&cursor);
     ScreenToClient(g_hwnd, &cursor);
@@ -3351,54 +3428,36 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
 
     const RECT panel{left, top, left + width, top + height};
     roundRect(dc, panel, scale(8), kPanelDeep, kGold, std::max(1, scale(1)));
-    const std::wstring title = widen(squareName(g_hoverCell)) + L" · 数字明细";
-    drawTextAt(dc, title, left + scale(12), top + scale(6), width - scale(24), scale(22),
-               g_fontUi, kText);
-    if (!ready) {
-        drawTextAt(dc, L"正在读取该格的全部合法数字…", left + scale(12), top + scale(35),
-                   width - scale(24), scale(25), g_fontSmall, kMuted);
-        return;
-    }
+    drawTextAt(dc, head, left + padX, top + padY, width - padX * 2, lineHeight, g_fontUi,
+               (!ready || rows.empty()) ? kMuted : kText, DT_LEFT | flags);
 
-    int proven = 0;
-    for (const CellAnalysisView& detail : g_hoverMoves) {
-        if (detail.proven) ++proven;
-    }
-    const std::wstring summary = g_hoverMoves.empty()
-                                     ? L"该格没有合法数字"
-                                     : (proven > 0 ? L"已证明 " + std::to_wstring(proven) + L"/" +
-                                                         std::to_wstring(g_hoverMoves.size())
-                                                   : L"尚无证明 · 显示全部合法数字的 MCTS 状态");
-    drawTextAt(dc, summary, left + scale(12), top + scale(28), width - scale(24), scale(20),
-               g_fontSmall, proven > 0 ? kGold : kMuted);
-    if (g_hoverMoves.empty()) return;
-
-    const int y0 = top + headerHeight;
-    const int columns[] = {scale(12), scale(52), scale(112), scale(184), scale(252)};
-    const int widths[] = {scale(36), scale(55), scale(65), scale(62), scale(66)};
-    for (std::size_t i = 0; i < g_hoverMoves.size(); ++i) {
-        const CellAnalysisView& detail = g_hoverMoves[i];
-        const int y = y0 + static_cast<int>(i) * rowHeight;
+    int y = top + padY + lineHeight + scale(2);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const CellAnalysisView& detail = *rows[i];
         if (detail.proven) {
             const RECT row{left + scale(6), y, left + width - scale(6), y + rowHeight - scale(2)};
             roundRect(dc, row, scale(4), mixColor(kPanelDeep, kGold, 0.16));
         }
-        drawTextAt(dc, std::to_wstring(detail.move.number), left + columns[0], y, widths[0],
-                   rowHeight, g_fontUi, detail.proven ? kGold : kText);
-        drawTextAt(dc, detail.proven ? L"已证明" : (detail.hasData ? L"估算" : L"未搜索"),
-                   left + columns[1], y, widths[1], rowHeight, g_fontSmall,
-                   detail.proven ? kGold : (detail.hasData ? kCyan : kMuted));
-        drawTextAt(dc, detail.hasData ? formatWinRate(detail.winrate) : L"--",
-                   left + columns[2], y, widths[2], rowHeight, g_fontSmall, kText);
-        drawTextAt(dc, detail.visits > 0 ? formatVisits(detail.visits) : L"--",
-                   left + columns[3], y, widths[3], rowHeight, g_fontSmall, kMuted);
-        std::wstring score = L"--";
-        if (detail.hasData && detail.hasScore) {
-            score = detail.proven ? formatPoints(detail.averageScore)
-                                  : formatAverageScore(detail.averageScore);
-        }
-        drawTextAt(dc, score, left + columns[4], y, widths[4], rowHeight, g_fontSmall,
-                   detail.proven ? kGold : kText);
+        int x = left + padX;
+        const RECT square{x, y + (rowHeight - swatch) / 2, x + swatch,
+                          y + (rowHeight - swatch) / 2 + swatch};
+        fillRectColor(dc, square, i == 0 ? kCyan : RGB(76, 140, 176));
+        x += swatch + swatchGap;
+        drawTextAt(dc, std::to_wstring(detail.move.number), x, y, numberW, rowHeight, g_fontUi,
+                   detail.proven ? kGold : kText, DT_CENTER | flags);
+        x += numberW + gap;
+        drawTextAt(dc, detail.proven ? L"已证明" : L"估算", x, y, statusW, rowHeight, g_fontSmall,
+                   detail.proven ? kGold : kCyan, DT_LEFT | flags);
+        x += statusW + gap;
+        drawTextAt(dc, formatWinRate(detail.winrate), x, y, rateW, rowHeight, g_fontSmall, kText,
+                   DT_RIGHT | flags);
+        x += rateW + gap;
+        drawTextAt(dc, detail.visits > 0 ? formatVisits(detail.visits) : L"--", x, y, visitsW,
+                   rowHeight, g_fontSmall, kMuted, DT_RIGHT | flags);
+        x += visitsW + gap;
+        drawTextAt(dc, scoreText(detail), x, y, scoreW, rowHeight, g_fontSmall,
+                   detail.proven ? kGold : kText, DT_RIGHT | flags);
+        y += rowHeight;
     }
 }
 
@@ -3636,13 +3695,6 @@ void drawBoard(HDC dc, const Layout& layout, const std::vector<int>& rankedCells
     }
 
     if (!preview) drawAnalysisMarks(dc, layout, rankedCells);
-
-    const int stars[5][2] = {{2, 2}, {6, 2}, {4, 4}, {2, 6}, {6, 6}};
-    for (const auto& star : stars) {
-        const int cx = board.left + star[0] * cell + cell / 2;
-        const int cy = board.top + (8 - star[1]) * cell + cell / 2;
-        filledCircle(dc, cx, cy, std::max(2, scale(3)), kBoardLine);
-    }
 
     for (int i = 0; i < 9; ++i) {
         const std::wstring letter(1, static_cast<wchar_t>(L'a' + i));
@@ -6387,8 +6439,10 @@ void showGuide() {
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
             L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
             L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。"
-            L"按住 Ctrl 再悬停空格，会在鼠标附近列出该格全部合法数字：已证明的精确结果、MCTS 估算和未搜索数字"
-            L"（无数据显示 --）；普通悬停的主变含义不变。\n";
+            L"按住 Ctrl 再悬停空格，会在鼠标附近列出该格有数据的数字：表头一行写坐标和「完全精确求解 / "
+            L"不完全精确求解 / 没有精确求解」，没有数据时只写「坐标 无分析」；行按访问数、胜率、目差依次排序，"
+            L"文字左侧的色块第一行亮青、其余暗蓝（和左侧选点列表的条同色）；没有数据的数字不列。"
+            L"普通悬停的主变含义不变。\n";
     text += L"· 最后一步是深色圆角圈、外面一圈浅色，红子黑子都看得清；分析模式下棋盘还会用同色同形的"
             L"轮廓线标出棋谱接下来走的那一手（粗线），这一局面其他的变着用细线。\n";
     text += L"· 走势图钉在面板底部，最宽和面板一样、最高不超过宽，是一块方的或扁的图；上面有几行内容"

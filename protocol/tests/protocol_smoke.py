@@ -127,6 +127,21 @@ def main(argv):
         check(empty.ok and empty.text.strip() == "done visits=0",
               f"report on a rebuilt tree: {empty}")
 
+        # A hovered cell is still answerable without a tree.  The front end needs
+        # the cell's legal numbers (has_data=false) to say that there is no
+        # analysis, instead of waiting for an `info` that never comes.
+        check(engine.command("set_hover a1 1").ok, "set_hover after clear_board")
+        bare = engine.command("report")
+        check(bare.ok and bare.infos, f"hover report without a tree: {bare}")
+        bare_hover = bare.infos[-1]
+        check(bare_hover.get("hover") == "a1:1", bare_hover.get("hover"))
+        bare_details = bare_hover.get("hover_moves")
+        check(isinstance(bare_details, list) and len(bare_details) == 9, bare_details)
+        check(not any(detail["has_data"] for detail in bare_details),
+              "a rebuilt tree has no per-number data to show")
+        check(bare_hover["visits"] == 0, "a hover report must not search")
+        check(engine.command("set_hover none").ok, "clear hover")
+
         # Unlimited analysis runs until `stop` and answers with `stopped`.
         # `analyze` is fire-and-forget: its final reply only arrives when the
         # search ends, so it must not be awaited before sending `stop`.

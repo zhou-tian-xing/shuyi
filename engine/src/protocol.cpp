@@ -298,9 +298,11 @@ void ProtocolSession::handle(const std::string& raw) try {
         if (!ensureReady(&error)) return respond(false, error);
         const Analysis report = engine_->report(position_);
         // A report with no tree behind it can still answer the move under the
-        // pointer (a solved position has no tree at all), and that map is the whole
-        // reason the front end asked.
-        if (report.valid || report.hasHoverOwnership) {
+        // pointer: its ownership map, or the per-number details of that cell for
+        // the Ctrl hover.  A solved position (or a position reached only from the
+        // record) has no tree at all, and that answer is the whole reason the
+        // front end asked.
+        if (report.valid || report.hasHoverOwnership || !report.hoverMoves.empty()) {
             std::string line;
             if (!id_.empty()) line += id_ + " ";
             line += "info ";

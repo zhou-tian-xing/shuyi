@@ -196,6 +196,8 @@ edgePrior[]       NN 先验 / 均匀先验
 - 同一个 `set_hover` 还让快照携带该格全部合法数字的 `hover_moves`，与 ownership 开关无关。
   明细直接复用根着法快照：已解数字给精确胜负/目差，已访问的未解数字给 MCTS 估算，未访问数字
   以 `has_data=false` 保留在列表里。它只服务 Ctrl 悬停表，不改变 `cells` 主推荐和普通悬停 PV。
+  即使整份分析无效（没有树，例如从棋谱走回来），只要 `hover_moves` 非空，`report` 也照发这行 `info`；
+  否则前端等不到「无分析」。前端只画 `has_data=true` 的行。
 - 求解局面没有树可读线，`solveEndgameLine` 于是自己走：`cells[].pv` 的第一手是这一格
   （不管好坏），之后是最优着法一直走到终局；整批线共用一个预算（`kSolvedLineNodes` /
   `kSolvedLineTimeMs`），走不完就截断，所以悬停看主变在求解局面和网络局面里一样有。
