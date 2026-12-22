@@ -1011,8 +1011,22 @@ bool sendEngine(const std::string& line) {
     g_lastEngineCommand = line;
     const std::size_t space = line.find(' ');
     if (space != std::string::npos && space <= 9 && line.find_first_not_of("0123456789") == space) {
-        if (g_commandLabels.size() > 256) g_commandLabels.clear();
-        g_commandLabels[line.substr(0, space)] = commandLabel(line);
+        const std::string id = line.substr(0, space);
+        g_commandLabels[id] = commandLabel(line);
+        // A label is only useful while its command is one the window could still report on.
+        // There used to be a 256-entry cap that cleared the whole map: a long hover
+        // session (one tagged report per new mark) could reach it in the middle of a
+        // search and lose the name of the in-flight command, so its refusal was then
+        // blamed on the last untagged line (usually "set_hover none").  Keep only the
+        // ids a refusal can still be about, plus the one being sent now.
+        for (auto it = g_commandLabels.begin(); it != g_commandLabels.end();) {
+            if (it->first == id || it->first == g_analysisId || it->first == g_pendingReplyId ||
+                it->first == g_hoverReportId) {
+                ++it;
+            } else {
+                it = g_commandLabels.erase(it);
+            }
+        }
     }
     return g_engineClient.send(line);
 }
@@ -2150,14 +2164,17 @@ bool startEngineProcess() {
     // the board overlays and the menu availability, not the search.
     g_engineSearchOnly =
         failure.empty() && capabilities.find("display=search") != std::string::npos;
-    if (g_engineSearchOnly && g_ownership == OwnershipMode::Predicted) {
-        // A depth-first search publishes no per-cell control map.  Current
-        // ownership is the board's own and stays available; predicted ownership
-        // has nothing behind it.
+    if (g_ownership == OwnershipMode::Predicted && (g_engineSearchOnly || !g_engineOwnership)) {
+        // Predicted needs an engine that advertises set_ownership/set_hover and a
+        // model with the ownership head.  A depth-first search has no such map; an
+        // ONNX front end (or an old binary) does not even know the command and
+        // answers "unknown command: set_hover".  Drop the mode instead of sending
+        // commands the engine never advertised; such an engine also has no
+        // per-number details, which was why every Ctrl hover went blank afterwards.
         g_ownership = OwnershipMode::Off;
         saveSettings();
     }
-    if (g_engineSearchOnly) syncOwnershipMenu();
+    if (g_engineSearchOnly || !g_engineOwnership) syncOwnershipMenu();
     if (failure.empty() && g_engineChoice == EngineChoice::MctsNn &&
         capabilities.find("model=1") == std::string::npos) {
         failure = L"引擎没有加载到模型：\n" + widen(g_nnModelPath);
@@ -3255,8 +3272,13 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
     const auto& analysis = currentAnalysis();
     const std::vector<int> visible = visibleMarks(analysis, rankedCells);
     if (visible.empty()) return;
-    double bestRate = 0.0;
-    for (int index : visible) bestRate = std::max(bestRate, analysis.cells[index].winrate);
+    // The colours hang off the global first pick -- the top of the 选点 list: the
+    // most visited estimate, or the best solved point -- not off the highest win
+    // rate anywhere on the board.  A point may have a slightly higher rate than the
+    // one the search actually picked; anchored at the pick it reads as level green.
+    // The Ctrl-hover rows use the same anchor and the same markColor() ramp.
+    const int firstPick = visible.front();
+    const double firstRate = analysis.cells[firstPick].winrate;
     const int cell = layout.cell;
     const RECT& board = layout.board;
 
@@ -3268,8 +3290,8 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
         const int cellIndex = visible[rank];
         const auto& info = analysis.cells[cellIndex];
         const double rate = info.winrate;
-        const double relative = rate - bestRate;
-        const COLORREF colour = markColor(relative, rank == 0);
+        const double relative = rate - firstRate;
+        const COLORREF colour = markColor(relative, cellIndex == firstPick);
         const int cx = board.left + xOf(cellIndex) * cell + cell / 2;
         const int cy = board.top + (8 - yOf(cellIndex)) * cell + cell / 2;
         const RECT mark{cx - radius, cy - radius, cx + radius, cy + radius};
@@ -3346,6 +3368,14 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
         !cached.cells[g_hoverCell].numbers.empty()) {
         numbers = &cached.cells[g_hoverCell].numbers;
     }
+
+    // The global first pick is a move in this analysis, not this cell's local
+    // favourite.  It gets the bright blue; every other number is placed by the
+    // same win-rate gap to its win rate that the board marks use.
+    const std::vector<int> ranked =
+        cached.valid ? rankAnalysisCells(cached, g_position) : std::vector<int>{};
+    const Move firstPick = ranked.empty() ? Move{} : cached.cells[ranked[0]].move;
+    const double firstRate = ranked.empty() ? 0.0 : cached.cells[ranked[0]].winrate;
 
     std::vector<const CellAnalysisView*> rows;
     if (numbers) {
@@ -3449,7 +3479,9 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
         int x = left + padX;
         const RECT square{x, y + (rowHeight - swatch) / 2, x + swatch,
                           y + (rowHeight - swatch) / 2 + swatch};
-        fillRectColor(dc, square, i == 0 ? kCyan : RGB(76, 140, 176));
+        const bool isFirstPick = !ranked.empty() && detail.move == firstPick;
+        fillRectColor(dc, square, isFirstPick ? markColor(0.0, true)
+                                               : markColor(detail.winrate - firstRate, false));
         x += swatch + swatchGap;
         drawTextAt(dc, std::to_wstring(detail.move.number), x, y, numberW, rowHeight, g_fontUi,
                    detail.proven ? kGold : kText, DT_CENTER | flags);
@@ -4824,7 +4856,10 @@ void noteHoverOwnership(const EngineAnalysisView& view) {
 // The Ctrl-hover number card does not come through here: every analysis snapshot
 // already carries the numbers of each cell it publishes (cells[].numbers).
 void pumpHoverOwnership() {
-    const bool wantsOwnership = g_ownership == OwnershipMode::Predicted;
+    // The single place that writes set_hover carries the capability gate itself: an
+    // engine without the ownership map (the ONNX front end, an old binary, a model
+    // without the head) has no set_hover command to receive it.
+    const bool wantsOwnership = g_ownership == OwnershipMode::Predicted && g_engineOwnership;
     if (!wantsOwnership && !g_hoverAsked.valid()) return;
     if (g_engineChoice == EngineChoice::Off || !g_engineClient.running() || !g_engineReady) return;
     const CellAnalysisView* mark = hoveredMark();
@@ -6399,12 +6434,15 @@ void showGuide() {
     text += L"· 棋盘上每个分析标记（传统引擎只画最优点）：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
             L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。所有有访问的格子都显示，不再只保留前六名；"
             L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用金色“证N”标出已证明的数字数。\n";
+    text += L"· 标记底色以全局一选（选点列表第一行）为基准：一选是亮蓝，其余按各自胜率与一选胜率之差走绿→红"
+            L"（持平为绿，低 10 个百分点为红）；不是和场上最高胜率比。\n";
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
             L"（最深），后面每一手逐渐变淡，每一手右上角的明黄色小圆写着它是第几步。移开就回来。"
             L"只有棋盘上画出来的标记能这样预览；传统引擎没有逐点标记，主变以文字显示。"
             L"按住 Ctrl 悬停任意一格，会在鼠标附近列出这一格的数字（规则不允许的格子写「坐标 无合法走法」）："
             L"表头一行写坐标和「完全精确求解 / 不完全精确求解 / 没有精确求解」，没有数据时只写「坐标 无分析」；"
-            L"行按访问数、胜率、目差依次排序，文字左侧的色块第一行亮青、其余暗蓝（和左侧选点列表的条同色）；"
+            L"行按访问数、胜率、目差依次排序；左侧色块沿用棋盘标记的配色：全局一选（选点列表第一行）那一手亮蓝，"
+            L"其余按与一选胜率的差红→绿（持平为绿，低 10 个百分点为红），不是按本格内的次序上色；"
             L"没有数据的数字不列。表直接读窗口缓存的当前分析（每次 info 的 cells 都带整格的数字清单），"
             L"悬停不再向引擎提问，也不会出现「正在读取」。普通悬停的主变含义不变。\n";
     text += L"· 最后一步是深色圆角圈、外面一圈浅色，红子黑子都看得清；分析模式下棋盘还会用同色同形的"
