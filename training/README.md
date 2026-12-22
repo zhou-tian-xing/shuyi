@@ -302,6 +302,10 @@ python training/elo.py --report runs/probes/arena/blocking512/table.json --ancho
 > 模型名、吞吐、局数和排名会随训练变化，实时榜单看
 > [`runs/leaderboard/leaderboard.md`](../runs/leaderboard/leaderboard.md)。
 
+### 2026-12-22 · 方案 A 取消代数上限持续训练
+
+方案 A 的 gen_001～gen_003 分别取得 +75.9、+26.1、+36.6 Elo；初次四代试验完成后，原 `GEN_LIMIT=3` 使服务正常退出。自 gen_004 起改为 `GEN_LIMIT=0`，且不设置 `DEADLINE`，不再按代数或时间自动停止。训练服务只能由用户明确要求启动或停止，代理不得自行启停。
+
 ### 2026-12-20 · 方案 A 以当前输入和双搜索头冷启动
 
 B 方案 `b8c768nbt3tf` 在 gen_009 后暂停，gen_010 已生成的部分自对弈分块保留但暂不训练。新 run `tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220` 的 gen_000 直接复用 B gen_009 的完整 `shard_000.bin`（符号链接，524,237 个局面），不重新生成教师语料，也不加载不兼容的 B 权重。计划先跑冷启动 gen_000 和后续 gen_001～gen_003，共四代。
