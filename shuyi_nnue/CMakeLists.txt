@@ -99,8 +99,14 @@ if(SHUYI_NNUE_TESTS)
                     --workdir ${CMAKE_CURRENT_BINARY_DIR}/nnue_parity)
     # The encoding itself is testable without torch or numpy being new: keep it
     # separate so a missing heavy dependency never hides an encoding regression.
-    add_test(NAME shuyi_nnue_patterns
-            COMMAND ${Python3_EXECUTABLE}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_patterns.py)
+        add_test(NAME shuyi_nnue_patterns
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_patterns.py)
+        # Torch-only regressions: the global modulation must actually receive
+        # gradients (old checkpoints stalled at zero), and the v7 value options
+        # must keep their shapes/conditioning.
+        add_test(NAME shuyi_nnue_model_options
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_model_options.py)
     endif()
 endif()

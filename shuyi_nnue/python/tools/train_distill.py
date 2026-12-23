@@ -235,6 +235,13 @@ def main() -> int:
                         help="drop the 18 hand counts from the value path (film "
                              "input and value head); the policy head still reads "
                              "the true hands.  Needs --trunk-blocks > 0.")
+    parser.add_argument("--value-film", choices=("shared", "none"), default="shared",
+                        help="'none' keeps all 24 globals in the value MLP but stops "
+                             "the shared global gain/shift from rescaling the value's "
+                             "spatial features.  Needs --trunk-blocks > 0 --trunk-film post.")
+    parser.add_argument("--value-pool", type=int, default=0,
+                        help="number of learned content-weighted board averages appended "
+                             "to the value head input; 0 keeps the old readout")
     parser.add_argument("--value-a", type=float, default=None,
                         help="only rows whose A equals this value contribute the "
                              "score/win loss; every row still contributes the "
@@ -242,6 +249,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.value_no_hands and not args.trunk_blocks:
         raise SystemExit("--value-no-hands needs --trunk-blocks > 0")
+    if args.value_no_hands and (args.value_film != "shared" or args.value_pool):
+        raise SystemExit("--value-no-hands cannot be combined with --value-film/--value-pool")
+    if (args.value_film != "shared" or args.value_pool) and not args.trunk_blocks:
+        raise SystemExit("--value-film/--value-pool need --trunk-blocks > 0")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -335,7 +346,8 @@ def main() -> int:
                       codebook_hidden=args.codebook_hidden,
                       trunk_blocks=args.trunk_blocks,
                       trunk_film=args.trunk_film,
-                      value_no_hands=args.value_no_hands,
+                      value_no_hands=args.value_no_hands, value_film=args.value_film,
+                      value_pool=args.value_pool,
                       hidden1=args.hidden1, hidden2=args.hidden2)
     if not args.trunk_blocks and (args.hidden1 != 64 or args.hidden2 != 32):
         raise SystemExit("--hidden1/--hidden2 only apply to --trunk-blocks prototypes; "

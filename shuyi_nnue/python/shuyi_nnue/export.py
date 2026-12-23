@@ -33,6 +33,7 @@ VERSION_CELL_ID = 3  # v3 appends the per-cell identity query
 VERSION_SPATIAL = 4  # v4 appends rows, columns and the number ledger
 VERSION_TRUNK = 5  # v5 reads the spatial trunk output (float policy weights)
 VERSION_TRUNK_NO_HANDS = 6  # v6: the value path drops the 18 hand globals
+VERSION_TRUNK_VALUE = 7  # v7: value-only film switch and/or content-weighted value pools
 HAND_GLOBALS = 18
 CONTEST = 18
 VALUE_INPUT_SPATIAL = 28 * 32 + 18 + 24  # 938: pooled blocks + ledger + globals
@@ -191,13 +192,24 @@ def write_trunk_model(path: str | Path, model) -> None:
     value_input = int(model.value_inputs)
     policy_input = int(getattr(model, "policy_inputs", value_input))
     no_hands = bool(getattr(model, "value_no_hands", False))
+    value_film = getattr(model, "value_film", "shared")
+    value_pool = int(getattr(model, "value_pool", 0))
+    value_layout = value_film == "none" or value_pool > 0
     assert policy_input == 11 * channels + int(model.globals_dim), policy_input
-    assert value_input == policy_input - (HAND_GLOBALS if no_hands else 0), value_input
+    assert value_input == (policy_input - (HAND_GLOBALS if no_hands else 0)
+                           + channels * value_pool), value_input
     assert channels == 32, "the engine's pattern width is fixed at 32"
     context = int(model.context)
     film = {"none": 0, "pre": 1, "post": 2}[model.trunk_film]
     if film == 1:
         raise ValueError("v5/v6 cannot express a pre-trunk film; use --trunk-film post")
+    if value_layout:
+        if no_hands:
+            raise ValueError("legacy value_no_hands cannot be combined with v7 value options")
+        if film != 2:
+            raise ValueError("v7 value options need the policy's post-trunk film")
+        if value_film not in ("shared", "none"):
+            raise ValueError("value_film must be 'shared' or 'none'")
     if film:
         assert model.film.in_features == policy_input, model.film.in_features
     with torch.no_grad():
@@ -205,12 +217,18 @@ def write_trunk_model(path: str | Path, model) -> None:
                     else model.codebook.table())
         codebook = quantize_codebook(codebook.detach().cpu().numpy(), V5_FEATURE_SCALE)
         flags = 1 | (context << 8)
-        version = VERSION_TRUNK_NO_HANDS if no_hands else VERSION_TRUNK
+        if value_layout:
+            version = VERSION_TRUNK_VALUE
+            film_field = film | ((2 if value_film == "shared" else 0) << 8) | (value_pool << 16)
+        else:
+            version = VERSION_TRUNK_NO_HANDS if no_hands else VERSION_TRUNK
+            film_field = film
         header = struct.pack(
             "<8sIIIIIIIIffIIII",
             MAGIC, version, channels, CODEBOOK_SIZE, 9, hidden1, hidden2,
             int(model.globals_dim), flags, V5_FEATURE_SCALE, V5_FEATURE_SCALE * POLICY_SCALE,
-            value_input, int(model.trunk_blocks), film, policy_input if no_hands else 0,
+            value_input, int(model.trunk_blocks), film_field,
+            policy_input if (no_hands or value_layout) else 0,
         )
         assert len(header) == HEADER_SIZE
         with open(path, "wb") as handle:
@@ -257,6 +275,9 @@ def write_trunk_model(path: str | Path, model) -> None:
                 put_f(block.pointwise.weight.detach().cpu().numpy()[:, :, 0, 0])
             for block in model.trunk:
                 put_f(block.pointwise.bias.detach().cpu().numpy())
+            if value_layout and value_pool:
+                # Appended only in v7: one 32-wide query per value pool.
+                put_f(model.value_pool_q.detach().cpu().numpy())  # [pool][channels]
 
 
 def read_model(path: str | Path) -> Arrays:

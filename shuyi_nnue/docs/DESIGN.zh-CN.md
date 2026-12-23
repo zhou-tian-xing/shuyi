@@ -291,3 +291,29 @@ python shuyi_nnue\python\tools\train_distill.py --data corpus.npz --out student.
 | 宽度限制让引擎看不到关键着 | 与 MCTS 引擎对局中出现"明显漏着" | 提高 rootCells/短名单上限；或对根节点做一遍 VCF 式战术扫描（二期） |
 | 分数与胜率目标不一致 | 搜索偏好"赢很多"而非"赢" | 目标就是终局分（这游戏终局分即胜负的充分统计量）；显示时再经 sigmoid 转胜率 |
 | int16 码本饱和 | 训练时码本值超出 ±900 | 导出时裁剪并告警；训练时对码本做 clamp 正则 |
+
+---
+
+## 11. 2026-12-23 修订：可训练的全局调制与 v7 价值选项
+
+* 第 4 节的 `cellW + modW·tanh(modH·ctx)` 在旧空间模型里是死分支：
+  `mod_h.weight` 与 `mod_w` 两侧都初始化为 0，导数互含对方因子，检查点里也全 0。
+  现在两侧用标准差 0.02 的小随机初值；存量的 S5/S10 文件不改写。发现和证据见
+  `DIAGNOSIS.zh-CN.md` 的 2026-12-23 节。
+* 训练新增 `--value-film none|shared`（`ShuyiNnue(value_film=...)`）和
+  `--value-pool K`（`value_pool=K`）。`none` 只让价值特征图绕过策略所用的全局
+  逐通道缩放/偏移，24 个全场数字仍是价值 MLP 的输入；不是旧的 `value_no_hands`。
+  `K>0` 时价值头输入为 `376 + 32K`：每组一个 32 维查询，对 81 格特征做点积、沿格
+  softmax、再按权重平均，追加到原输入之后。缺省仍是 `shared`、`K=0`。
+* 启用新选项的空间模型导出为 **SHUYINUE v7**：第 48 字仍为价值输入宽度
+  （376+32K），第 52 字为块数，第 56 字打包 `policyFilm | valueFilm<<8 | poolCount<<16`
+  （film 0=无、2=块后；v7 要求策略 film=2），第 60 字为策略输入宽度 376。K>0 时文件
+  末尾追加 K×32 个 float32 查询权重。v5/v6 的布局与读取结果不变；新引擎读旧文件正常，
+  旧引擎不认识 v7 版本号会明确拒绝。
+* C++ 的 `Net::syncTrunk` 在价值不用 film 且只做叶子估值（`needPolicy=false`）时
+  连策略 film 的点积也跳过；内容加权平均只读当前 `vfeat_`，不新增持久累加器。
+  `initRandomTrunk` 和 C++ 单测覆盖 shared/none × pool 0/4 的往返、叶子一致和增量
+  落子/撤销；Python/C++ 前向对拍见 `check_trunk.py` 与 2026-12-23 诊断记录。
+* 首轮筛选只跑了 1 个 epoch：修复调制本身没测出棋力收益；`value-film none` 价值相关
+  多为小升但未过预定门槛；`value-pool 4` 在留出自对弈上变好，在固定门限局面上没变好
+  且纯估值慢约 1.8–2.2 倍。因此两者都保持默认关闭，结果和限制见诊断文档。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a spatial-trunk prototype to SHUYINUE v5 and compare the two forwards.
+"""Export a spatial-trunk prototype to SHUYINUE v5/v6/v7 and compare the two forwards.
 
 `nnue_move --dump` prints score, win, the 81 cell logits and the 729 number
 logits for one position.  The v5 engine forward is compared against the torch
@@ -143,7 +143,7 @@ def main() -> int:
     if max(worst.values()) > 2e-3:
         print("FAIL: the engine and the torch prototype disagree")
         return 1
-    print("OK: v5 export matches the torch forward")
+    print("OK: exported model matches the torch forward")
     return 0
 
 

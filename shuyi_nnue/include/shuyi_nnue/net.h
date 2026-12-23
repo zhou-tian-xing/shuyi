@@ -97,6 +97,7 @@ constexpr int kValueInputTrunkNoHands = kValueInputTrunk - kHandGlobals;  // 358
 constexpr int kHidden1Max = 128;
 constexpr int kHidden2Max = 64;
 constexpr int kTrunkMax = 2;
+constexpr int kValuePoolMax = 8;  // v7: appended 32-wide content-weighted averages
 constexpr int kHidden1 = 64;
 constexpr int kHidden2 = 32;
 constexpr int kContext = 8;  // default width of the global modulation vector
@@ -141,7 +142,7 @@ public:
     void initRandom(std::uint64_t seed);
     // Deterministic v5 weights with a spatial trunk, for the incremental test.
     void initRandomTrunk(std::uint64_t seed, int blocks = 2, int film = 2,
-                         bool noHands = false);
+                         bool noHands = false, int valuePool = 0, int valueFilm = -1);
     void initZero();
     bool loaded() const { return loaded_; }
 
@@ -226,7 +227,10 @@ private:
     // the 1/32 the int16 policy dots of v2 needed).
     float codebookUnit_ = 1.0f / kFeatureScale;
     int trunkBlocks_ = 0;
-    int trunkFilm_ = 0;  // 0 none, 2 post-trunk global gain/shift
+    int trunkFilm_ = 0;  // policy: 0 none, 2 post-trunk global gain/shift
+    int valueFilm_ = 0;  // value: 0 raw trunk features, 2 the same kind of film
+    int valuePool_ = 0;  // v7: number of content-weighted averages appended to the value input
+    std::vector<float> valuePoolQ_;  // [valuePool_][kChannels]
     std::vector<float> filmW_, filmB_;                 // [2C][valueInput], [2C]
     std::vector<float> trunkDw_, trunkDwB_;            // per block: [9][C], [C]
     std::vector<float> trunkPw_, trunkPwB_;            // per block: [C][C], [C]

@@ -127,7 +127,8 @@ class ShuyiNnue(nn.Module):
                  spatial: bool = False, codebook: str = "table",
                  codebook_state: int = 16, codebook_hidden: int = 64,
                  trunk_blocks: int = 0, trunk_film: str = "pre",
-                 value_no_hands: bool = False):
+                 value_no_hands: bool = False, value_film: str = "shared",
+                 value_pool: int = 0):
         super().__init__()
         self.channels = channels
         self.hidden1 = hidden1
@@ -145,6 +146,20 @@ class ShuyiNnue(nn.Module):
         self.trunk_blocks = trunk_blocks
         self.trunk_film = trunk_film if trunk_blocks else "none"
         self.value_no_hands = bool(value_no_hands)
+        self.value_film = value_film
+        self.value_pool = int(value_pool)
+        if value_film not in ("shared", "none"):
+            raise ValueError("value_film must be 'shared' or 'none'")
+        if self.value_pool < 0:
+            raise ValueError("value_pool must be non-negative")
+        if not trunk_blocks and (value_film != "shared" or self.value_pool):
+            raise ValueError("value_film/value_pool need a spatial trunk")
+        if value_film != "shared" and trunk_film != "post":
+            raise ValueError("value_film='none' needs a post-trunk film for the policy")
+        if self.value_pool and trunk_film != "post":
+            raise ValueError("value_pool needs a post-trunk film for the policy")
+        if self.value_no_hands and (value_film != "shared" or self.value_pool):
+            raise ValueError("value_no_hands is the legacy v6 path; new value options need full globals")
         if self.value_no_hands and self.trunk_film == "pre":
             raise ValueError("value_no_hands needs --trunk-film post or none")
         # A spatial trunk replaces the v4 row/column/ledger inputs: the whole
@@ -163,7 +178,8 @@ class ShuyiNnue(nn.Module):
             # not transfer to V0 positions; the policy head keeps the true
             # hands because its number prior needs them.
             self.policy_inputs = 11 * channels + globals_dim
-            self.value_inputs = self.policy_inputs - (HANDS if self.value_no_hands else 0)
+            self.value_inputs = (self.policy_inputs - (HANDS if self.value_no_hands else 0)
+                                 + self.channels * self.value_pool)
         else:
             if self.value_no_hands:
                 raise ValueError("value_no_hands needs a spatial trunk")
@@ -185,9 +201,14 @@ class ShuyiNnue(nn.Module):
         self.num_pos = nn.Parameter(torch.zeros(CELLS, 9))
         self.reg_w = nn.Parameter(torch.zeros(channels))
         self.mod_h = nn.Linear(self.policy_inputs, context)
-        self.mod_w = nn.Parameter(torch.zeros(context, channels) * 0.1)
+        # Both factors of tanh(mod_h(ctx)) @ mod_w enter this product.  Zero
+        # initialising both makes each gradient proportional to the other
+        # factor, so neither can ever leave zero (the old checkpoints had a
+        # completely dead modulation branch).  Start both small and nonzero.
+        self.mod_w = nn.Parameter(torch.empty(context, channels))
+        nn.init.normal_(self.mod_w, std=0.02)
         self.num_ctx = nn.Parameter(torch.zeros(9, self.policy_inputs))
-        nn.init.zeros_(self.mod_h.weight)
+        nn.init.normal_(self.mod_h.weight, std=0.02)
         nn.init.zeros_(self.mod_h.bias)
 
         # Optional attention term: a per-cell query against the board key.  The
@@ -254,6 +275,13 @@ class ShuyiNnue(nn.Module):
                 nn.init.zeros_(self.film.weight)
                 nn.init.zeros_(self.film.bias)
             self.trunk = nn.ModuleList(SpatialBlock(channels) for _ in range(trunk_blocks))
+            # Optional value readout: each learned query scores all 81 cells
+            # and defines a softmax-weighted average of their features.  Four
+            # queries can bring four different places of the board to the
+            # value MLP, unlike one global mean or per-channel max.
+            if self.value_pool:
+                self.value_pool_q = nn.Parameter(torch.empty(self.value_pool, channels))
+                nn.init.normal_(self.value_pool_q, std=0.02)
 
     def config_dict(self) -> dict:
         return dict(channels=self.channels, hidden1=self.hidden1, hidden2=self.hidden2,
@@ -262,7 +290,8 @@ class ShuyiNnue(nn.Module):
                     cell_id=self.cell_id_dim, spatial=self.spatial,
                     codebook=self.codebook_mode, codebook_state=self.codebook_state,
                     codebook_hidden=self.codebook_hidden, trunk_blocks=self.trunk_blocks,
-                    trunk_film=self.trunk_film, value_no_hands=self.value_no_hands)
+                    trunk_film=self.trunk_film, value_no_hands=self.value_no_hands,
+                    value_film=self.value_film, value_pool=self.value_pool)
 
     @classmethod
     def from_checkpoint(cls, path):
@@ -318,6 +347,11 @@ class ShuyiNnue(nn.Module):
                          torch.zeros_like(globals_[:, :HANDS]), value_globals], dim=1)
                     vscale, vshift = self.film(value_base).chunk(2, dim=-1)
                     feat_value = trunk_feat * (1.0 + vscale[:, None, :]) + vshift[:, None, :]
+                elif self.value_film == "none":
+                    # The value head still sees all 24 globals, but the hands
+                    # and other global scalars may not rescale every cell's
+                    # representation before the spatial readout.
+                    feat_value = trunk_feat
                 else:
                     feat_value = feat_policy
             else:
@@ -334,8 +368,21 @@ class ShuyiNnue(nn.Module):
                 vpeak = feat_value.max(dim=1).values
                 value_ctx = torch.cat(
                     [vmean, vregions.reshape(b, self.groups * c), vpeak, value_globals], dim=1)
+            elif self.value_film == "none":
+                vmean = feat_value.mean(dim=1)
+                vregions = self.regions(feat_value)
+                vpeak = feat_value.max(dim=1).values
+                value_ctx = torch.cat(
+                    [vmean, vregions.reshape(b, self.groups * c), vpeak, globals_], dim=1)
             else:
                 value_ctx = policy_ctx
+            if self.value_pool:
+                # One learned query per pool: score the 81 cells, normalise
+                # across the board, then take the weighted average feature.
+                pool_scores = torch.einsum("bck,qk->bqc", feat_value, self.value_pool_q)
+                pool_weights = torch.softmax(pool_scores, dim=-1)
+                pooled = torch.einsum("bqc,bck->bqk", pool_weights, feat_value)
+                value_ctx = torch.cat([value_ctx, pooled.reshape(b, self.value_pool * c)], dim=1)
             feat = feat_policy
         else:
             mean = e.mean(dim=1)

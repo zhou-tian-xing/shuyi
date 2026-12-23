@@ -244,3 +244,92 @@ TEST_CASE(trunkValueWidthsRoundTrip) {
         }
     }
 }
+
+TEST_CASE(trunkV7ValueReadoutsRoundTrip) {
+    // v7 adds two independent switches: whether the value uses the global
+    // film, and how many content-weighted board averages follow the 376 old
+    // value inputs.  All combinations must round-trip and keep the leaf path
+    // identical to prepare, including after an incremental play/undo cycle.
+    struct Case { int pool; int valueFilm; };
+    const Case cases[] = {{0, 0}, {4, 2}, {4, 0}};
+    const std::uint64_t seed = 20261223u;
+    int caseIndex = 0;
+    for (const Case& one : cases) {
+        Net net;
+        net.initRandomTrunk(seed + static_cast<std::uint64_t>(caseIndex), 1, 2, false,
+                            one.pool, one.valueFilm);
+        const std::string path = "nnue_test_trunk_v7_" + std::to_string(caseIndex) + ".bin";
+        std::string error;
+        REQUIRE(net.save(path, &error));
+        std::FILE* raw = std::fopen(path.c_str(), "rb");
+        REQUIRE(raw != nullptr);
+        std::uint32_t version = 0;
+        CHECK(std::fseek(raw, 8, SEEK_SET) == 0);
+        CHECK(std::fread(&version, 4, 1, raw) == 1);
+        std::fclose(raw);
+        CHECK(version == 7);
+        Net loaded;
+        REQUIRE(loaded.load(path, &error));
+        std::remove(path.c_str());
+
+        Board board;
+        board.reset(shuyi::Ruleset::NoPass);
+        std::mt19937 rng(71u + static_cast<unsigned>(caseIndex));
+        for (int i = 0; i < 12; ++i) {
+            std::uint16_t moves[kMaxMoves + 2];
+            const int n = board.searchMoves(moves);
+            if (n == 0) break;
+            board.play(moves[rng() % n]);
+        }
+        Features features;
+        features.reset(board, net.codebook());
+        float globals[kGlobals];
+        buildGlobals(board, 1, globals);
+        NodeEval a;
+        NodeEval b;
+        net.prepare(features, globals, a);
+        loaded.prepare(features, globals, b);
+        CHECK(std::fabs(a.score - b.score) < 1e-5f);
+        CHECK(std::fabs(a.win - b.win) < 1e-5f);
+        for (int c = 0; c < kCells; ++c) CHECK(std::fabs(a.cell[c] - b.cell[c]) < 1e-5f);
+        NetOut va;
+        NetOut vb;
+        net.valueOnly(features, globals, va);
+        loaded.valueOnly(features, globals, vb);
+        CHECK(std::fabs(va.score - a.score) < 1e-5f);
+        CHECK(std::fabs(vb.score - a.score) < 1e-5f);
+        CHECK(std::fabs(va.win - a.win) < 1e-5f);
+
+        // Incremental play then undo: the new pooled readout has no cache of
+        // its own and must follow the restored vfeat_ rows exactly.
+        std::uint16_t moves[kMaxMoves + 2];
+        const int n = board.searchMoves(moves);
+        if (n > 0) {
+            const std::uint16_t move = moves[rng() % n];
+            if (move != kMovePass) {
+                board.play(move);
+                features.refresh(board, moveCell(move));
+                net.pushTrunk(features);
+                float childGlobals[kGlobals];
+                buildGlobals(board, 1, childGlobals);
+                NodeEval child;
+                net.prepare(features, childGlobals, child);
+                Features fresh;
+                fresh.reset(board, loaded.codebook());
+                loaded.resetTrunkState();
+                NodeEval childRef;
+                loaded.prepare(fresh, childGlobals, childRef);
+                CHECK(std::fabs(child.score - childRef.score) < 1e-4f);
+                CHECK(std::fabs(child.win - childRef.win) < 1e-5f);
+                board.undo();
+                features.refresh(board, moveCell(move));
+                net.popTrunk(features);
+                NodeEval back;
+                net.prepare(features, globals, back);
+                CHECK(std::fabs(back.score - a.score) < 1e-4f);
+                CHECK(std::fabs(back.win - a.win) < 1e-5f);
+            }
+        }
+        ++caseIndex;
+    }
+}

@@ -17,6 +17,7 @@ constexpr std::uint32_t kVersionSpatial = 4;  // rows, columns and the number le
 constexpr std::uint32_t kVersionCellId = 3;  // appends cellId/cellKey
 constexpr std::uint32_t kVersionTrunk = 5;  // depthwise-separable spatial trunk
 constexpr std::uint32_t kVersionTrunkNoHands = 6;  // v6: the value path drops the hand globals
+constexpr std::uint32_t kVersionTrunkValue = 7;  // v7: value-only film + content-weighted pools
 constexpr std::size_t kHeaderSize = 64;
 constexpr std::uint32_t kFlagWinHead = 1u;
 
@@ -251,11 +252,12 @@ bool Net::load(const std::string& path, std::string* error) {
         std::fclose(file);
         return false;
     };
-    const bool trunk = h.version == kVersionTrunk || h.version == kVersionTrunkNoHands;
+    const bool trunkV7 = h.version == kVersionTrunkValue;
+    const bool trunk = h.version == kVersionTrunk || h.version == kVersionTrunkNoHands || trunkV7;
     const bool trunkNoHands = h.version == kVersionTrunkNoHands;
     if (h.version != kVersion && h.version != kVersionCellId && h.version != kVersionSpatial &&
         !trunk)
-        return fail("unsupported model version (this build reads v2, v3, v4, v5 and v6)");
+        return fail("unsupported model version (this build reads v2, v3, v4, v5, v6 and v7)");
     if (h.channels != static_cast<std::uint32_t>(kChannels))
         return fail("model width does not match this build");
     if (h.codebookSize != static_cast<std::uint32_t>(pattern::kCodebookSize))
@@ -273,22 +275,45 @@ bool Net::load(const std::string& path, std::string* error) {
         return fail("unexpected feature scale");
     }
     const bool spatial = h.version == kVersionSpatial;
+    // v7 packs three bytes into the old film word: policy film, value film,
+    // and the number of appended value pools.  Older versions keep using the
+    // whole word as one shared film code.
+    int policyFilm = static_cast<int>(trunkFilm);
+    int valueFilm = static_cast<int>(trunkFilm);
+    int valuePool = 0;
+    if (trunkV7) {
+        if (trunkFilm >> 24) return fail("unexpected v7 film flags");
+        policyFilm = static_cast<int>(trunkFilm & 0xFFu);
+        valueFilm = static_cast<int>((trunkFilm >> 8) & 0xFFu);
+        valuePool = static_cast<int>((trunkFilm >> 16) & 0xFFu);
+    }
     const int hidden1 = static_cast<int>(h.hidden1);
     const int hidden2 = static_cast<int>(h.hidden2);
     if (trunk) {
-        if (cellIdDim != 0) return fail("v5/v6 carry no cell-id table");
+        if (cellIdDim != 0) return fail("v5+ carry no cell-id table");
         if (hidden1 < 1 || hidden1 > kHidden1Max || hidden2 < 1 || hidden2 > kHidden2Max)
             return fail("unexpected value-head width");
         if (trunkBlocks < 1 || trunkBlocks > static_cast<std::uint32_t>(kTrunkMax))
             return fail("unexpected trunk depth");
-        if (trunkFilm != 0 && trunkFilm != 2)
+        if (policyFilm != 0 && policyFilm != 2)
             return fail("v5/v6 support no film or a post-trunk film");
+        if (trunkV7) {
+            if (policyFilm != 2) return fail("v7 needs the policy's post-trunk film");
+            if (valueFilm != 0 && valueFilm != 2)
+                return fail("v7 value film must be off or the shared post-trunk film");
+            if (valuePool < 0 || valuePool > kValuePoolMax)
+                return fail("unexpected v7 value-pool count");
+            if (valuePool == 0 && valueFilm == 2)
+                return fail("v7 with the shared value film needs at least one value pool");
+        } else if (valueFilm != policyFilm || valuePool != 0) {
+            return fail("unexpected value film/pool on an old trunk format");
+        }
         const std::uint32_t expectValue = static_cast<std::uint32_t>(
-            trunkNoHands ? kValueInputTrunkNoHands : kValueInputTrunk);
+            trunkNoHands ? kValueInputTrunkNoHands : kValueInputTrunk + valuePool * kChannels);
         if (valueInput != expectValue) return fail("value-head input width mismatch");
-        if (trunkNoHands) {
+        if (trunkNoHands || trunkV7) {
             if (policyInputField != static_cast<std::uint32_t>(kPolicyInputTrunk))
-                return fail("v6 policy input width mismatch");
+                return fail("v6/v7 policy input width mismatch");
         } else if (policyInputField != 0 &&
                    policyInputField != static_cast<std::uint32_t>(kPolicyInputTrunk)) {
             return fail("v5 policy input width mismatch");
@@ -304,7 +329,7 @@ bool Net::load(const std::string& path, std::string* error) {
             return fail("unexpected value-head input width");
     }
     const int valueWidth = trunk
-        ? (trunkNoHands ? kValueInputTrunkNoHands : kValueInputTrunk)
+        ? (trunkNoHands ? kValueInputTrunkNoHands : kValueInputTrunk + valuePool * kChannels)
         : (spatial ? kValueInput : kValueInputLegacy);
     const int policyWidth = trunk ? kPolicyInputTrunk : valueWidth;
 
@@ -313,7 +338,10 @@ bool Net::load(const std::string& path, std::string* error) {
     hidden2_ = hidden2;
     codebookUnit_ = trunk ? 1.0f / h.featureScale : 1.0f / kFeatureScale;
     trunkBlocks_ = trunk ? static_cast<int>(trunkBlocks) : 0;
-    trunkFilm_ = trunk ? static_cast<int>(trunkFilm) : 0;
+    trunkFilm_ = trunk ? policyFilm : 0;
+    valueFilm_ = trunk ? valueFilm : 0;
+    valuePool_ = trunkV7 ? valuePool : 0;
+    valuePoolQ_.assign(static_cast<std::size_t>(valuePool_) * kChannels, 0.0f);
     trunkInit_ = false;
     cellW_.resize(kChannels);
     cellPos_.resize(kCells);
@@ -381,6 +409,8 @@ bool Net::load(const std::string& path, std::string* error) {
                    read(trunkPw_.data(), trunkPw_.size() * sizeof(float)) &&
                    read(trunkPwB_.data(), trunkPwB_.size() * sizeof(float));
         }
+        if (good && trunkV7 && valuePool_ > 0)
+            good = read(valuePoolQ_.data(), valuePoolQ_.size() * sizeof(float));
     } else {
         cellWf_.clear();
         numWf_.clear();
@@ -689,7 +719,11 @@ void Net::syncTrunk(const Features& features, const float* globals, bool needPol
     updateConv(features);
     const float(*trunk)[kChannels] = (trunkBlocks_ >= 2) ? h2_ : h1_;
     const float unit = codebookUnit_;
-    if (trunkFilm_ == 2) {
+    // v7 may switch the value's use of the film off while the policy keeps it.
+    // A leaf (`needPolicy == false`) then skips the film GEMV altogether.
+    const bool policyFilm = trunkFilm_ == 2 && needPolicy;
+    const bool valueFilm = valueFilm_ == 2;
+    if (policyFilm || valueFilm) {
         // Global gain/shift on the trunk output.  The film input is the pooled
         // view of E (mean, regions, max, globals), which the incremental feature
         // sums already provide.  v6 keeps the policy on the true hands and gives
@@ -714,29 +748,39 @@ void Net::syncTrunk(const Features& features, const float* globals, bool needPol
         std::memcpy(globs, globals, sizeof(float) * kGlobals);
         alignas(32) float filmOut[2 * kChannels];
         simd::gemvF32(filmOut, filmW_.data(), base, filmB_.data(), 2 * kChannels, policyInput_);
-        alignas(32) float valueOut[2 * kChannels];
-        for (int k = 0; k < 2 * kChannels; ++k) valueOut[k] = filmOut[k];
-        if (valueGlobalsSkip_ > 0) {
-            // The skipped leading globals are the hand columns of the film
-            // input, at offset 11 * channels after the pooled blocks.
-            const int handBase = 11 * kChannels;
-            for (int j = 0; j < valueGlobalsSkip_; ++j) {
-                const float g = globals[j];
-                for (int r = 0; r < 2 * kChannels; ++r)
-                    valueOut[r] -= filmW_[static_cast<std::size_t>(r) * policyInput_ +
-                                          handBase + j] * g;
+        if (valueFilm) {
+            alignas(32) float valueOut[2 * kChannels];
+            for (int k = 0; k < 2 * kChannels; ++k) valueOut[k] = filmOut[k];
+            if (valueGlobalsSkip_ > 0) {
+                // v6: subtract the hand columns so the same film weights are
+                // evaluated with those globals zeroed.  v7 uses full globals or
+                // no film at all, never this legacy path.
+                const int handBase = 11 * kChannels;
+                for (int j = 0; j < valueGlobalsSkip_; ++j) {
+                    const float g = globals[j];
+                    for (int r = 0; r < 2 * kChannels; ++r)
+                        valueOut[r] -= filmW_[static_cast<std::size_t>(r) * policyInput_ +
+                                              handBase + j] * g;
+                }
             }
+            alignas(32) float mul[kChannels];
+            for (int k = 0; k < kChannels; ++k) mul[k] = 1.0f + valueOut[k];
+            const float* valueAdd = valueOut + kChannels;
+            for (int c = 0; c < kCells; ++c)
+                simd::affineF32(vfeat_[c], trunk[c], mul, valueAdd, kChannels);
+        } else {
+            for (int c = 0; c < kCells; ++c)
+                for (int k = 0; k < kChannels; ++k) vfeat_[c][k] = trunk[c][k];
         }
-        alignas(32) float mul[kChannels];
-        for (int k = 0; k < kChannels; ++k) mul[k] = 1.0f + valueOut[k];
-        const float* valueAdd = valueOut + kChannels;
-        for (int c = 0; c < kCells; ++c)
-            simd::affineF32(vfeat_[c], trunk[c], mul, valueAdd, kChannels);
-        if (needPolicy) {
+        if (policyFilm) {
+            alignas(32) float mul[kChannels];
             for (int k = 0; k < kChannels; ++k) mul[k] = 1.0f + filmOut[k];
             const float* policyAdd = filmOut + kChannels;
             for (int c = 0; c < kCells; ++c)
                 simd::affineF32(feat_[c], trunk[c], mul, policyAdd, kChannels);
+        } else if (needPolicy) {
+            for (int c = 0; c < kCells; ++c)
+                for (int k = 0; k < kChannels; ++k) feat_[c][k] = trunk[c][k];
         }
     } else {
         for (int c = 0; c < kCells; ++c)
@@ -769,6 +813,33 @@ void Net::buildTrunkContext(const float* globals, float* ctx, int globalsSkip,
         for (int k = 0; k < kChannels; ++k) regions[g * kChannels + k] *= 1.0f / 9.0f;
     std::memcpy(globs, globals + globalsSkip,
                 sizeof(float) * (kGlobals - globalsSkip));
+    if (valueGrid && valuePool_ > 0) {
+        // v7 content-weighted averages: each learned 32-wide query scores all
+        // 81 cells, a softmax turns the scores into weights, and the weighted
+        // mean of the value features is appended after the 376 old inputs.
+        // Nothing here is cached: it always reads the current vfeat_ grid, so
+        // play/undo correctness follows the existing trunk state.
+        const float safeMax = 1e30f;
+        for (int q = 0; q < valuePool_; ++q) {
+            const float* query = valuePoolQ_.data() + static_cast<std::size_t>(q) * kChannels;
+            float score[kCells];
+            float peakScore = -safeMax;
+            for (int c = 0; c < kCells; ++c) {
+                score[c] = simd::dotF32(grid[c], query, kChannels);
+                peakScore = score[c] > peakScore ? score[c] : peakScore;
+            }
+            float* dst = ctx + kValueInputTrunk + static_cast<std::size_t>(q) * kChannels;
+            std::memset(dst, 0, sizeof(float) * kChannels);
+            float total = 0.0f;
+            for (int c = 0; c < kCells; ++c) {
+                const float wgt = std::exp(score[c] - peakScore);
+                total += wgt;
+                for (int k = 0; k < kChannels; ++k) dst[k] += wgt * grid[c][k];
+            }
+            const float inv = 1.0f / total;
+            for (int k = 0; k < kChannels; ++k) dst[k] *= inv;
+        }
+    }
 }
 
 void Net::prepareTrunk(const Features& features, const float* globals, NodeEval& node) const {
@@ -823,8 +894,11 @@ bool Net::save(const std::string& path, std::string* error) const {
     }
     std::uint8_t header[kHeaderSize]{};
     std::memcpy(header, kMagic, 8);
+    const bool v7 = trunkBlocks_ > 0 && valueGlobalsSkip_ == 0 &&
+                    (valuePool_ > 0 || valueFilm_ != trunkFilm_);
     const std::uint32_t version =
-        trunkBlocks_ > 0 ? (valueGlobalsSkip_ > 0 ? kVersionTrunkNoHands : kVersionTrunk)
+        trunkBlocks_ > 0 ? (v7 ? kVersionTrunkValue
+                               : (valueGlobalsSkip_ > 0 ? kVersionTrunkNoHands : kVersionTrunk))
                          : (spatial_ ? kVersionSpatial : (cellIdDim_ > 0 ? kVersionCellId : kVersion));
     const std::uint32_t channels = kChannels;
     const std::uint32_t codebookSize = static_cast<std::uint32_t>(codebook_.size() / kChannels);
@@ -837,9 +911,13 @@ bool Net::save(const std::string& path, std::string* error) const {
     const float policyScale = featureScale * 1024.0f;
     const std::uint32_t valueInput = static_cast<std::uint32_t>(valueInput_);
     const std::uint32_t trunkBlocks = static_cast<std::uint32_t>(trunkBlocks_);
-    const std::uint32_t trunkFilm = static_cast<std::uint32_t>(trunkFilm_);
+    const std::uint32_t trunkFilm = v7
+        ? (static_cast<std::uint32_t>(trunkFilm_) |
+           (static_cast<std::uint32_t>(valueFilm_) << 8) |
+           (static_cast<std::uint32_t>(valuePool_) << 16))
+        : static_cast<std::uint32_t>(trunkFilm_);
     const std::uint32_t policyInput =
-        (trunkBlocks_ > 0 && valueGlobalsSkip_ > 0)
+        (trunkBlocks_ > 0 && (valueGlobalsSkip_ > 0 || v7))
             ? static_cast<std::uint32_t>(policyInput_)
             : 0u;
     std::memcpy(header + 8, &version, 4);
@@ -885,7 +963,9 @@ bool Net::save(const std::string& path, std::string* error) const {
              write(trunkDw_.data(), trunkDw_.size() * sizeof(float)) &&
              write(trunkDwB_.data(), trunkDwB_.size() * sizeof(float)) &&
              write(trunkPw_.data(), trunkPw_.size() * sizeof(float)) &&
-             write(trunkPwB_.data(), trunkPwB_.size() * sizeof(float));
+             write(trunkPwB_.data(), trunkPwB_.size() * sizeof(float)) &&
+             (!v7 || valuePool_ == 0 ||
+              write(valuePoolQ_.data(), valuePoolQ_.size() * sizeof(float)));
         std::fclose(file);
         if (!ok) {
             if (error) *error = "short write to " + path;
@@ -984,6 +1064,9 @@ void Net::initRandom(std::uint64_t seed) {
     valueInput_ = kValueInput;
     policyInput_ = kValueInput;
     valueGlobalsSkip_ = 0;
+    valueFilm_ = 0;
+    valuePool_ = 0;
+    valuePoolQ_.clear();
     cellId_.clear();
     cellIdF_.clear();
     cellKey_.clear();
@@ -991,7 +1074,8 @@ void Net::initRandom(std::uint64_t seed) {
     rebuildDerived();
 }
 
-void Net::initRandomTrunk(std::uint64_t seed, int blocks, int film, bool noHands) {
+void Net::initRandomTrunk(std::uint64_t seed, int blocks, int film, bool noHands,
+                          int valuePool, int valueFilm) {
     initRandom(seed);
     std::mt19937_64 rng(seed ^ 0x9E3779B97F4A7C15ull);
     const auto uniform = [&](float scale) {
@@ -1001,9 +1085,11 @@ void Net::initRandomTrunk(std::uint64_t seed, int blocks, int film, bool noHands
     hidden2_ = kHidden2;
     trunkBlocks_ = blocks;
     trunkFilm_ = film;
+    valueFilm_ = valueFilm < 0 ? film : valueFilm;
+    valuePool_ = valuePool;
     policyInput_ = kPolicyInputTrunk;
     valueGlobalsSkip_ = noHands ? kHandGlobals : 0;
-    valueInput_ = noHands ? kValueInputTrunkNoHands : kValueInputTrunk;
+    valueInput_ = noHands ? kValueInputTrunkNoHands : kValueInputTrunk + valuePool * kChannels;
     spatial_ = false;
     context_ = kContext;
     cellIdDim_ = 0;
@@ -1043,6 +1129,8 @@ void Net::initRandomTrunk(std::uint64_t seed, int blocks, int film, bool noHands
     for (auto& v : trunkPw_) v = uniform(0.08f);
     trunkPwB_.assign(nBlocks * kChannels, 0.0f);
     for (auto& v : trunkPwB_) v = uniform(0.1f);
+    valuePoolQ_.assign(static_cast<std::size_t>(valuePool_) * kChannels, 0.0f);
+    for (auto& v : valuePoolQ_) v = uniform(0.05f);
     trunkInit_ = false;
     loaded_ = true;
     rebuildDerived();
@@ -1089,6 +1177,9 @@ void Net::initZero() {
     valueInput_ = kValueInput;
     policyInput_ = kValueInput;
     valueGlobalsSkip_ = 0;
+    valueFilm_ = 0;
+    valuePool_ = 0;
+    valuePoolQ_.clear();
     cellId_.clear();
     cellIdF_.clear();
     cellKey_.clear();
