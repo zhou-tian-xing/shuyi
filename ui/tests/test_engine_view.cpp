@@ -531,6 +531,40 @@ void testEveryProvenMarkIsVisible() {
     check(visible.size() == 8, "no visited or proven mark is hidden by a display budget");
 }
 
+// The board marker reports the chosen number, not the whole cell.  Hiding its
+// visits needs every legal number at that cell to be proven; a proven
+// recommendation on a partially proven cell still has estimates around it.
+void testFullyProvenCellPredicate() {
+    CellAnalysisView partial;
+    partial.proven = true;
+    partial.visits = 500;
+    partial.moveCount = 3;
+    partial.provenCount = 2;
+    partial.numbers.resize(3);
+    partial.numbers[0].proven = true;
+    partial.numbers[1].proven = true;
+    partial.numbers[2].hasData = true;
+    partial.numbers[2].visits = 90;
+    check(!analysisCellFullyProven(partial),
+          "a proven recommendation with one unproven number is still a partial cell");
+
+    partial.provenCount = 3;
+    partial.numbers[2].proven = true;
+    partial.numbers[2].visits = 0;
+    check(analysisCellFullyProven(partial), "all numbers proven is a fully proven cell");
+
+    CellAnalysisView oldRecord = partial;
+    oldRecord.numbers.clear();
+    check(analysisCellFullyProven(oldRecord), "the counts alone can identify a fully proven record");
+    oldRecord.provenCount = 2;
+    check(!analysisCellFullyProven(oldRecord), "the counts alone keep a partial cell from hiding visits");
+
+    CellAnalysisView onlyChosen;
+    onlyChosen.proven = true;
+    check(!analysisCellFullyProven(onlyChosen),
+          "a proven recommendation without a complete number list is not assumed to prove the cell");
+}
+
 } // namespace
 
 int main() {
@@ -549,6 +583,7 @@ int main() {
     testBrokenInput();
     testMoveTokens();
     testEveryProvenMarkIsVisible();
+    testFullyProvenCellPredicate();
     if (failures == 0) std::printf("engine view tests passed\n");
     return failures == 0 ? 0 : 1;
 }

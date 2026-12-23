@@ -128,6 +128,16 @@ std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
     return visible;
 }
 
+bool analysisCellFullyProven(const CellAnalysisView& cell) {
+    if (!cell.numbers.empty()) {
+        for (const CellAnalysisView& number : cell.numbers) {
+            if (!number.proven) return false;
+        }
+        return true;
+    }
+    return cell.moveCount > 0 && cell.provenCount == cell.moveCount;
+}
+
 std::vector<int> distinctSymmetricCells(const std::vector<int>& ranked,
                                         const EngineAnalysisView& view,
                                         const Position& position) {

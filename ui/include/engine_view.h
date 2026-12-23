@@ -99,6 +99,11 @@ std::vector<int> rankAnalysisCells(const EngineAnalysisView& view, const Positio
 // visits.  Ranking controls their order and colour, never whether a result is hidden.
 std::vector<int> visibleAnalysisMarks(const EngineAnalysisView& view,
                                       const std::vector<int>& rankedCells);
+// True only when every legal number at this cell is proven.  The chosen marker's
+// `proven` flag describes one number, so a cell can have a proven recommendation
+// and still be only partially proven.  The complete per-number list is preferred;
+// the engine counts cover old records that did not carry the list.
+bool analysisCellFullyProven(const CellAnalysisView& cell);
 // The same ranking with symmetric equivalents collapsed to their best
 // representative: for a list of moves, not for the board.
 std::vector<int> distinctSymmetricCells(const std::vector<int>& ranked,

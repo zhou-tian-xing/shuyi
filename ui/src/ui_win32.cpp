@@ -3313,7 +3313,9 @@ void drawAnalysisMarks(HDC dc, const Layout& layout, const std::vector<int>& ran
         drawTextAt(dc, formatWinRate(rate), cx - radius, y, radius * 2, rowHeight, g_fontSmall,
                    RGB(28, 32, 38));
         y += rowHeight;
-        if (info.visits > 0) {
+        // A fully proven cell has no estimate left for a visit count to explain.
+        // A partially proven cell keeps it: its remaining numbers are estimates.
+        if (info.visits > 0 && !analysisCellFullyProven(info)) {
             drawTextAt(dc, formatVisits(info.visits), cx - radius, y, radius * 2, rowHeight,
                        g_fontSmall, RGB(28, 32, 38));
         }
@@ -3427,6 +3429,13 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
         }
         return std::wstring(L"--");
     };
+    // A proven number is exact: its visit count only describes how the proof was
+    // reached, not how much confidence is left.  Show the same "--" as an
+    // unvisited number instead of the old search effort.
+    const auto visitsText = [](const CellAnalysisView& detail) -> std::wstring {
+        if (detail.proven || detail.visits <= 0) return L"--";
+        return formatVisits(detail.visits);
+    };
 
     const int padX = scale(10);
     const int padY = scale(5);
@@ -3443,9 +3452,7 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
         numberW = std::max(numberW, textWidth(dc, number, g_fontUi));
         statusW = std::max(statusW, textWidth(dc, status, g_fontSmall));
         rateW = std::max(rateW, textWidth(dc, formatWinRate(detail->winrate), g_fontSmall));
-        visitsW = std::max(visitsW,
-                            textWidth(dc, detail->visits > 0 ? formatVisits(detail->visits) : L"--",
-                                      g_fontSmall));
+        visitsW = std::max(visitsW, textWidth(dc, visitsText(*detail), g_fontSmall));
         scoreW = std::max(scoreW, textWidth(dc, scoreText(*detail), g_fontSmall));
     }
     if (!rows.empty()) {
@@ -3506,8 +3513,8 @@ void drawHoverMoveDetails(HDC dc, const RECT& client) {
         drawTextAt(dc, formatWinRate(detail.winrate), x, y, rateW, rowHeight, g_fontSmall, kText,
                    DT_RIGHT | flags);
         x += rateW + gap;
-        drawTextAt(dc, detail.visits > 0 ? formatVisits(detail.visits) : L"--", x, y, visitsW,
-                   rowHeight, g_fontSmall, kMuted, DT_RIGHT | flags);
+        drawTextAt(dc, visitsText(detail), x, y, visitsW, rowHeight, g_fontSmall, kMuted,
+                   DT_RIGHT | flags);
         x += visitsW + gap;
         drawTextAt(dc, scoreText(detail), x, y, scoreW, rowHeight, g_fontSmall,
                    detail.proven ? kGold : kText, DT_RIGHT | flags);
@@ -6447,7 +6454,8 @@ void showGuide() {
             L"胜率横条整条是赢家的颜色。\n";
     text += L"· 棋盘上每个分析标记（传统引擎只画最优点）：胜率 / 访问数 / 预期终局分；右上角的小圆是要落的那颗子的数字"
             L"（同一个格子能下九个数字），圆的底色是行棋方的颜色。所有有访问的格子都显示，不再只保留前六名；"
-            L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用一个小金色方块标出（不写数量）。\n";
+            L"零访问但已证明的格子也显示。一个格子只有部分数字被证明时，右下角用一个小金色方块标出（不写数量），并照常显示访问数；"
+            L"所有合法数字都证明后，中排的访问数不再显示。\n";
     text += L"· 标记底色以全局一选（选点列表第一行）为基准：一选是亮蓝，其余按各自胜率与一选胜率之差走绿→红"
             L"（持平为绿，低 10 个百分点为红）；不是和场上最高胜率比。\n";
     text += L"· 鼠标停在某个分析标记上，那些数字暂时收起来，棋盘改画引擎预期的主变：悬停那一手在最下面"
@@ -6456,8 +6464,9 @@ void showGuide() {
             L"按住 Ctrl 悬停任意一格，会在鼠标附近列出这一格的数字（规则不允许的格子写「坐标 无合法走法」）："
             L"表头一行写坐标和「完全精确求解 / 胜负全部已证明 · 目差未全解 / 不完全精确求解 / 没有精确求解」；"
             L"「完全精确求解」要求每个数字的胜负和精确目差都已解出，只有胜负全证时写「胜负全部已证明 · 目差未全解」，"
-            L"没有数据时只写「坐标 无分析」；"
-            L"行按访问数、胜率、目差依次排序；左侧色块沿用棋盘标记的配色：全局一选（选点列表第一行）那一手亮蓝，"
+            L"没有数据时只写「坐标 无分析」；已证明的数字不显示访问数（该栏写「--」）；"
+            L"行按引擎给的访问数、胜率、目差依次排序（已证明的数字仍按它的访问数参与排序）；"
+            L"左侧色块沿用棋盘标记的配色：全局一选（选点列表第一行）那一手亮蓝，"
             L"其余按与一选胜率的差红→绿（持平为绿，低 10 个百分点为红），不是按本格内的次序上色；"
             L"没有数据的数字不列。表直接读窗口缓存的当前分析（每次 info 的 cells 都带整格的数字清单），"
             L"悬停不再向引擎提问，也不会出现「正在读取」。普通悬停的主变含义不变。\n";
