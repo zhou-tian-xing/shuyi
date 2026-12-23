@@ -79,6 +79,11 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(shuyi_prob_engine src/protocol_main.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(shuyi_prob_engine PRIVATE shuyi_prob Threads::Threads)
+if(MINGW)
+    # This exe is shipped by itself in the release package; do not depend on
+    # MinGW runtime DLLs being on the user's PATH.
+    target_link_options(shuyi_prob_engine PRIVATE -static)
+endif()
 if(MSVC)
     target_compile_options(shuyi_prob_engine PRIVATE /W4)
 else()
