@@ -624,3 +624,53 @@
   [`gen_002/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/train_summary.json)、
   [`gen_002/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/selfplay.log)、
   [`gen_004`–`gen_009`](../../runs/training/b8c768nbt3tf-uncertainty-absolute-ownership-nopass-20261215/)。
+
+## 2026-12-23
+
+- **A gen005 同步与固定留出样本复测**：最新同步到本地的是 A gen005（`s1571419-d35593709`）。
+  同一批 1,998 个固定留出局面复测了 gen001、gen002 和 gen005；这批是更早的留出局面，
+  不一定比 gen005 更正确。
+
+  | 固定样本指标 | gen001 | gen002 | gen005 |
+  | --- | ---: | ---: | ---: |
+  | Value 对终局胜负 MSE | 0.1223 | 0.1227 | 0.1175 |
+  | Value 对终局胜负 MAE | 0.2264 | 0.2239 | 0.2156 |
+  | Search value 对记录根值 MSE | 0.0176 | 0.0163 | 0.0148 |
+  | Score 分差 MAE | 0.775 点 | 0.769 点 | 0.752 点 |
+
+  各代自己的训练留出指标走势有起伏：gen002 的 Value MSE 是 0.1042，gen003–gen005 升到
+  0.1085、0.1167、0.1209；Search value MSE 从 0.0115 升到 0.0128；分差 MAE 在 gen002 的
+  0.717 点后也波动上升到 0.722 点。
+  证据：[`gen_001/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/train_summary.json)、
+  [`gen_002/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/train_summary.json)、
+  [`gen_003/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_003/train_summary.json)、
+  [`gen_004/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_004/train_summary.json)、
+  [`gen_005/train_summary.json`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_005/train_summary.json)。
+- **前向与搜索的一致性、搜索波动**：同一批固定局面上，`value` 头与 `search_value` 头的平均差从
+  gen002 的 2.81 个胜率百分点降至 gen005 的 2.68 个百分点；网络原始 value 与记录的 MCTS 根值
+  之间，MAE 从 7.92 降至 7.59 个百分点，方向上也是 gen005 更接近搜索标签。对 16 个可重放局面
+  从 1 次访问加到 64 次、再加到 256 次：根胜率平均变化 gen002 为 3.10、0.82 个百分点，
+  gen005 为 2.49、1.31 个百分点；64→256 次访问的变化中位数 gen002 为 0.50、gen005 为 1.24
+  个百分点，最大值分别是 2.38 和 6.24 个百分点；64→256 次访问间首选着法各有 3/16 个局面
+  变化。全代复核日志的高误差阈值继续下降：`search_error_q90_mean` 从 gen001 的 0.0261、
+  gen002 的 0.0207 降到 gen003–gen005 的 0.0134、0.0124、0.0119。
+  证据：[`gen_001/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_001/selfplay.log)、
+  [`gen_002/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_002/selfplay.log)、
+  [`gen_003/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_003/selfplay.log)、
+  [`gen_004/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_004/selfplay.log)、
+  [`gen_005/selfplay.log`](../../runs/training/tf3-b15c512nbt2-uncertainty-absolute-ownership-nopass-20261220/gen_005/selfplay.log)。
+- **gen005 的规则输入敏感度**：在同一固定样本上把输入归零，比较 gen005 原预测的平均绝对变化。
+
+  | 被屏蔽的输入 | Value 变化 | 分差预测变化 |
+  | --- | ---: | ---: |
+  | 当前原始分差 | 16.93 个百分点 | 0.666 点 |
+  | 红方局部最大值平面 | 23.96 个百分点 | 3.93 点 |
+  | 黑方局部最大值平面 | 68.14 个百分点 | 2.33 点 |
+  | 绝对拥有分布平面 | 10.02 个百分点 | 0.369 点 |
+  | 绝对拥有总差值 | 7.55 个百分点 | 0.285 点 |
+  | 绝对平衡平面 | 0.24 个百分点 | 0.0085 点 |
+
+  红黑方相关平面的权重差异巨大，提示红黑方策略有显著差异，未来新模型可能需要考虑拆分
+  绝对拥有分布平面。这与近期观察到红黑方难度差异有一致的地方：`A=1` 时开局红方更好走，
+  黑方更容易应对错误；黑方走对的难度从第五手就开始显著增加，红方难度则在 20 手才开始
+  显著增加。
